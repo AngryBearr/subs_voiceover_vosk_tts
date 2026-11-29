@@ -7,21 +7,23 @@ and verdict) is `docs/history.md`; measurements are in `docs/experiments.md`; ho
 ## Approved milestones (29.11.2026)
 
 Blind Step 1-2 results, quick wins, completed **M1** (audit, `voiceover/audio_quality.py`, `truncated_end`,
-soft retry guard, rejected U³-xi check) and completed **M2** (smooth `reduce_silence` splices, opt-in
+soft retry guard, rejected U³-xi check), completed **M2** (smooth `reduce_silence` splices, opt-in
 `mix.match_dynamics`, calm non-Reunion + Selectel speech-manner reference ranking in `stt/ref_quality.py`,
-and full-episode `torch.compile` + TensorRT-LLM evaluation) are in `docs/history.md` and `docs/experiments.md`.
-M2 blind listening (`STT_listen_2026-11-29_m2/`: `01_reduce_silence`, `02_loudness_dynamics`, `03_f5_compile`)
-is pending before flipping `mix.match_dynamics` or adding large-batch-only `compile`. M3-M5 below are open.
+full-episode `torch.compile` + TensorRT-LLM evaluation, and the blind listening of 29.11: the new splice won
+12 of 12, dynamics tied 8 of 8 so `match_dynamics` stays `false`, compile vs eager tied so `compile` stays
+`false`) and the **M3** benchmark and fixes (below) are in `docs/history.md` and `docs/experiments.md`.
 
-### M3: rescue the roughly 3% of ESpeech lines still flagged — next
+### M3: rescue the roughly 3% of ESpeech lines still flagged — benchmark and fixes done, awaiting listening
 
-The current six-episode audit has 3.02% pronunciation flags, not 3.02% human-confirmed failures.
-Benchmark additional retries/seeds/parameters against `siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf`,
-`Misha24-10/F5-TTS_RUSSIAN` and `Andreevai/f5-tts-russian-emotional`. Compare clean TeraTTS/Vosk
-fallback speech with voice swapping against pure ESpeech retries; do not replace the winning
-main engine without listening evidence.
+Done on 29.11: 46-line benchmark (ESpeech retries and rescue ladder 31/40 strict-clean vs 24/40 for production's
+3 attempts; Misha v2 29/40; Andreevai = a copy of Misha v2; Qwen3-TTS 34/40 with a weaker voice match and
+9.38 s/line; OpenVoiceV2 blocked), stress checked on the post-processed take, the optional F5 rescue ladder
+(`voiceover.engines.f5.rescue`, off) and the TeraTTS clipping guard. Open: the user's blind listening of
+`/media/angrybear/new_large_storage/Survivor/STT_listen_2026-11-29_m3/` (28 groups) decides whether to turn
+`rescue: true` on and whether Qwen3-TTS or Misha become an external fallback for lines ESpeech cannot pass;
+do not replace the main engine without listening evidence.
 
-### M4: editing UX and timing
+### M4: editing UX and timing — next
 
 Use OpenDub/VideoLingo interaction patterns where useful: preserve WAVs for time-only edits;
 instant per-line playback without rebuilding the dub; verify existing scheduling and add borrowing

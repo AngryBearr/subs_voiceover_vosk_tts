@@ -9,10 +9,67 @@ What comes after the current pipeline (`docs/stt_local.md`). Numbers are from S2
 The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `models/fireredtts3`,
 ...) were deleted on 29.10.2026; what each showed is summed up in `docs/experiments.md`.
 
+## Milestone 3 (29.11.2026): rescuing flagged ESpeech lines, alternative Russian TTS benchmark and TeraTTS clipping fix
+
+Benchmark folder: `output/exp_m3_20261129/` (`report_b1.md`, `m3_rescue_report.md`). 46 real lines: 40 flagged
+ESpeech targets (16 pronunciation, 10 `truncated_end`, 5 drawn-out, 6 acoustic flags, 6 checked stresses,
+10 timing) + 6 clean controls, all re-measured by one script (`eval_m3.py`: GigaAM, TeraAnaly, `check_audio_quality`,
+resnet293-ft r3). **Automatic metrics only, no listening yet**; 46 lines is a small sample (2-3 lines can be noise),
+ASR confuses names and TeraAnaly is unstable near its threshold; r3 is voice similarity, not naturalness.
+
+- **M3-A/B1 — ESpeech retries and the rescue ladder:** strict-clean targets out of 40 (no-hard-flag in brackets):
+  production 6 (6); ESpeech first take 21 (27); 3 attempts as in production after M2 24 (29, 1.78 s/line);
+  8 plain seeds 27 (32, 3.26 s/line); seeds 0..2 then a ladder of tricks (`espeech_rescue_smart`) **31 (33)**,
+  CER 0.013, pronunciation flags 16 -> 1, 3.08 s/line; controls 6/6 for retry3/retry8/smart. Winning tricks over
+  15 lines: `dur_plus` (+0.45 s) 5, `text_soft` (final full stop, no "— " on short lines) 5 — the main fix for cut
+  endings ("Пока что"), English reference 4, `cfg_high_dur` (cfg 2.5 + 0.3 s) 1, `cfg_low` (cfg 1.5) 0.
+  Weak point: smart had 4 wrong checked stresses vs 1 for retry8 — three `text_soft`/`ref_en` winners passed the
+  stress check in the worker (on the raw take, stressed-vowel probability 0.34/0.44/0.31) but failed on the
+  processed WAV (0.22/0.09/0.23, threshold 0.25). Worker and re-measurement disagreed in 24 of 276 cases.
+- **M3-B1 — Other Russian F5 weights:** `Misha24-10/F5-TTS_RUSSIAN` v2 (chosen over v4_winter by r3 0.560 vs
+  0.519) 29/40 strict (31), first take 26/40 (better than ESpeech's 21), best on cut endings (9/10) and timing
+  (10/10), but 5 of 16 checked stresses wrong; CC-BY-NC-4.0. `Andreevai/f5-tts-russian-emotional` is a repackaged
+  copy of Misha v2 (364 of 366 tensors equal, max weight difference 1.5e-4 after the `ema_model.` prefix, same
+  29/31 result); its MIT card does not lift the CC-BY-NC origin. Clean fallbacks: TeraTTS 14/40 strict (CER 0.020,
+  no cut endings, but `clipping` on 24/46), Vosk 26/40 strict / 33 no-hard (CER 0.010; short words lost on 10,
+  6 of 16 stresses wrong); both are other people's voices (r3 0.08-0.10). The 8 Jeff Probst S51 lines with a
+  Russian S02 sample: strict 0 -> 4-7, r3 to the English clip down ~0.1.
+- **M3-B2 — Qwen3-TTS (`siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf`, separate experiment env, bf16, best of 3
+  by the production `take_rank`):** 34/40 strict, 40/40 no-hard, 0 of 16 checked stresses wrong, all 10 cut
+  endings clean; the remaining 6 are lost words (mostly ASR misreading names). Costs: r3 to the English clip 0.410
+  vs 0.497 for smart, Jeff 6/8 vs 7/8, 9.38 s/line, 4966 MiB reserved, controls 5/6 ("Я помогу" heard as
+  "помогу" in all 3 takes). Selection and evaluation share one judge, so best-of-3 is not an independent check.
+  Apache-2.0 card, part of the training texts without a declared licence.
+- **M3-B2 — TeraTTS saturation is real:** raw float output exceeds ±1 on 24/46 lines (peak 1.3993); the 16-bit PCM
+  has saturated samples on 24 lines (1379 samples), flat runs of ≥3 samples on 23 (244 runs). Edge/pause
+  processing neither causes nor fixes it; turning a clipped WAV down later does not restore the peaks.
+- **M3-B2 — voice conversion fallback blocked:** OpenVoiceV2 (source `74a1d14`) setup failed:
+  `ToneColorConverter(..., enable_watermark=False)` raises `TypeError` in the base constructor, and without the
+  flag it needs the excluded `wavmark`; no hacks were applied, `teratts_vc` was not synthesised. The 20.11 listening
+  had OpenVoice good on 2 of 12 and Seed-VC with a Russian sample good on 2 of 12 (bad 8).
+- **Blind pack built (awaiting the user's ear):** `/media/angrybear/new_large_storage/Survivor/STT_listen_2026-11-29_m3/`,
+  28 groups (`01_rescue_flagged` 18 × 5 variants, `02_stress_and_controls` 10 × 4), loudness -18.16..-17.88 LUFS,
+  peaks ≤0.91, `--check-duplicates`: `ok: true`; Andreevai excluded as a Misha duplicate, Vosk only as a clean-text
+  diagnostic. One production take is pure digital silence (unit-297, 0.2 s) and was kept as is.
+- **M3-C — fixes taken into the code (29.11):**
+  - `voiceover/f5_worker.py`: every take is post-processed once (`processed_take`) and that audio goes both to
+    TeraAnaly (`hear`) and to `check_audio_quality`, so the stress is judged on the take as it is cached (the raw
+    take is used only if post-processing fails). No cache identity change.
+  - Optional rescue ladder `voiceover.engines.f5.rescue` (`false` by default until the M3 blind listening; not in
+    `synth_identity`): after the ordinary attempts, when the best take is still flagged, `rescue_steps` tries
+    `text_soft` (skipped when the line already ends in `.?!…` and is ≥1.3 s), `dur_plus` (+0.45 s), `cfg_high_dur`
+    (`cfg_strength` 2.5, +0.30 s) and, only with `rescue_alt_ref` and an alternative reference on the item,
+    `alt_ref`; `cfg_low` is left out (0/46). It stops at the first clean take and records `rescue_step` in the
+    result and cache entry. The order differs from the benchmark (there `dur_plus` came first) and was not measured
+    separately. `DirectF5Synthesizer.synthesize` takes an optional `cfg_strength`.
+  - `voiceover/engine_teratts.py`: `prevent_pcm_clipping` scales a take whose peak is above 0.95 down to 0.95
+    before the 16-bit write (quiet takes untouched bit for bit). Cached TeraTTS takes are not redone.
+  - `ui/blind_listen.py`: `--help` no longer fails on an unescaped `%`.
+
 ## Milestone 2 (29.11.2026): smooth pause splices, voice dynamics, reference selection and `torch.compile`
 
-Blind pack awaiting the user's ear: `/media/angrybear/new_large_storage/Survivor/STT_listen_2026-11-29_m2/`
-(28 groups across 3 tabs; `--check-duplicates`: `ok: true`).
+Blind pack: `/media/angrybear/new_large_storage/Survivor/STT_listen_2026-11-29_m2/` (28 groups across 3 tabs;
+`--check-duplicates`: `ok: true`); listened by the user on 29.11, verdict at the end of this section.
 
 - **M2A — Smooth pause splices (`utils/reduce_silence.py`):** `output/exp_m2_20261129/reduce_silence_report.md`.
   Replaced hard digital-zero insertions with 110 ms kept speech decay (`keep_head_sec`, ≤55% of shortened pause)
@@ -57,6 +114,14 @@ Blind pack awaiting the user's ear: `/media/angrybear/new_large_storage/Survivor
   confirms no audible difference). **TensorRT-LLM dropped for now:** sampling is 72% of line time, so even a
   hypothetical 2× DiT speedup saves ≤10–13 min on 1400 lines while checks and 40% retries remain; reducing retries
   and worker restarts is a bigger, cheaper lever.
+- **M2 blind listening verdict (29.11, `results_decoded.md` in the pack):**
+  - `01_reduce_silence` (12 groups): the new smooth splice scored 100% vs 8% for the old hard-zero splice and was
+    first in 12 of 12 groups (one tie); the remarks on the old one are clicks and drop-outs at punctuation and eaten
+    final consonants ("Пробст"). The new splice stays the default.
+  - `02_loudness_dynamics` (8 scenes): flat, soft and medium dynamics all 100%, a tie in 8 of 8 — no audible gain on
+    Survivor, so `mix.match_dynamics` stays `false`.
+  - `03_f5_compile` (8 groups): compile and eager both 75%, each first in 7 of 8 — no audible difference; the
+    default stays `compile: false` (the speed gain is small and lost on small worker starts).
 
 ## Milestone 1 (29.11.2026): quality guards, speech-check audit and U³-xi centroid check
 
