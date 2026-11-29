@@ -12,16 +12,18 @@ implemented yet. M2-M5 are approved follow-ups, not claims of completed work or 
 
 ### M1: quality guards and diagnostics — in progress
 
-- Tighten `voiceover/speech_check.py` diagnostics for terminal phrases and short words. Separate
-  ASR spelling/tokenization disagreements from plausible omissions; confirm candidates by ear.
-  Saved-run evidence: `output/exp_m1_20261129/audit_speech_check_and_timings.{md,json}`.
-- Evaluate acoustic `tail_noise`, `clicks_pops` and `clipping` guards in `voiceover/f5_worker.py`
-  and `stt/ru_samples.py`, including clean controls; a failed gate must not silently become a
-  passing best-of-bad take.
-- Evaluate U³-xi-style quality-weighted ResNet293-ft speaker centroids on S20/S51 before any default.
+- Read-only timing/speech-check audit done: `output/exp_m1_20261129/audit_speech_check_and_timings.{md,json}`.
+- Implemented on M1 branch (pending final M1C merge & release to `develop`): `voiceover/audio_quality.py`
+  (`tail_noise`, `clicks_pops`, `clipping`, `silent_or_corrupt` soft retry guard in `voiceover/f5_worker.py`
+  and `stt/ru_samples.py`) and `truncated_end` detection in `voiceover/speech_check.py`.
+- In progress: evaluate U³-xi-style quality-weighted ResNet293-ft speaker centroids on S20/S51 before any default.
 
-### M2: reference selection, dynamics and speed
+### M2: reference selection, dynamics, `reduce_silence` and speed
 
+- Fix `utils/reduce_silence.py` hard zero-splices: M1B calibration (`output/exp_m1_20261129/audio_quality_calibration.md`)
+  found that 4 of 5 audible clipped-word/click defects in the 25.11 blind set sat directly on
+  `reduce_silence` zero-insertions (no fade, cutting quiet final consonants). Keep 0.1-0.15 s of natural
+  pause tail with short crossfade/ramps and verify by blind listening (affects all three TTS engines).
 - Prefer calm non-Reunion references when suitable, retaining the Hatch/Russell/Parvati caveats
   from the blind test. Rank prosody, tempo and loudness against the original (the Selectel
   author's approach), together with UTMOSv2/DNSMOS quality in `stt/voice_bank.py` and `stt/ru_samples.py`.

@@ -36,12 +36,13 @@ The anvuew RoFormer dereverb models were unusable in this setup (near-copy outpu
 reverberation control); the working VR models did not solve the audible echo. Blind normalized scores:
 soft/strong VR 56%/53%, current Reunion 50%, ordinary-episode reference 72%, tied or sole first in
 11/12 groups. These are preference scores, not echo-removal percentages. Prefer a calm ordinary-episode
-clip, not an unconditional Reunion ban: Hatch's calm Reunion clip won, his long line was bad with
-every variant, and Russell/Parvati had ties and notes about unstable emotion/phrase endings.
+clip, not an unconditional Reunion ban: Hatch's calm Reunion clip tied first with the dereverb variants
+while the ordinary-episode clip lost, his long line was bad with every variant, and Russell/Parvati had
+ties and notes about unstable emotion/phrase endings.
 
 ESpeech remains the voice engine: against hotstone228/F5-TTS-Russian, Higgs Audio V2 and
 omogr/xtts-ru-ipa it scored 98%, first in 18/18 cloning groups (one tied), and 95%, first in 14/14
-stress groups (two tied). The listener still noted an omitted question in ESpeech's cloning
+stress groups (two tied). The listener still noted a swallowed trailing question in ESpeech's cloning
 group 14: winning does not mean defect-free. Single-seed benchmark figures and model stress scores
 are not full-episode error rates. Rescue of the remaining bad lines is open, not a wholesale engine swap.
 
