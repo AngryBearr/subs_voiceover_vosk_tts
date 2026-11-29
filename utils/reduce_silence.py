@@ -62,7 +62,9 @@ def _silent_frames(data: np.ndarray, frame: int, amp_thr: float) -> np.ndarray:
     """Per analysis frame: True when its peak over all channels is below ``amp_thr``."""
     n = data.shape[0]
     n_frames = int(np.ceil(n / frame))
-    peaks = np.abs(data).max(axis=1)
+    # Widen integer PCM before abs() so signed min (e.g. int16(-32768)) does not overflow negative.
+    work = data.astype(np.float64, copy=False) if np.issubdtype(data.dtype, np.integer) else data
+    peaks = np.abs(work).max(axis=1)
     padded = np.zeros(n_frames * frame, dtype=peaks.dtype)
     padded[:n] = peaks
     return padded.reshape(n_frames, frame).max(axis=1) < amp_thr
@@ -114,7 +116,7 @@ def reduce_silence_audio(
         sr: sample rate
         silence_dbfs: threshold in dBFS below which a frame is considered silent
         threshold_sec: only silence longer than this is reduced
-        target_sec: silence segments above threshold are replaced by this length
+        target_sec: silence segments above threshold are replaced by this length (rounded to ``frame_ms`` frames)
         frame_ms: analysis frame size
         keep_head_sec: natural decay kept at the start of a shortened pause (at most 55% of it)
         keep_tail_sec: natural lead-in kept at the end of a shortened pause (at most 25% of it)

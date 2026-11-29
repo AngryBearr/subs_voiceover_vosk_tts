@@ -208,3 +208,26 @@ def test_file_dir_and_cli_keep_the_old_interface(tmp_path: Path) -> None:
     assert (tmp_path / "dir" / "line.wav").is_file()
     stats_dir = reduce_silence_in_dir(src.parent, output_dir=tmp_path / "dir2")
     assert [s.reduced_regions for s in stats_dir] == [1]
+
+
+def test_int16_min_value_does_not_overflow_as_silence() -> None:
+    full_neg = np.full(16_000, -32768, dtype=np.int16)
+    out, reduced = reduce_silence_audio(full_neg, 16_000, silence_dbfs=-35.0 + 20 * np.log10(32767))
+    assert reduced == 0 and out.shape == (16_000, 1) and np.all(out == -32768)
+
+
+def test_edge_parameters_fade_zero_small_sr_and_independent_stereo() -> None:
+    audio, _, _ = line_with_pause()
+    out_nofade, r0 = reduce_silence_audio(audio, SR, fade_ms=0.0)
+    assert r0 == 1 and out_nofade.shape == (len(audio) - int(0.7 * SR), 1)
+    # Small sample rate where frame == 1 sample and target_frames == 1 (new_len == 1).
+    tiny_sr = 100  # frame_ms=10 -> 1 sample/frame
+    sig = np.concatenate([np.full(20, 0.3, np.float32), np.zeros(80, np.float32), np.full(20, 0.3, np.float32)])
+    out_one, r1 = reduce_silence_audio(sig, tiny_sr, threshold_sec=0.5, target_sec=0.01, frame_ms=10)
+    assert r1 == 1 and out_one.shape == (41, 1)
+    # Independent stereo channels: channel 1 stays active during channel 0's silence -> no cut.
+    ch0 = audio
+    ch1 = np.full_like(audio, 0.2)
+    stereo_indep = np.stack([ch0, ch1], axis=1)
+    out_st, r_st = reduce_silence_audio(stereo_indep, SR)
+    assert r_st == 0 and out_st.shape == stereo_indep.shape
