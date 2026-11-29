@@ -100,3 +100,11 @@ def test_check_run_summary_counts_truncated_end(tmp_path: Path, monkeypatch: pyt
     assert result["schema"] == "voiceover-speech-check-v1" and result["clips"][0]["flags"] == ["truncated_end"]
     assert result["summary"]["flags"] == {"pronunciation": 0, "drawn_out": 0, "truncated_end": 1, "slow": 0, "fast": 0}
     assert "truncated_end" in speech_check.render_markdown(result)
+
+
+def test_truncated_end_short_interjections_and_repeated_words() -> None:
+    for text, heard in (("Д+а!", "да"), ("+Ой!", "ой"), ("Н+у?", "ну")):
+        assert "truncated_end" not in check_clip({"tts_text": text}, heard, _words(heard), 0.4)["flags"]
+    assert "truncated_end" in check_clip({"tts_text": "Д+а!"}, "", [], 0.3)["flags"]
+    assert "truncated_end" not in check_clip({"tts_text": "Дав+ай, дав+ай!"}, "давай давай", _words("давай давай"), 0.8)["flags"]
+    assert "truncated_end" in check_clip({"tts_text": "Дав+ай, дав+ай!"}, "давай", _words("давай"), 0.6)["flags"]

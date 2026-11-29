@@ -322,3 +322,33 @@ def test_engine_job_carries_the_check_and_the_cache_keeps_audio_flags(tmp_path: 
     assert jobs[0]["audio_check"] == "retry" and jobs[0]["trim"] == TRIM
     meta = json.loads(Path(result.path).with_suffix(".json").read_text(encoding="utf-8"))
     assert meta["audio_flags"] == ["tail_noise"] and meta["takes"] == 3
+
+
+def test_acoustic_check_exception_does_not_beat_checked_flagged_take(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An unchecked take (acoustic check raised) must never outrank a checked flagged take or stop retries early."""
+    from voiceover import f5_worker
+
+    calls = 0
+    real_check = f5_worker.take_audio_flags
+
+    def flaky_check(wav: np.ndarray, rate: int, trim: dict[str, Any]) -> tuple[list[str], list[str]]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("boom")
+        return real_check(wav, rate, trim)
+
+    monkeypatch.setattr(f5_worker, "take_audio_flags", flaky_check)
+    takes = [(_voice(True), GOOD), (_voice(False), GOOD), (_voice(True), GOOD)]
+    entry, made = _run_job(monkeypatch, tmp_path, takes, "retry", attempts=3)
+    assert made == 3 and calls == 3
+    assert entry["takes"] == 1 and entry["audio_flags"] == ["tail_noise"]
+
+
+def test_single_attempt_runs_acoustic_check_without_extra_takes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    entry, made = _run_job(monkeypatch, tmp_path, [(_voice(True), GOOD), (_voice(False), GOOD)], "retry", attempts=1)
+    assert made == 1 and entry["takes"] == 1 and entry["audio_flags"] == ["tail_noise"]

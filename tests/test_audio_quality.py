@@ -140,3 +140,29 @@ def test_result_is_json_ready_and_file_api(tmp_path: Path) -> None:
     result = check_audio_quality_file(path)
     data = json.loads(json.dumps(result.to_dict()))
     assert data["retry_flags"] == ["tail_noise"] and data["sample_rate"] == SR and data["version"] == 1
+
+
+def test_int16_pcm_matches_float32() -> None:
+    clean_f = speech_like()
+    clean_i16 = np.round(clean_f * 32768.0).astype(np.int16)
+    res_f = check_audio_quality(clean_f, SR)
+    res_i16 = check_audio_quality(clean_i16, SR)
+    assert res_i16.flags == res_f.flags == []
+    assert res_i16.metrics["level"]["p90_frame_rms_dbfs"] == pytest.approx(
+        res_f.metrics["level"]["p90_frame_rms_dbfs"], abs=0.05
+    )
+
+    # Normal int16 sine with amplitude 3000 (~-20 dBFS) must not trigger clipping.
+    t = np.arange(SR) / SR
+    sine_i16 = np.round(3000 * np.sin(2 * np.pi * 220 * t)).astype(np.int16)
+    assert "clipping" not in check_audio_quality(sine_i16, SR).flags
+
+    # Full-scale int16 clipping is still caught.
+    clipped_i16 = np.clip(np.round(clean_f * 14 * 32768.0), -32768, 32767).astype(np.int16)
+    assert "clipping" in check_audio_quality(clipped_i16, SR).retry_flags
+
+    # Tail noise on int16 matches float32.
+    noisy_f = speech_like()
+    noisy_f[-SR // 5:] = np.random.default_rng(6).normal(0, 0.005, SR // 5)
+    noisy_i16 = np.round(noisy_f * 32768.0).astype(np.int16)
+    assert check_audio_quality(noisy_i16, SR).retry_flags == ["tail_noise"]

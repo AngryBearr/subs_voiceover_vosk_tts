@@ -70,13 +70,16 @@ class Take:
     audio_flags: list[str] | None = None
 
 
-def take_rank(score: float, text_bad: bool, audio_bad: bool, audio_check: str = "retry") -> tuple[float, ...]:
-    """Sort key of a take, lower is better. With ``audio_check="retry"``: clean by text and sound, then clean by text
-    with an acoustic flag, then with a text flag (the acoustic flags do not matter there), by score inside each group;
-    otherwise the score alone (the worker before the acoustic check)."""
+def take_rank(score: float, text_bad: bool, audio_bad: bool, audio_check: str = "retry",
+              audio_error: bool = False) -> tuple[float, ...]:
+    """Sort key of a take, lower is better. With ``audio_check="retry"``: clean by text and verified sound (tier 0),
+    then clean by text with an acoustic flag (tier 1), then clean by text whose acoustic check failed (tier 2, so an
+    unchecked take never outranks a verified one), then with a text flag (acoustic flags do not matter there), by score
+    inside each group; otherwise the score alone (the worker before the acoustic check)."""
     if audio_check != "retry":
         return (score,)
-    return (float(text_bad), float(audio_bad and not text_bad), score)
+    audio_tier = 0.0 if text_bad else (2.0 if audio_error else (1.0 if audio_bad else 0.0))
+    return (float(text_bad), audio_tier, score)
 
 
 def take_audio_flags(wav: np.ndarray, rate: int, trim: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -259,6 +262,7 @@ def run(job: dict[str, Any]) -> list[dict[str, Any]]:
                     score += STRESS_SCORE * wrong_words(stress)
                 audio_flags: list[str] | None = None
                 audio_bad = False
+                audio_error = False
                 if audio_check != "off":
                     with timer.phase("check"):
                         try:
@@ -266,13 +270,14 @@ def run(job: dict[str, Any]) -> list[dict[str, Any]]:
                         except Exception as exc:  # noqa: BLE001 - the acoustic check must never cost the line
                             log.warning("acoustic check failed for %s: %s", item["key"], exc)
                             retry_audio = []
+                            audio_error = True
                     audio_bad = bool(retry_audio)
                 text_bad = bool(check and (set(RETRY_FLAGS) & set(check["flags"]) or (retry_lost and lost)
                                            or wrong_words(stress)))
-                rank = take_rank(score, text_bad, audio_bad, audio_check)
+                rank = take_rank(score, text_bad, audio_bad, audio_check, audio_error=audio_error)
                 if best is None or rank < best.rank:
                     best = Take(rank, wav, attempt, check, stress, audio_flags)
-                if not check or not (text_bad or (audio_check == "retry" and audio_bad)):
+                if not check or not (text_bad or (audio_check == "retry" and (audio_bad or audio_error))):
                     break
             assert best is not None
             wav_tmp = Path(item["out_wav"]).with_name(f".{Path(item['out_wav']).name}.tmp")

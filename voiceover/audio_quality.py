@@ -138,7 +138,9 @@ def _clicks(x: np.ndarray, sample_rate: int, threshold: float, start: int = 0) -
 
 
 def _mono(audio: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """``(mono, channels)``: (samples, channels) input, or (channels, samples) when that is clearly the shape."""
+    """``(mono, channels)`` normalized to float64 in [-1, 1] for integer PCM, or as-is for floating point.
+
+    Accepts 1-D mono or 2-D ``(samples, channels)`` / ``(channels, samples)`` arrays."""
     data = np.asarray(audio)
     if data.ndim == 1:
         channels = data[:, None]
@@ -146,7 +148,14 @@ def _mono(audio: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         channels = data.T if data.shape[0] <= 8 < data.shape[1] else data
     else:
         raise ValueError(f"audio must be 1-D or 2-D, got shape {data.shape}")
-    channels = channels.astype(np.float64, copy=False)
+    if np.issubdtype(channels.dtype, np.signedinteger):
+        scale = float(-np.iinfo(channels.dtype).min)
+        channels = channels.astype(np.float64) / scale
+    elif np.issubdtype(channels.dtype, np.unsignedinteger):
+        mid = (float(np.iinfo(channels.dtype).max) + 1.0) / 2.0
+        channels = (channels.astype(np.float64) - mid) / mid
+    else:
+        channels = channels.astype(np.float64, copy=False)
     return channels.mean(axis=1), channels
 
 
