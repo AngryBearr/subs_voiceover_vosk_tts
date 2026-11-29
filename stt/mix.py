@@ -100,12 +100,13 @@ def match_voice_dynamics(voice: np.ndarray, reference: np.ndarray, sample_rate: 
                          inplace: bool = False) -> np.ndarray:
     """Gently match relative speech contrast, not absolute English/Russian recording levels.
 
-    Compare 150 ms RMS windows every 15 ms, with medians over Russian speech above -45 dBFS.
-    The bounded correction fades to zero when the reference is 10..20 dB below its median
-    (translated speech can outlast the English). A forward/backward one-pole smoother and
-    sample interpolation avoid gain steps. Only the output and small frame curves span the track;
-    mono conversion, RMS scratch and gain application stay block-sized. A short reference ends
-    in silence. ``inplace`` reuses writable floating-point input, otherwise returns a float32 copy.
+    Compare 150 ms RMS windows every 15 ms, with reference median over frames where both Russian
+    and original speech are above -45 dBFS (so a longer Russian tail does not pull the median down).
+    The bounded correction fades smoothly to zero when the reference drops 6..12 dB below its median
+    (protecting translated tails during English fade-outs/pauses). A forward/backward one-pole smoother
+    and sample interpolation avoid gain steps. Only the output and small frame curves span the track;
+    mono conversion, RMS scratch and gain application stay block-sized. A short reference ends in
+    silence. ``inplace`` reuses writable floating-point input, otherwise returns a float32 copy.
     """
     if voice.ndim != 1 or reference.ndim not in (1, 2) or (
             reference.ndim == 2 and reference.shape[1] not in (1, 2)):
@@ -127,12 +128,16 @@ def match_voice_dynamics(voice: np.ndarray, reference: np.ndarray, sample_rate: 
     active = voice_db > -45.0
     if not active.any() or not strength:
         return out
-    voice_median, ref_median = np.median(voice_db[active]), np.median(ref_db[active])
+    ref_active = active & (ref_db > -45.0)
+    if not ref_active.any():
+        return out  # no usable reference speech; never attenuate Russian speech against silence
+    voice_median, ref_median = float(np.median(voice_db[active])), float(np.median(ref_db[ref_active]))
     if ref_median <= -80.0:
-        return out  # no usable reference; never attenuate Russian speech against silence
-    gain = np.clip(strength * ((ref_db - ref_median) - (voice_db - voice_median)),
+        return out
+    ref_rel = ref_db - ref_median
+    gain = np.clip(strength * (ref_rel - (voice_db - voice_median)),
                    min_gain_db, max_gain_db)
-    gain *= np.clip((ref_db - ref_median + 20.0) / 10.0, 0.0, 1.0)
+    gain *= np.clip((ref_rel + 12.0) / 6.0, 0.0, 1.0)
     gain[~active] = 0.0
     alpha = -np.expm1(-hop / (sample_rate * smooth_s))
     for indices in (range(len(gain)), range(len(gain) - 1, -1, -1)):

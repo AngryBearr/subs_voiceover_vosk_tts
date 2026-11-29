@@ -20,7 +20,8 @@ RATE = 1000
 
 def _levels() -> tuple[np.ndarray, np.ndarray]:
     voice = np.full(24 * RATE, 0.1, np.float32)
-    reference = np.repeat(np.array([0.04, 0.1, 0.5], np.float32), 8 * RATE)
+    # Quiet segment at -6 dB below median (0.05 vs 0.1), loud segment at +14 dB (0.5 vs 0.1).
+    reference = np.repeat(np.array([0.05, 0.1, 0.5], np.float32), 8 * RATE)
     return voice, reference
 
 
@@ -30,10 +31,14 @@ def _gain(out: np.ndarray, voice: np.ndarray) -> np.ndarray:
 
 def test_quiet_loud_and_hard_bounds() -> None:
     voice, ref = _levels()
-    gain = _gain(mixer.match_voice_dynamics(voice, ref, RATE), voice)
+    gain = _gain(mixer.match_voice_dynamics(voice, ref, RATE, strength=0.75), voice)
     assert -4.00001 <= gain.min() < -3.9
     assert 2.9 < gain.max() <= 3.00001
     assert abs(gain[12 * RATE]) < 0.01
+    # Default strength=0.6 still attenuates a -6 dB whisper strongly (~-3.6 dB) and caps loud boosts at +3 dB.
+    default_gain = _gain(mixer.match_voice_dynamics(voice, ref, RATE), voice)
+    assert -3.7 <= default_gain.min() <= -3.5
+    assert 2.9 < default_gain.max() <= 3.00001
     # Recording-level differences are not a reason to turn the Russian track up or down.
     same_contrast = mixer.match_voice_dynamics(voice, np.full_like(voice, 0.5), RATE)
     np.testing.assert_array_equal(same_contrast, voice)
@@ -48,13 +53,29 @@ def test_existing_voice_contrast_is_not_applied_twice() -> None:
 def test_reference_dropout_and_short_reference_protect_russian_tail() -> None:
     voice = np.full(20 * RATE, 0.1, np.float32)
     ref = np.full_like(voice, 0.2)
-    ref[4 * RATE:7 * RATE] *= 0.4
+    ref[4 * RATE:7 * RATE] *= 0.5  # -6 dB whisper
     ref[14 * RATE:] = 0
     out = mixer.match_voice_dynamics(voice, ref, RATE)
     assert _gain(out, voice)[6 * RATE] < -3
     np.testing.assert_allclose(out[17 * RATE:], voice[17 * RATE:], atol=2e-6)
     short = mixer.match_voice_dynamics(voice, ref[:14 * RATE], RATE)
     np.testing.assert_allclose(short, out, atol=1e-7)
+
+
+def test_english_fade_tail_and_long_russian_tail_do_not_swing_gain() -> None:
+    """Fading English tail (-10 dB before silence) must not bias the median upward or deeply dip Russian speech."""
+    voice = np.full(6 * RATE, 0.1, np.float32)
+    ref = np.concatenate([
+        np.full(3 * RATE, 0.2, np.float32),
+        np.full(1 * RATE, 0.2 * 10 ** (-10.0 / 20.0), np.float32),
+        np.zeros(2 * RATE, np.float32),
+    ])
+    gain = _gain(mixer.match_voice_dynamics(voice, ref, RATE), voice)
+    # Normal speech (first 2 s) stays unbiased near 0 dB despite 2 s of trailing English silence.
+    assert abs(float(gain[RATE])) < 0.05
+    # Fading English tail (-10 dB) causes at most a mild ~1.1 dB dip, never a -3 dB plunge.
+    assert gain.min() > -1.2
+    assert gain.max() < 0.05
 
 
 def test_smooth_gain_has_no_steps_at_reference_changes() -> None:
