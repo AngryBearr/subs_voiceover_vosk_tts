@@ -136,10 +136,8 @@ def trim_edges(audio: np.ndarray, sr: int, *, dbfs: float, pad_ms: int) -> tuple
     return data[first:last], removed_ms
 
 
-def postprocess_wav(path: Path, trim: dict[str, Any]) -> tuple[float, float, int, int]:
-    """Apply the production post-chain in place; return raw/final seconds and stats."""
-    data, sr = sf.read(str(path), always_2d=True, dtype="float32")
-    raw_sec = data.shape[0] / sr
+def postprocess_audio(data: np.ndarray, sr: int, trim: dict[str, Any]) -> tuple[np.ndarray, int, int]:
+    """The production post-chain on audio (samples, channels): ``(audio, edge_trimmed_ms, reduced_pauses)``."""
     edge_ms = 0
     if trim.get("edge_enabled", True):
         data, edge_ms = trim_edges(data, sr, dbfs=float(trim.get("edge_dbfs", -40.0)),
@@ -149,6 +147,14 @@ def postprocess_wav(path: Path, trim: dict[str, Any]) -> tuple[float, float, int
         data, reduced = reduce_silence_audio(data, sr, silence_dbfs=float(trim.get("silence_dbfs", -35.0)),
                                              threshold_sec=float(trim.get("threshold_sec", 0.5)),
                                              target_sec=float(trim.get("target_sec", 0.2)))
+    return data, edge_ms, reduced
+
+
+def postprocess_wav(path: Path, trim: dict[str, Any]) -> tuple[float, float, int, int]:
+    """Apply the production post-chain in place; return raw/final seconds and stats."""
+    data, sr = sf.read(str(path), always_2d=True, dtype="float32")
+    raw_sec = data.shape[0] / sr
+    data, edge_ms, reduced = postprocess_audio(data, sr, trim)
     tmp = path.with_name(f".{path.name}.tmp")  # the clip is replaced whole: a stop here keeps the unprocessed one
     sf.write(str(tmp), data, sr, format="WAV")
     fsync_file(tmp)

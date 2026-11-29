@@ -25,6 +25,13 @@ Vocos) bit for bit, with the prepared reference kept for the whole job. A line F
 (long text for its reference) is made piece by piece in order, where F5 runs the pieces in parallel threads
 that draw the random noise in any order (so such takes were not reproducible). ``compile`` in the job wraps the DiT in
 ``torch.compile`` (faster, slightly different audio, ~40 s to compile at the start).
+
+Every take is also checked for acoustic defects (``voiceover.audio_quality``) after the engine's post-chain (edge trim
+and pause reduction, ``trim`` in the job), as it will be cached. ``audio_check`` in the job: ``"retry"`` (default) makes
+another take within ``attempts`` when a take passes the speech check but has an acoustic flag worth a retry (noise tail,
+click, clipping, silence) and ranks the takes clean by text and sound > clean by text with an acoustic flag > with a
+text flag, by score inside each group, so a take good by text is never given up for one that is not; ``"report"`` only
+records the flags; ``"off"`` skips the check. The winner's flags are recorded as ``audio_flags``.
 """
 
 from __future__ import annotations
@@ -34,7 +41,7 @@ import logging
 import os
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -48,6 +55,39 @@ log = logging.getLogger("voiceover.f5_worker")
 
 MODEL_CFG = {"dim": 1024, "depth": 22, "heads": 16, "ff_mult": 2, "text_dim": 512, "conv_layers": 4}
 LOST_WORD_SCORE = 0.15  # per word of the text not heard (the speech check skips words under 3 letters)
+AUDIO_CHECK_MODES = ("retry", "report", "off")
+
+
+@dataclass
+class Take:
+    """One take of a line and what was found in it; ``rank`` orders the takes (lower is better)."""
+
+    rank: tuple[float, ...]
+    wav: np.ndarray
+    attempt: int
+    check: dict[str, Any] | None
+    stress: list[dict[str, Any]] = field(default_factory=list)
+    audio_flags: list[str] | None = None
+
+
+def take_rank(score: float, text_bad: bool, audio_bad: bool, audio_check: str = "retry") -> tuple[float, ...]:
+    """Sort key of a take, lower is better. With ``audio_check="retry"``: clean by text and sound, then clean by text
+    with an acoustic flag, then with a text flag (the acoustic flags do not matter there), by score inside each group;
+    otherwise the score alone (the worker before the acoustic check)."""
+    if audio_check != "retry":
+        return (score,)
+    return (float(text_bad), float(audio_bad and not text_bad), score)
+
+
+def take_audio_flags(wav: np.ndarray, rate: int, trim: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """``(flags, retry_flags)`` of a take after the engine's post-chain (as it will be cached)."""
+    from voiceover.audio_quality import check_audio_quality
+    from voiceover.engine import postprocess_audio
+
+    data = np.asarray(wav, dtype=np.float32)
+    processed, _, _ = postprocess_audio(data if data.ndim == 2 else data[:, None], rate, trim)
+    result = check_audio_quality(processed, rate)
+    return result.flags, result.retry_flags
 
 
 @dataclass
@@ -154,7 +194,7 @@ def run(job: dict[str, Any]) -> list[dict[str, Any]]:
     from f5_tts.model import DiT
     from huggingface_hub import hf_hub_download
 
-    from voiceover.speech_check import (Recognizer, check_audio, check_clip, clip_score, leading_extra,
+    from voiceover.speech_check import (RETRY_FLAGS, Recognizer, check_audio, check_clip, clip_score, leading_extra,
                                         missing_words, plain_words)
     from voiceover.stress_listen import STRESS_SCORE, StressListener, hear, record, wrong_words
 
@@ -168,6 +208,9 @@ def run(job: dict[str, Any]) -> list[dict[str, Any]]:
     recognizer = Recognizer(job.get("device", "cuda")) if job.get("attempts", 3) > 1 else None
     prefix, slack = str(job.get("prefix", "")), float(job.get("slack_s", 0.0))
     retry_lost = bool(job.get("retry_lost_words", False))
+    audio_check, trim = str(job.get("audio_check", "retry")), dict(job.get("trim") or {})
+    if audio_check not in AUDIO_CHECK_MODES:
+        raise ValueError(f"audio_check must be one of {AUDIO_CHECK_MODES}, got {audio_check!r}")
     listener = StressListener(job.get("device", "cuda")) if recognizer and any(i.get("listen") for i in job["items"]) \
         else None
     ref_seconds: dict[str, float] = {}
@@ -178,7 +221,7 @@ def run(job: dict[str, Any]) -> list[dict[str, Any]]:
         ref = item["ref_wav"]
         if ref not in ref_seconds:
             ref_seconds[ref] = sf.info(ref).duration
-        best: tuple[float, np.ndarray, int, dict[str, Any] | None, list[dict[str, Any]]] | None = None
+        best: Take | None = None
         listen = set(item.get("listen") or []) if listener else set()
         first_seed = int(item.get("take_seed", 1234))
         try:
@@ -214,23 +257,37 @@ def run(job: dict[str, Any]) -> list[dict[str, Any]]:
                     with timer.phase("stress"):
                         stress = hear(listener, wav, rate, item["text"], listen)  # type: ignore[arg-type]
                     score += STRESS_SCORE * wrong_words(stress)
-                if best is None or score < best[0]:
-                    best = (score, wav, attempt, check, stress)
-                if not check or not ({"pronunciation", "drawn_out"} & set(check["flags"]) or (retry_lost and lost)
-                                     or wrong_words(stress)):
+                audio_flags: list[str] | None = None
+                audio_bad = False
+                if audio_check != "off":
+                    with timer.phase("check"):
+                        try:
+                            audio_flags, retry_audio = take_audio_flags(wav, rate, trim)
+                        except Exception as exc:  # noqa: BLE001 - the acoustic check must never cost the line
+                            log.warning("acoustic check failed for %s: %s", item["key"], exc)
+                            retry_audio = []
+                    audio_bad = bool(retry_audio)
+                text_bad = bool(check and (set(RETRY_FLAGS) & set(check["flags"]) or (retry_lost and lost)
+                                           or wrong_words(stress)))
+                rank = take_rank(score, text_bad, audio_bad, audio_check)
+                if best is None or rank < best.rank:
+                    best = Take(rank, wav, attempt, check, stress, audio_flags)
+                if not check or not (text_bad or (audio_check == "retry" and audio_bad)):
                     break
             assert best is not None
             wav_tmp = Path(item["out_wav"]).with_name(f".{Path(item['out_wav']).name}.tmp")
             with timer.phase("write"):
-                sf.write(str(wav_tmp), best[1], rate, subtype="PCM_16", format="WAV")  # whole or not at all
+                sf.write(str(wav_tmp), best.wav, rate, subtype="PCM_16", format="WAV")  # whole or not at all
                 fsync_file(wav_tmp)
                 os.replace(wav_tmp, item["out_wav"])
-            entry: dict[str, Any] = {"key": item["key"], "seed": first_seed + best[2], "takes": best[2] + 1,
+            entry: dict[str, Any] = {"key": item["key"], "seed": first_seed + best.attempt, "takes": best.attempt + 1,
                                      "error": None}
-            if best[3]:
-                entry["check"] = {k: best[3][k] for k in ("cer", "stretch", "flags", "heard")}
+            if best.check:
+                entry["check"] = {k: best.check[k] for k in ("cer", "stretch", "flags", "heard")}
             if listen:
-                entry["stress"] = record(item["listen"], best[4])
+                entry["stress"] = record(item["listen"], best.stress)
+            if best.audio_flags is not None:
+                entry["audio_flags"] = best.audio_flags
             entry.update(attempts_run=timer.attempts, timing=timer.record())
             # written after the WAV: an interrupted job leaves its finished lines for the next run
             write_text_atomic(Path(item["out_wav"]).with_suffix(".take.json"), json.dumps(entry, ensure_ascii=False))

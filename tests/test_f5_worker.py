@@ -158,3 +158,167 @@ def test_compile_option_reaches_the_worker_and_changes_the_cache(tmp_path: Path,
     monkeypatch.setattr(engine_f5, "run_worker", fake_run_worker)
     compiled.synthesize_many([PreparedText("c1", "a", "Прив+ет.", "ok")], tmp_path / "cache")
     assert jobs[0]["compile"] is True
+
+
+# --- take selection with the acoustic check -----------------------------------------------------------------------
+
+TEXT = "Прив+ет, к+ак дел+а у в+ас сег+одня?"
+GOOD, BAD = "привет как дела у вас сегодня", "привет"
+TRIM = {"edge_dbfs": -40.0, "edge_pad_ms": 30, "silence_dbfs": -35.0, "threshold_sec": 0.5, "target_sec": 0.2}
+
+
+def _voice(noise_tail: bool) -> np.ndarray:
+    t = np.arange(2 * RATE) / RATE
+    envelope = (0.65 + 0.35 * np.sin(2 * np.pi * 3 * t)) * np.minimum(t / 0.08, 1) * np.minimum((2 - t) / 0.12, 1)
+    wav = np.concatenate([0.15 * envelope * np.sin(2 * np.pi * 140 * t), np.zeros(RATE // 4)]).astype(np.float32)
+    if noise_tail:
+        wav[-RATE // 4:] = np.random.default_rng(7).normal(0, 0.006, RATE // 4)
+    return wav
+
+
+def test_take_rank_orders_text_then_sound_then_score() -> None:
+    from voiceover.f5_worker import take_rank
+
+    clean, flagged, bad = take_rank(0.5, False, False), take_rank(0.01, False, True), take_rank(0.0, True, False)
+    assert clean < flagged < bad
+    assert take_rank(0.0, True, True) == take_rank(0.0, True, False)  # sound does not matter among text-bad takes
+    assert take_rank(0.2, False, False) < take_rank(0.3, False, False)
+    assert take_rank(0.5, False, False, "report") > take_rank(0.01, False, True, "report")  # score alone, as before
+
+
+def test_take_audio_flags_checks_the_post_processed_take() -> None:
+    from voiceover.f5_worker import take_audio_flags
+
+    assert take_audio_flags(_voice(False), RATE, TRIM) == ([], [])
+    flags, retry = take_audio_flags(_voice(True), RATE, TRIM)
+    assert retry == ["tail_noise"] and "tail_noise" in flags
+
+
+def _run_job(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, takes: list[tuple[np.ndarray, str]],
+             audio_check: str | None = "retry", attempts: int = 3) -> tuple[dict[str, Any], int]:
+    """Run ``f5_worker.run`` with fake F5 / GigaAM: take ``i`` is ``takes[i]`` (wave, heard text)."""
+    import sys
+    import types
+
+    import huggingface_hub
+
+    from voiceover import f5_worker, speech_check
+
+    utils = types.ModuleType("f5_tts.infer.utils_infer")
+    utils.load_model = lambda *a, **k: FakeModel()  # type: ignore[attr-defined]
+    utils.load_vocoder = lambda *a, **k: FakeVocoder()  # type: ignore[attr-defined]
+    model = types.ModuleType("f5_tts.model")
+    model.DiT = object  # type: ignore[attr-defined]
+    infer = types.ModuleType("f5_tts.infer")
+    infer.utils_infer = utils  # type: ignore[attr-defined]
+    for name, module in {"f5_tts": types.ModuleType("f5_tts"), "f5_tts.infer": infer,
+                         "f5_tts.infer.utils_infer": utils, "f5_tts.model": model}.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda repo, name: name)
+    made: list[int] = []
+
+    def synthesize(self: Any, ref_wav: str, ref_text: str, gen_text: str, nfe: int, fix: float) -> tuple[Any, int]:
+        made.append(1)
+        return takes[len(made) - 1][0], RATE
+
+    class Recognizer:
+        def __init__(self, device: str) -> None:
+            pass
+
+        def __call__(self, audio: np.ndarray, rate: int) -> tuple[str, list[tuple[str, float, float]]]:
+            heard = takes[len(made) - 1][1]
+            return heard, [(w, 0.3 * i, 0.3 * i + 0.25) for i, w in enumerate(heard.split())]
+
+    monkeypatch.setattr(f5_worker.DirectF5Synthesizer, "synthesize", synthesize)
+    monkeypatch.setattr(speech_check, "Recognizer", Recognizer)
+    ref = tmp_path / "ref.wav"
+    sf.write(str(ref), np.zeros(RATE, dtype=np.float32), RATE)
+    job: dict[str, Any] = {"attempts": attempts, "device": "cpu", "trim": TRIM,
+                           "items": [{"key": "k1", "text": TEXT, "ref_wav": str(ref), "ref_text": "Hello.",
+                                      "duration": 2.0, "out_wav": str(tmp_path / "k1.wav")}]}
+    if audio_check is not None:
+        job["audio_check"] = audio_check
+    [entry] = f5_worker.run(job)
+    assert entry["error"] is None, entry
+    return entry, len(made)
+
+
+def test_noise_tail_gets_another_take_and_the_clean_one_wins(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    entry, made = _run_job(monkeypatch, tmp_path, [(_voice(True), GOOD), (_voice(False), GOOD), (_voice(False), GOOD)])
+    assert made == 2 and entry["takes"] == 2 and entry["audio_flags"] == [] and entry["check"]["flags"] == []
+    assert entry["seed"] == 1235
+
+
+def test_text_good_take_with_noise_is_never_given_up_for_a_text_bad_one(monkeypatch: pytest.MonkeyPatch,
+                                                                         tmp_path: Path) -> None:
+    entry, made = _run_job(monkeypatch, tmp_path, [(_voice(True), GOOD), (_voice(False), BAD), (_voice(True), BAD)])
+    assert made == 3 and entry["takes"] == 1 and entry["audio_flags"] == ["tail_noise"]
+    assert entry["check"]["flags"] == []
+    written, _ = sf.read(str(tmp_path / "k1.wav"), dtype="float32")
+    assert len(written) == len(_voice(True))
+
+
+def test_text_bad_first_take_is_replaced_by_a_text_good_noisy_one(monkeypatch: pytest.MonkeyPatch,
+                                                                   tmp_path: Path) -> None:
+    entry, made = _run_job(monkeypatch, tmp_path, [(_voice(False), BAD), (_voice(True), GOOD), (_voice(True), GOOD)])
+    assert made == 3 and entry["takes"] == 2 and entry["audio_flags"] == ["tail_noise"]
+
+
+def test_report_and_off_modes_do_not_retry_for_sound(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    takes = [(_voice(True), GOOD), (_voice(False), GOOD)]
+    report, made = _run_job(monkeypatch, tmp_path, takes, "report")
+    assert made == 1 and report["takes"] == 1 and report["audio_flags"] == ["tail_noise"]
+    off, made = _run_job(monkeypatch, tmp_path, takes, "off")
+    assert made == 1 and "audio_flags" not in off
+    with pytest.raises(ValueError):
+        _run_job(monkeypatch, tmp_path, takes, "always")
+
+
+def test_default_mode_is_retry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    entry, made = _run_job(monkeypatch, tmp_path, [(_voice(True), GOOD), (_voice(False), GOOD)], None)
+    assert made == 2 and entry["audio_flags"] == []
+
+
+def test_engine_sends_the_audio_check_and_trim_and_keeps_the_cache_identity(tmp_path: Path) -> None:
+    from voiceover import engine_f5
+
+    python = tmp_path / "python"
+    python.write_text("")
+    wav = tmp_path / "ref.wav"
+    sf.write(str(wav), np.zeros(RATE, dtype=np.float32), RATE)
+    wav.with_suffix(".txt").write_text("Hello there.")
+    plain = engine_f5.F5Engine({"voice": str(wav), "python": str(python)})
+    report = engine_f5.F5Engine({"voice": str(wav), "python": str(python), "audio_check": "report"})
+    assert plain.audio_check == "retry" and report.audio_check == "report"
+    assert plain.synth_identity() == report.synth_identity()  # cached takes stay valid
+    assert "audio_check" not in plain.synth_identity()
+    with pytest.raises(ValueError):
+        engine_f5.F5Engine({"voice": str(wav), "python": str(python), "audio_check": "maybe"})
+
+
+def test_engine_job_carries_the_check_and_the_cache_keeps_audio_flags(tmp_path: Path,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    from voiceover import engine_f5
+    from voiceover.engine import PreparedText
+
+    python = tmp_path / "python"
+    python.write_text("")
+    ref = tmp_path / "ref.wav"
+    sf.write(str(ref), np.zeros(RATE, dtype=np.float32), RATE)
+    ref.with_suffix(".txt").write_text("Hello there.")
+    engine = engine_f5.F5Engine({"voice": str(ref), "python": str(python), "trim": TRIM})
+    jobs: list[dict[str, Any]] = []
+
+    def fake_run_worker(env: str, args: list[str], log_path: Path, **kwargs: Any) -> None:
+        job = json.loads(Path(args[0]).read_text(encoding="utf-8"))
+        jobs.append(job)
+        for item in job["items"]:
+            sf.write(item["out_wav"], _voice(True), RATE)
+        Path(args[1]).write_text(json.dumps([{"key": i["key"], "error": None, "seed": 1234, "takes": 3,
+                                              "audio_flags": ["tail_noise"]} for i in job["items"]]))
+
+    monkeypatch.setattr(engine_f5, "run_worker", fake_run_worker)
+    [result] = engine.synthesize_many([PreparedText("c1", "a", "Прив+ет.", "ok")], tmp_path / "cache")
+    assert jobs[0]["audio_check"] == "retry" and jobs[0]["trim"] == TRIM
+    meta = json.loads(Path(result.path).with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["audio_flags"] == ["tail_noise"] and meta["takes"] == 3

@@ -114,6 +114,12 @@ class F5Engine(VoskEngine):
         self.listen_stress = bool(config.get("listen_stress", True))  # takes heard for the checked words' stress
         # torch.compile of the DiT in the worker: faster synthesis, ~40 s to compile per run, audio not bit for bit
         self.compile = bool(config.get("compile", False))
+        # acoustic check of every take in the worker (voiceover.audio_quality): "retry" takes again within the attempts
+        # when a take is clean by text but has a noise tail / click / clipping / silence, "report" only records it.
+        # Not part of the cache identity: it changes only which new take is kept, cached takes stay valid.
+        self.audio_check = str(config.get("audio_check", "retry"))
+        if self.audio_check not in ("retry", "report", "off"):
+            raise ValueError(f"F5 audio_check must be retry, report or off, got {self.audio_check!r}")
         self.python = worker_python(ENV_WORKERS["f5"],
                                     Path(str(config.get("python", REPO_ROOT / "f5_env" / "bin" / "python"))))
         self.normalization = dict(config.get("normalization", {}))
@@ -219,7 +225,7 @@ class F5Engine(VoskEngine):
                 entry = {"path": str(wav), "sha256": _sha256_file(wav), "raw_sec": raw_sec, "speech_sec": speech_sec,
                          "edge_trimmed_ms": edge_ms, "reduced_pauses": reduced, "error": None, "tts_text": item["text"],
                          "voice": item["ref_wav"],
-                         **{k: result[k] for k in ("seed", "takes", "check", "stress") if k in result}}
+                         **{k: result[k] for k in ("seed", "takes", "check", "stress", "audio_flags") if k in result}}
                 write_cache_entry(cache_dir / f"{key}.json", entry)
                 (cache_dir / f"{key}.take.json").unlink(missing_ok=True)
             entries[key] = entry
@@ -240,6 +246,7 @@ class F5Engine(VoskEngine):
             job.write_text(json.dumps({"model": self.repo, "nfe": self.nfe, "attempts": self.attempts,
                                        "device": self.device, "prefix": self.prefix, "slack_s": self.slack_s,
                                        "retry_lost_words": self.retry_lost_words, "compile": self.compile,
+                                       "audio_check": self.audio_check, "trim": self.trim,
                                        "items": items,
                                        "stats_path": str(cache_dir / "f5_timing.json")},
                                       ensure_ascii=False), encoding="utf-8")
