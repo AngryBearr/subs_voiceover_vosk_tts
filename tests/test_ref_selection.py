@@ -295,34 +295,34 @@ def test_export_keeps_calm_reunion_over_rough_game_clip(
 def test_manner_similarity_keeps_zero_spreads() -> None:
     steady = {"f0_median_hz": 180.0, "f0_iqr_semitones": 0.0, "rms_p90_p10_db": 0.0}
     expressive = {"f0_median_hz": 180.0, "f0_iqr_semitones": 7.0, "rms_p90_p10_db": 18.0}
-    assert ref_quality.manner_similarity(steady, steady) == 1.0
+    assert manner_similarity(steady, steady) == 1.0
     # Zero spread must count as an actual measurement (not missing), lowering similarity well below 1.0.
-    assert ref_quality.manner_similarity(steady, expressive) < 0.6
-    assert ref_quality.manner_similarity({"f0_iqr_semitones": 0.0}, {"f0_iqr_semitones": 0.0}) == 1.0
+    assert manner_similarity(steady, expressive) < 0.6
+    assert manner_similarity({"f0_iqr_semitones": 0.0}, {"f0_iqr_semitones": 0.0}) == 1.0
 
 
 def test_int16_pcm_and_edge_inputs_in_measure_speech_manner() -> None:
     f_clip = calm_speech(seconds=4.0)
     i16_clip = np.round(f_clip * 32768.0).astype(np.int16)
-    mf = ref_quality.measure_speech_manner(f_clip, RATE, "Hello world")
-    mi = ref_quality.measure_speech_manner(i16_clip, RATE, "Hello world")
+    mf = measure_speech_manner(f_clip, RATE, "Hello world")
+    mi = measure_speech_manner(i16_clip, RATE, "Hello world")
     assert mi["calmness_score"] == pytest.approx(mf["calmness_score"], abs=0.02)
     assert mi["f0_median_hz"] == pytest.approx(mf["f0_median_hz"], abs=1.0)
     # Quiet int16 (~-70 dBFS) must match float32 and be treated as silence, not active speech.
     quiet_f = np.full(RATE, 3e-4, dtype=np.float32)
     quiet_i16 = np.round(quiet_f * 32768.0).astype(np.int16)
-    assert ref_quality.measure_speech_manner(quiet_f, RATE)["calmness_score"] == 0.0
-    assert ref_quality.measure_speech_manner(quiet_i16, RATE)["calmness_score"] == 0.0
+    assert measure_speech_manner(quiet_f, RATE)["calmness_score"] == 0.0
+    assert measure_speech_manner(quiet_i16, RATE)["calmness_score"] == 0.0
     # Edge inputs: <100 ms, inf, pure white noise (no F0), and sample-major stereo (n, 2).
-    assert ref_quality.measure_speech_manner(f_clip[: int(0.05 * RATE)], RATE)["calmness_score"] == 0.0
+    assert measure_speech_manner(f_clip[: int(0.05 * RATE)], RATE)["calmness_score"] == 0.0
     bad = f_clip.copy()
     bad[10] = np.inf
-    assert ref_quality.measure_speech_manner(bad, RATE)["calmness_score"] == 0.0
+    assert measure_speech_manner(bad, RATE)["calmness_score"] == 0.0
     noise = np.random.default_rng(7).normal(0, 0.1, 2 * RATE).astype(np.float32)
-    mn = ref_quality.measure_speech_manner(noise, RATE)
+    mn = measure_speech_manner(noise, RATE)
     assert np.isnan(mn["f0_median_hz"]) and 0.0 <= mn["calmness_score"] <= 1.0
     stereo_sample_major = np.stack([f_clip, f_clip], axis=1)
-    ms = ref_quality.measure_speech_manner(stereo_sample_major, RATE, "Hello world")
+    ms = measure_speech_manner(stereo_sample_major, RATE, "Hello world")
     assert ms["calmness_score"] == pytest.approx(mf["calmness_score"], abs=1e-4)
 
 
@@ -354,7 +354,7 @@ def test_deep_search_does_not_stop_early_on_rough_clean_clip(tmp_path: Path, mon
 
     starts_seen: list[float] = []
 
-    def read(media: str, start: float, end: float, rate: int) -> np.ndarray:
+    def read(media: str, start: float, *args: Any) -> np.ndarray:
         starts_seen.append(start)
         sig = calm_speech() if start >= 19.0 else rough_speech()
         return np.stack([sig, sig])
