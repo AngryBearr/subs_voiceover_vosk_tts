@@ -68,9 +68,16 @@ def count_syllables(text: str) -> int:
 
 
 def _to_rate(audio: np.ndarray, sample_rate: int) -> np.ndarray:
-    mono = np.asarray(audio, dtype=np.float64)
+    raw = np.asarray(audio)
+    if np.issubdtype(raw.dtype, np.signedinteger):
+        mono = raw.astype(np.float64) / float(-np.iinfo(raw.dtype).min)
+    elif np.issubdtype(raw.dtype, np.unsignedinteger):
+        mid = (float(np.iinfo(raw.dtype).max) + 1.0) / 2.0
+        mono = (raw.astype(np.float64) - mid) / mid
+    else:
+        mono = raw.astype(np.float64, copy=False)
     if mono.ndim == 2:
-        mono = mono.mean(axis=0) if mono.shape[0] <= 2 else mono.mean(axis=1)
+        mono = mono.mean(axis=0) if mono.shape[0] <= 2 < mono.shape[1] else mono.mean(axis=1)
     if sample_rate == RATE:
         return mono
     from scipy.signal import resample_poly
@@ -216,16 +223,21 @@ def manner_similarity(ref_manner: dict[str, Any], cand_manner: dict[str, Any], t
     Compares pitch (median, in semitones), expressiveness (pitch IQR), dynamics (loudness p90-p10) and tempo
     (log ratio of syllables per second against the expected ``tempo_ratio`` of candidate to reference, when both
     have a tempo); a part missing on either side is left out. 0.0 when no part can be compared."""
-    def value(manner: dict[str, Any], key: str) -> float:
+    def value(manner: dict[str, Any], key: str, *, allow_zero: bool = False) -> float:
         x = manner.get(key)
-        return float(x) if isinstance(x, (int, float)) and math.isfinite(float(x)) and float(x) > 0 else math.nan
+        if not isinstance(x, (int, float)) or isinstance(x, bool):
+            return math.nan
+        val = float(x)
+        if not math.isfinite(val):
+            return math.nan
+        return val if (val >= 0.0 if allow_zero else val > 0.0) else math.nan
 
     diffs: dict[str, float] = {}
     a, b = value(ref_manner, "f0_median_hz"), value(cand_manner, "f0_median_hz")
     if math.isfinite(a) and math.isfinite(b):
         diffs["pitch"] = abs(12 * math.log2(b / a))
     for part, key in (("expressiveness", "f0_iqr_semitones"), ("dynamics", "rms_p90_p10_db")):
-        a, b = value(ref_manner, key), value(cand_manner, key)
+        a, b = value(ref_manner, key, allow_zero=True), value(cand_manner, key, allow_zero=True)
         if math.isfinite(a) and math.isfinite(b):
             diffs[part] = abs(a - b)
     a, b = value(ref_manner, "syllables_per_sec"), value(cand_manner, "syllables_per_sec")

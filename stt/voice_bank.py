@@ -881,9 +881,17 @@ def candidate_rank(c: dict[str, Any]) -> float:
     return round(float(c["score"]) - music_penalty(float(c["music_db"])) - reunion - calm_penalty(c.get("calmness")), 4)
 
 
+def max_possible_rank(c: dict[str, Any]) -> float:
+    """Upper bound on ``candidate_rank(c)`` before separation (zero music and roughness penalties)."""
+    reunion = REUNION_PENALTY if is_reunion_episode(c.get("episode")) else 0.0
+    return round(float(c["score"]) - reunion, 4)
+
+
 def is_settled(c: dict[str, Any]) -> bool:
-    """A found clip no deeper search can beat on the episode kind and the music: clean and from an ordinary episode."""
-    return c["music_db"] < MUSIC_DB and not is_reunion_episode(c.get("episode"))
+    """True when ``c`` incurs zero penalties (clean music, ordinary episode, calm speech if measured)."""
+    calm = c.get("calmness")
+    return (c["music_db"] < MUSIC_DB and not is_reunion_episode(c.get("episode"))
+            and (calm is None or float(calm) >= CALM_OK))
 
 
 def separation_pool(candidates: list[dict[str, Any]], top: int) -> list[dict[str, Any]]:
@@ -1022,11 +1030,15 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
                                   "stitched": bool(c.get("stitched")), "reunion": is_reunion_episode(c.get("episode")),
                                   "out": out, **extra})
 
-            for n, c in enumerate(ordered[:max(search_top, len(first))]):
+            window = ordered[:max(search_top, len(first))]
+            for n, c in enumerate(window):
                 if c["score"] < MIN_SAMPLE_SCORE:
                     continue
-                if n >= len(first) and found is not None and is_settled(found):
-                    break  # a clean ordinary clip is in hand: search no deeper
+                if n >= len(first) and found is not None:
+                    # Branch-and-bound: stop only when no remaining candidate can mathematically beat found["rank"].
+                    remaining_cap = max(max_possible_rank(rem) for rem in window[n:])
+                    if found["rank"] >= remaining_cap:
+                        break
                 try:
                     stereo = read(c)
                 except (OSError, ValueError, subprocess.CalledProcessError):
