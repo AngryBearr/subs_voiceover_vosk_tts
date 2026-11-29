@@ -19,8 +19,9 @@ Blind pack awaiting the user's ear: `/media/angrybear/new_large_storage/Survivor
   and 45 ms lead-in (`keep_tail_sec`, ≤25%) plus 15 ms cosine (half-Hann) fades (`fade_ms`); `hard_zero=True` /
   `--hard-zero` keeps the legacy splice bit-for-bit. Across 63 real bench clips (81 pauses; 21 ESpeech clips):
   median splice edge jump dropped from −45.0 dBFS (worst −35.2; ESpeech blind subset −43.8) to −167.3 dBFS
-  (blind subset −154.8; every `reduce_silence` gap < −125 dBFS), first-100 ms decay energy went −178 dB -> 0 dB,
-  clip durations stayed identical, no new clicks or tail noise. Blind tab `01_reduce_silence/` (12 groups).
+  (blind subset −154.8; every `reduce_silence` gap < −125 dBFS), first-100 ms decay energy went −180 dB -> 0 dB
+  (ESpeech subset −178 dB -> 0 dB), clip durations stayed identical, no new clicks or tail noise. Blind tab
+  `01_reduce_silence/` (12 groups).
 - **M2B — Opt-in voice dynamics matching (`stt/mix.py`, `stt/episode_media.py`, `stt_config.json`):**
   `output/exp_m2_20261129/loudness_dynamics_report.md`. Added `mix.match_dynamics` (`false` by default; bit-exact
   when off): 150 ms RMS / 15 ms hop, joint active median (`voice_db > -45` and `ref_db > -45`), bounded relative
