@@ -6,6 +6,8 @@ with the text the engine received (stress marks and punctuation removed, ё = е
 - pronunciation: character error rate (CER) and the words the ASR heard differently —
   abbreviations read letter by letter, swallowed endings, mumbled or skipped words (a clip is
   flagged above 15% CER or with a word not heard / heard less than 60% similar);
+- truncated end: the end of the line is not heard (its last words missing, or the last word heard as its own
+  beginning: "лучше" -> "луч"), at least 2 letters gone — short words too, which the word check skips;
 - tempo: speech rate in syllables per second and the most stretched word (its duration per
   letter against the clip's median), which catches drawn-out phrases;
 - stress is not judged here: from audio it could not be told reliably (see
@@ -46,6 +48,9 @@ WORD_SIMILARITY_FLAG = 0.6  # ...and so is one with a word heard this differentl
 STRETCH_FLAG = 2.5  # a word this many times longer per letter than the clip median is "drawn out"
 SLOW_FLAG = 3.5  # syllables per second
 FAST_FLAG = 8.0
+TRUNCATED_LETTERS = 2  # letters of the line's end that must be missing for "truncated_end"
+TRUNCATED_SCORE = 0.3  # clip_score penalty of a take with its end swallowed
+RETRY_FLAGS = ("pronunciation", "drawn_out", "truncated_end")  # flags worth another take
 
 
 def plain_words(text: str) -> list[str]:
@@ -86,6 +91,26 @@ def missing_words(reference: list[str], hypothesis: list[str]) -> int:
         else:
             count += 1
     return count
+
+
+def truncated_end(reference: list[str], hypothesis: list[str]) -> dict[str, str] | None:
+    """``{said, heard}`` when the end of the text was swallowed, else None.
+
+    The last difference must reach the end of both texts (nothing heard after it) and lose at least
+    ``TRUNCATED_LETTERS`` letters, the heard part being missing or close to the beginning of the said part
+    ("так лучше" -> "", "лучше" -> "луч", "да" -> ""). A last word heard differently but as long ("отскочило" ->
+    "отскочила") or words merged by the ASR ("кое как" -> "коекак") are not a truncation."""
+    if not reference:
+        return None
+    tag, a0, a1, b0, b1 = difflib.SequenceMatcher(a=reference, b=hypothesis, autojunk=False).get_opcodes()[-1]
+    if tag == "equal" or a1 != len(reference) or b1 != len(hypothesis):
+        return None
+    said, heard = "".join(reference[a0:a1]), "".join(hypothesis[b0:b1])
+    if len(said) - len(heard) < TRUNCATED_LETTERS:
+        return None
+    if heard and difflib.SequenceMatcher(a=said[:len(heard)], b=heard).ratio() < WORD_SIMILARITY_FLAG:
+        return None
+    return {"said": " ".join(reference[a0:a1]), "heard": " ".join(hypothesis[b0:b1])}
 
 
 def word_diffs(reference: list[str], hypothesis: list[str]) -> list[dict[str, str]]:
@@ -154,6 +179,8 @@ def check_clip(clip: dict[str, Any], heard: str, words: list[tuple[str, float, f
     flags = []
     if cer > CER_FLAG or any(bad_word(d) for d in diffs):
         flags.append("pronunciation")
+    if truncated_end(reference, hypothesis):
+        flags.append("truncated_end")
     if stretch[0] > STRETCH_FLAG:
         flags.append("drawn_out")
     if syllables(clip["tts_text"]) >= 4 and not SLOW_FLAG <= rate <= FAST_FLAG:
@@ -164,8 +191,9 @@ def check_clip(clip: dict[str, Any], heard: str, words: list[tuple[str, float, f
 
 
 def clip_score(result: dict[str, Any]) -> float:
-    """Lower is better: character errors, words not heard / garbled, a drawn-out word."""
+    """Lower is better: character errors, words not heard / garbled, a swallowed end, a drawn-out word."""
     return (result["cer"] + 0.3 * sum(bad_word(d) for d in result["diffs"])
+            + TRUNCATED_SCORE * ("truncated_end" in result.get("flags", ()))
             + 0.1 * max(0.0, result["stretch"] - 2.0))
 
 
@@ -210,7 +238,7 @@ def check_run(run_dir: Path, root: Path, device: str = "cuda") -> dict[str, Any]
         "clips_cer_over_flag": sum(1 for c in cers if c > CER_FLAG),
         "median_syl_per_sec": round(statistics.median(r["syl_per_sec"] for r in results), 2) if results else None,
         "flags": {flag: sum(1 for r in results if flag in r["flags"]) for flag in ("pronunciation", "drawn_out",
-                                                                                     "slow", "fast")},
+                                                                                     "truncated_end", "slow", "fast")},
     }
     return {"schema": "voiceover-speech-check-v1", "asr": "GigaAM-v3 ctc", "summary": summary, "clips": results}
 

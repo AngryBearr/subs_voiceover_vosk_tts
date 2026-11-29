@@ -216,6 +216,7 @@ class TeraTTSEngine(VoskEngine):
 
     def _judge(self, text: str, wav: Path, listen: list[str]) -> dict[str, Any]:
         """Speech check and heard stress of a take: score (lower is better) and whether to try again."""
+        from voiceover.speech_check import RETRY_FLAGS
         from voiceover.stress_listen import STRESS_SCORE, StressListener, hear, wrong_words
 
         check = self._check(text, wav)
@@ -227,7 +228,7 @@ class TeraTTSEngine(VoskEngine):
             audio, sr = sf.read(str(wav), dtype="float32")
             heard = hear(self._listener, audio, sr, text, set(listen))
             score += STRESS_SCORE * wrong_words(heard)
-        again = bool({"pronunciation", "drawn_out"} & set(check["flags"]) or lost or wrong_words(heard))
+        again = bool(set(RETRY_FLAGS) & set(check["flags"]) or lost or wrong_words(heard))
         return {"score": score, "check": check, "heard": heard, "again": again}
 
     def _synth_one(self, model: Any, text: str, voice: str, wav: Path, cached: dict[str, Any] | None = None
