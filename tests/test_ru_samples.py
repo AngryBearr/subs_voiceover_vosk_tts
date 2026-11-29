@@ -65,6 +65,35 @@ def test_select_take_falls_back_to_fewest_errors() -> None:
     assert ru_samples.select_take([]) is None
 
 
+def test_select_take_prefers_takes_without_acoustic_defects_inside_the_gates() -> None:
+    noisy = {**_take(0.0, 6.0, 0.9, 0), "audio_flags": ["tail_noise"]}
+    clean = {**_take(0.03, 6.0, 0.6, 1), "audio_flags": []}
+    outside = {**_take(0.3, 6.0, 0.99, 2), "audio_flags": []}  # clean but over the error gate: not a candidate
+    assert ru_samples.select_take([noisy, clean, outside])["take"] == 1  # type: ignore[index]
+    louder = {**_take(0.0, 6.0, 0.8, 3), "audio_flags": ["clicks_pops"]}
+    assert ru_samples.select_take([noisy, louder, outside])["take"] == 0  # all flagged: the best as before
+    assert ru_samples.select_take([noisy, _take(0.01, 6.0, 0.7, 4)])["take"] == 4  # no "audio_flags": clean
+
+
+def test_score_take_checks_the_sound_of_the_trimmed_speech(tmp_path: Path) -> None:
+    import soundfile as sf
+
+    rate = ru_samples.RATE
+    t = np.arange(4 * rate) / rate
+    envelope = (0.65 + 0.35 * np.sin(2 * np.pi * 3 * t)) * np.minimum(t / 0.08, 1) * np.minimum((4 - t) / 0.12, 1)
+    voice = (0.15 * envelope * np.sin(2 * np.pi * 140 * t)).astype(np.float32)
+    tail = np.random.default_rng(9).normal(0, 0.01, rate // 4).astype(np.float32)
+    silence = np.zeros(rate, dtype=np.float32)  # as a finished sample: the second of silence must not hide the tail
+    embed = type("Embed", (), {"batch": staticmethod(lambda windows: np.ones((len(windows), 4)))})()
+    recognizer = lambda audio, rate: ("привет", [("привет", 0.1, 0.6)])  # noqa: E731
+    results = {}
+    for name, audio in {"clean": np.concatenate([voice, silence]), "noisy": np.concatenate([voice, tail, silence])}.items():
+        sf.write(str(tmp_path / f"{name}.wav"), audio, rate)
+        results[name] = ru_samples.score_take(tmp_path / f"{name}.wav", "Привет", recognizer, embed, np.ones(4) / 2)
+    assert results["clean"]["audio_flags"] == []  # type: ignore[index]
+    assert results["noisy"]["audio_flags"] == ["tail_noise"]  # type: ignore[index]
+
+
 def test_cer_and_finish() -> None:
     assert ru_samples.cer("Привет, мир", "привет мир") == 0.0
     assert ru_samples.cer("абвг", "абвд") == 0.25

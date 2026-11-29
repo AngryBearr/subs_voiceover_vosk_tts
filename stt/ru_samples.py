@@ -12,8 +12,9 @@ Per person: the Russian text is taken from the episode's ``subs.ru.json`` (rows 
 40 syllables, extended with the person's neighbouring rows when it is too short); X-Voice makes ``--takes`` takes in one
 run; each take is trimmed of silence, heard by GigaAM (character errors against the text; a leaked end of the English
 reference before the line is cut off when that checks better) and compared with the English clip by the speaker
-embedder of the pipeline. The pick is the take within the character-error and length gates with the best similarity
-(else the fewest errors). ``<Stem>.ru.wav`` (finished like voice_bank's clips) and ``<Stem>.ru.txt`` are written beside
+embedder of the pipeline, and its sound is checked for acoustic defects (``voiceover.audio_quality``: noise tail,
+click, clipping, silence). The pick is the take within the character-error and length gates with the best similarity,
+among those without an acoustic defect when there is one (else the fewest errors). ``<Stem>.ru.wav`` (finished like voice_bank's clips) and ``<Stem>.ru.txt`` are written beside
 the English clip and ``ru_samples.json`` lists them; ``references.json`` is not touched (``stt.run`` watches its time).
 A person without a usable take or Russian text is remembered in the index (``failed``) and skipped on later runs
 until ``--force`` / ``--only`` or a changed English clip (``clip``: episode, span, hash of the wav).
@@ -106,12 +107,15 @@ def russian_text(rows: list[dict[str, Any]], ref: dict[str, Any]) -> str:
 def select_take(takes: list[dict[str, Any]]) -> dict[str, Any] | None:
     """The best take: within the error and length gates with the best similarity, else the fewest errors.
 
-    A take is ``{"cer", "speech_s", "similarity", ...}``; None for no takes."""
+    A take is ``{"cer", "speech_s", "similarity", "audio_flags"?, ...}``; inside the gates the takes without
+    ``audio_flags`` (acoustic defects worth avoiding) go first, a flagged one is taken only when all are flagged.
+    None for no takes."""
     if not takes:
         return None
     ok = [t for t in takes if t["cer"] <= MAX_CER and MIN_SPEECH_S <= t["speech_s"] <= MAX_SPEECH_S]
     if ok:
-        return max(ok, key=lambda t: t["similarity"])
+        clean = [t for t in ok if not t.get("audio_flags")]
+        return max(clean or ok, key=lambda t: t["similarity"])
     return min(takes, key=lambda t: (t["cer"], -t["similarity"]))
 
 
@@ -167,9 +171,11 @@ def run_worker(items: list[dict[str, Any]], tmp: Path) -> list[dict[str, Any]]:
 
 
 def score_take(path: Path, text: str, recognizer: Any, embed: Any, reference_print: np.ndarray) -> dict[str, Any] | None:
-    """Trim, hear and compare one take; ``{"cer", "speech_s", "similarity", "audio" (24 kHz speech), "cut_s"}``."""
+    """Trim, hear and compare one take; ``{"cer", "speech_s", "similarity", "audio" (24 kHz speech), "cut_s",
+    "audio_flags"}`` (``audio_flags``: the acoustic defects worth avoiding found in the trimmed speech)."""
     import librosa
 
+    from voiceover.audio_quality import check_audio_quality
     from voiceover.speech_check import leading_extra
 
     wav = _read_mono(path, RATE)
@@ -188,7 +194,8 @@ def score_take(path: Path, text: str, recognizer: Any, embed: Any, reference_pri
             speech, error, cut = trial, trial_error, max(0.0, start - 0.05)
     vector = embed.batch(_windows(librosa.resample(speech, orig_sr=RATE, target_sr=16_000))).mean(axis=0)
     return {"cer": round(error, 4), "speech_s": round(len(speech) / RATE, 2), "cut_s": round(cut, 2),
-            "similarity": round(float(vector @ reference_print / np.linalg.norm(vector)), 4), "audio": speech}
+            "similarity": round(float(vector @ reference_print / np.linalg.norm(vector)), 4), "audio": speech,
+            "audio_flags": check_audio_quality(speech, RATE).retry_flags}
 
 
 def clip_id(wav: Path, ref: dict[str, Any]) -> dict[str, Any]:
@@ -291,7 +298,8 @@ def make_samples(references: Path, takes: int = 6, only: list[str] | None = None
             write_text_atomic(references / f"{stem}.ru.txt", text + "\n")
             index[stem] = {"text": text, "take": best["take"], "cer": best["cer"], "similarity": best["similarity"],
                            "speech_s": best["speech_s"], "episode": ref.get("episode"), "clip": clip,
-                           "made_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+                           "made_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                           **({"audio_flags": best["audio_flags"]} if best.get("audio_flags") else {})}
             made += 1
             log.info("%s: take %d, CER %.1f%%, similarity %.3f, %.1f s: %s", stem, best["take"], 100 * best["cer"],
                      best["similarity"], best["speech_s"], text)
