@@ -392,8 +392,25 @@ def test_stress_is_heard_on_the_post_processed_take(monkeypatch: pytest.MonkeyPa
     entry, made = _run_job(monkeypatch, tmp_path, [(raw, GOOD)], item_extra={"listen": ["прив+ет"]})
     processed = f5_worker.processed_take(raw, RATE, TRIM)
     assert made == 1 and len(heard) == 1 and len(processed) < len(raw)
-    assert heard[0].ndim == 1 and heard[0].dtype == np.float32 and np.array_equal(heard[0], processed)
+    assert processed.ndim == 2 and processed.shape[1] == 1
+    assert heard[0].ndim == 1 and heard[0].dtype == np.float32 and np.array_equal(heard[0], processed[:, 0])
     assert entry["stress"]["words"] == ["прив+ет"]
+
+
+def test_processed_take_preserves_stereo_channels_for_acoustic_check() -> None:
+    from voiceover import f5_worker
+
+    # Opposite-phase clipped burst on stereo channels cancels out if averaged to mono before check_audio_quality.
+    base = _voice(False)
+    ch0, ch1 = base.copy(), base.copy()
+    ch0[1000:1010] = 1.0
+    ch1[1000:1010] = -1.0
+    stereo = np.stack([ch0, ch1], axis=1)
+    processed = f5_worker.processed_take(stereo, RATE, {"edge_enabled": False, "pauses_enabled": False})
+    assert processed.shape == stereo.shape
+    flags, retry_flags = f5_worker.take_audio_flags(stereo, RATE, {"edge_enabled": False, "pauses_enabled": False},
+                                                    processed=processed)
+    assert "clipping" in flags and "clipping" in retry_flags and "silent_or_corrupt" not in flags
 
 
 def test_stress_falls_back_to_the_raw_take_when_post_processing_fails(monkeypatch: pytest.MonkeyPatch,
@@ -433,6 +450,9 @@ def test_rescue_steps_are_the_proven_ones() -> None:
     assert (long_[0]["text"], long_[0]["prefix"]) == ("Прив+ет.", "— ")  # dash kept on a long line
     assert [s["name"] for s in rescue_steps("Прив+ет!", 2.0, "— ", 0.3, "a.wav", "A.")] == ["dur_plus", "cfg_high_dur"]
     assert rescue_steps("Прив+ет…", 1.0, "— ", 0.3, "a.wav", "A.")[0]["text"] == "Прив+ет…"  # only the dash goes
+    assert [s["name"] for s in rescue_steps("«Да!»", 2.0, "— ", 0.3, "a.wav", "A.")] == ["dur_plus", "cfg_high_dur"]
+    assert [s["name"] for s in rescue_steps("(Да?)", 2.0, "— ", 0.3, "a.wav", "A.")] == ["dur_plus", "cfg_high_dur"]
+    assert rescue_steps("«Да!»", 1.0, "— ", 0.3, "a.wav", "A.")[0]["text"] == "«Да!»"
     assert rescue_steps("Да?", 1.0, "", 0.3, "a.wav", "A.")[0]["name"] == "dur_plus"  # nothing to soften
     alt = rescue_steps("Да.", 2.0, "", 0.3, "a.wav", "A.", "b.wav", "B.")
     assert alt[-1] == {"name": "alt_ref", "text": "Да.", "prefix": "", "slack": 0.3, "cfg_strength": None,

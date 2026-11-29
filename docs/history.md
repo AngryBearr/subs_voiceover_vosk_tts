@@ -120,8 +120,9 @@ Blind pack: `/media/angrybear/new_large_storage/Survivor/STT_listen_2026-11-29_m
     final consonants ("Пробст"). The new splice stays the default.
   - `02_loudness_dynamics` (8 scenes): flat, soft and medium dynamics all 100%, a tie in 8 of 8 — no audible gain on
     Survivor, so `mix.match_dynamics` stays `false`.
-  - `03_f5_compile` (8 groups): compile and eager both 75%, each first in 7 of 8 — no audible difference; the
-    default stays `compile: false` (the speed gain is small and lost on small worker starts).
+  - `03_f5_compile` (8 groups): compile and eager both 75%, each first in 7 of 8 — no overall preference (six ties
+    and one win each, with opposite notes in g04/g06); the default stays `compile: false` (the speed gain is small
+    and lost on small worker starts).
 
 ## Milestone 1 (29.11.2026): quality guards, speech-check audit and U³-xi centroid check
 

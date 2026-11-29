@@ -95,13 +95,13 @@ def take_rank(score: float, text_bad: bool, audio_bad: bool, audio_check: str = 
 
 
 def processed_take(wav: np.ndarray, rate: int, trim: dict[str, Any]) -> np.ndarray:
-    """A take after the engine's post-chain (edge trim, pause reduction), as it will be cached: mono float32."""
+    """A take after the engine's post-chain (edge trim, pause reduction), as it will be cached: (samples, channels)
+    float32 so acoustic checks inspect every channel independently."""
     from voiceover.engine import postprocess_audio
 
     data = np.asarray(wav, dtype=np.float32)
     processed, _, _ = postprocess_audio(data if data.ndim == 2 else data[:, None], rate, trim)
-    processed = np.asarray(processed, dtype=np.float32)
-    return processed.mean(axis=1) if processed.ndim == 2 else processed
+    return np.asarray(processed, dtype=np.float32)
 
 
 def take_audio_flags(wav: np.ndarray, rate: int, trim: dict[str, Any],
@@ -114,6 +114,9 @@ def take_audio_flags(wav: np.ndarray, rate: int, trim: dict[str, Any],
     return result.flags, result.retry_flags
 
 
+CLOSING_DELIMITERS = "\"'»”’)]}›"
+
+
 def rescue_steps(text: str, duration: float, prefix: str, slack: float, ref_wav: str, ref_text: str,
                  alt_ref_wav: str | None = None, alt_ref_text: str | None = None) -> list[dict[str, Any]]:
     """The rescue ladder for a line whose ordinary takes all have a flag, in order (only the steps that helped in
@@ -123,7 +126,7 @@ def rescue_steps(text: str, duration: float, prefix: str, slack: float, ref_wav:
     base = {"text": text, "prefix": prefix, "slack": slack, "cfg_strength": None, "ref_wav": ref_wav,
             "ref_text": ref_text}
     steps: list[dict[str, Any]] = []
-    ends = text.rstrip().endswith(tuple(FINAL_PUNCTUATION))
+    ends = text.rstrip().rstrip(CLOSING_DELIMITERS).rstrip().endswith(tuple(FINAL_PUNCTUATION))
     short = duration < SHORT_LINE_S
     if not ends or (short and prefix):
         steps.append({**base, "name": "text_soft", "text": text if ends else text.rstrip() + ".",
@@ -301,7 +304,8 @@ def run(job: dict[str, Any]) -> list[dict[str, Any]]:
                     except Exception as exc:  # noqa: BLE001 - the post-chain check must never cost the line
                         log.warning("post-processing for the checks failed for %s: %s", item["key"], exc)
                         process_error = True
-            heard_wav = processed if processed is not None and processed.size else wav
+            src_wav = processed if processed is not None and processed.size else wav
+            heard_wav = src_wav.mean(axis=1) if src_wav.ndim == 2 else src_wav
             stress: list[dict[str, Any]] = []
             if listen:
                 timer.stress_listened = True
