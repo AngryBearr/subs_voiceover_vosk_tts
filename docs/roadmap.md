@@ -4,7 +4,59 @@ Open items only. The full chronological log of finished studies, plans and stage
 and verdict) is `docs/history.md`; measurements are in `docs/experiments.md`; how the pipeline works today is
 `docs/stt_local.md`. Superseded plans live in `docs/archive/`.
 
-## Priority 1: lines still on the generic voice (the user's priority)
+## Approved milestones (29.11.2026)
+
+Blind Step 1-2 results and completed quick wins are in `docs/history.md` (24-29.11 entries).
+M1 is in progress: the read-only timing/speech-check audit is done; the guards below are not
+implemented yet. M2-M5 are approved follow-ups, not claims of completed work or changed defaults.
+
+### M1: quality guards and diagnostics — in progress
+
+- Tighten `voiceover/speech_check.py` diagnostics for terminal phrases and short words. Separate
+  ASR spelling/tokenization disagreements from plausible omissions; confirm candidates by ear.
+  Saved-run evidence: `output/exp_m1_20261129/audit_speech_check_and_timings.{md,json}`.
+- Evaluate acoustic `tail_noise`, `clicks_pops` and `clipping` guards in `voiceover/f5_worker.py`
+  and `stt/ru_samples.py`, including clean controls; a failed gate must not silently become a
+  passing best-of-bad take.
+- Evaluate U³-xi-style quality-weighted ResNet293-ft speaker centroids on S20/S51 before any default.
+
+### M2: reference selection, dynamics and speed
+
+- Prefer calm non-Reunion references when suitable, retaining the Hatch/Russell/Parvati caveats
+  from the blind test. Rank prosody, tempo and loudness against the original (the Selectel
+  author's approach), together with UTMOSv2/DNSMOS quality in `stt/voice_bank.py` and `stt/ru_samples.py`.
+- Transfer the original speech's loudness envelope to the dub rather than making every line equally loud.
+- Verify `voiceover.engines.f5.compile: true` on a full episode, including dynamic lengths,
+  recompilation/startup cost and quality, before recommending it.
+- The user explicitly requested a future F5-TTS TensorRT-LLM runtime evaluation after the real
+  timing audit. Compare against measured whole-stage time, including checks and retries, not
+  model-only throughput; no runtime replacement has been selected.
+
+### M3: rescue the roughly 3% of ESpeech lines still flagged
+
+The current six-episode audit has 3.02% pronunciation flags, not 3.02% human-confirmed failures.
+Benchmark additional retries/seeds/parameters against `siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf`,
+`Misha24-10/F5-TTS_RUSSIAN` and `Andreevai/f5-tts-russian-emotional`. Compare clean TeraTTS/Vosk
+fallback speech with voice swapping against pure ESpeech retries; do not replace the winning
+main engine without listening evidence.
+
+### M4: editing UX and timing
+
+Use OpenDub/VideoLingo interaction patterns where useful: preserve WAVs for time-only edits;
+instant per-line playback without rebuilding the dub; verify existing scheduling and add borrowing
+of empty neighbouring pauses before speedup where it is missing.
+
+### M5: generic voices, permanent identities and multiple shows
+
+- Use permanent `person_id`, not string names, as identity; reduce the remaining generic voices
+  with Survivor `voice_bank.identities` / `stitch` (the user's existing priority, detailed below).
+- Never accept tribe names such as Kalo as people; use subtitle hints and context for emotional
+  speaker flips on lines shorter than 1.5 s.
+- Isolate Survivor assumptions into show profiles: subtitles-first, `source_lang`,
+  `cast_scope: "show"`; no automatic identity merging for anime; preserve laughter/applause,
+  support OP/ED skipping, and carry the work through to The Amazing Race.
+
+## Remaining generic voices (the user's existing priority; M5)
 
 After own-voice clones, `fill.voice: speaker` and `season_voices.guests: home` (all on by default since 21.11,
 `docs/history.md`, study of 20.11), what is left per season: mixed clusters (S20 34, S49 65, S50 36 lines),
@@ -17,13 +69,13 @@ unknown gender (S50 84: the tribe "Kalo" named as a person). Planned:
 - (b) a tribe name is never a speaker name ("Kalo");
 - (c) subtitle labels as hints where they exist.
 
-## Priority 2: awaiting the user's ear
+## Listening and reference follow-ups
 
 - Russian clone samples: the Selectel author's taste ranking (melody, loudness, tempo against the original) is
-  still open (`docs/history.md`, experiment of 19.11).
+  still open in M2 (`docs/history.md`, experiment of 19.11).
 - Voiced seasons awaiting listening (see the run-state notes): S51 re-voiced 23.11, S48, S01E01, S20 rebuild.
 
-## Priority 3: other shows (The Amazing Race)
+## Other shows: The Amazing Race (M5)
 
 Not done (`docs/history.md`, proposal of 10.11 and trial of 8.11): the card parser for team cards, the generic
 cast prompt (step 4), the self-clone fallback, a whole season.

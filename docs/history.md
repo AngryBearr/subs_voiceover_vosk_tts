@@ -9,6 +9,70 @@ What comes after the current pipeline (`docs/stt_local.md`). Numbers are from S2
 The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `models/fireredtts3`,
 ...) were deleted on 29.10.2026; what each showed is summed up in `docs/experiments.md`.
 
+## Audit of 29.11.2026: speech-check findings and real episode timings (M1A)
+
+Read-only CPU audit of saved runs, not a new synthesis or listening test:
+`output/exp_m1_20261129/audit_speech_check_and_timings.{md,json}`. S51E01-E05 and S02E01 contain
+6124 checked lines: 185 pronunciation flags (3.02%), 5 drawn-out flags and 156 with CER > 15%.
+These are ASR disagreements, not 185 proven audible defects. The terminal-deletion heuristic finds
+10 multi-word candidates, mostly interjections, repeated words/names or ASR tokenization; listening
+is still needed. Short words participate in the worker's retry score, but not always in the final
+pronunciation flag. The final speech check is diagnostic, not another repair pass.
+
+Inventoried 41 processed episodes of S51/S02/S20 and retained stage intervals with provenance.
+The six targets' F5 voice-over stages took 23.49-37.99 min, including cached work, checks and retries;
+the separate final speech check took 0.60-0.88 min. First-pass quality and retry-only time cannot be
+recovered from the winning take number. Four separate retained worker jobs (2941 lines, no key
+overlap with these targets) recorded 3904 synthesis attempts: 68.5% sampling, 10.8% speech checking,
+19.9% stress listening. Their 1400-line estimate is 42.9 min of worker time, or 9.30/10.02 h for
+13/14 episodes, excluding loading, calibration, export and mix. These runs predate the 27.11 direct
+synthesizer; they do not measure its speed or `compile`. Approved follow-ups are M1-M5 in the roadmap.
+
+## Experiments of 27-29.11.2026: Reunion references, dereverb and alternative Russian TTS
+
+Sources: `Survivor/STT_listen_2026-11-27_tts_dereverb/{01_reunion_dereverb,02_tts_cloning,03_tts_stress}/results_decoded.md`;
+objective measurements: `output/exp_tts_dereverb_20261127/{dereverb,tts_bench}/report.md`.
+The anvuew RoFormer dereverb models were unusable in this setup (near-copy output even on the synthetic
+reverberation control); the working VR models did not solve the audible echo. Blind normalized scores:
+soft/strong VR 56%/53%, current Reunion 50%, ordinary-episode reference 72%, tied or sole first in
+11/12 groups. These are preference scores, not echo-removal percentages. Prefer a calm ordinary-episode
+clip, not an unconditional Reunion ban: Hatch's calm Reunion clip won, his long line was bad with
+every variant, and Russell/Parvati had ties and notes about unstable emotion/phrase endings.
+
+ESpeech remains the voice engine: against hotstone228/F5-TTS-Russian, Higgs Audio V2 and
+omogr/xtts-ru-ipa it scored 98%, first in 18/18 cloning groups (one tied), and 95%, first in 14/14
+stress groups (two tied). The listener still noted an omitted question in ESpeech's cloning
+group 14: winning does not mean defect-free. Single-seed benchmark figures and model stress scores
+are not full-episode error rates. Rescue of the remaining bad lines is open, not a wholesale engine swap.
+
+## Experiments and quick wins of 25-27.11.2026: sound, references and F5 speed
+
+Blind results: `Survivor/STT_listen_2026-11-25_sound/results_decoded.md`; measurements:
+`output/exp_sound_20261125/`. No separator or frequency-ducking replacement was adopted:
+all six mix variants tied on all 9 groups (78% each), so BandIt v2 / Mel-RoFormer and frequency
+ducking had no demonstrated audible gain there. Reference cleaning also tested MDX23C: clean
+existing EN/RU anchors ranked above freshly separated noisy clips; raw clips were worst. This is
+not a controlled proof that one separator is always better. Keep Demucs and select better references.
+EPSS 16/10/7 steps lost to 32 by ear (79/81/69% vs 92%; 32 tied or sole first in 16/16 groups);
+keep nfe 32. Microbatch F5 added padding/seed complexity for little gain, bf16 was not worthwhile.
+The artifact pack confirmed audible issues in 6/12 flagged clips and 0/4 controls, not every flag.
+
+Implemented on `develop` through `2ec09f1` (27.11): reusable `ui.blind_listen` with volume,
+duplicate checks and key decoding (`0c50447`); `DirectF5Synthesizer` on the main thread with
+reference caching and opt-in `compile` (`c5a69e9`, full-episode compile verification still open);
+block-wise 4x true-peak limiting with a -1.3 dBTP PCM target and bounded loudness correction
+(`2699878`, measured AAC headroom is not a universal codec guarantee); rejection of separated
+reference clips below -45 dBFS (`39c368b`). `2ec09f1` itself fixes selftest's ffmpeg lookup.
+
+## Refactor of 24.11.2026: current pipeline boundaries and legacy archive
+
+The removed classic CLI and helpers remain under `legacy/gen1-gen2` (`7411cb1`).
+Shared LLM routing/auth/JSON handling moved to `utils/llm_core.py` (`b97d702`); layered settings
+to `stt/config.py` (`a0286dd`), environment worker launches to `stt/runner.py` (`1f62a3e`).
+`stt/run.py` was split into `stage_runner`, `episode_vo`, `episode_media`, `run_llm` (`7ddc7a1`),
+and `ui/dub_app.py` into tab/form/job/status modules (`08b63ff`). This records completed changes,
+not a new refactor or a claim that the historical episode runs used the later F5 quick wins.
+
 ## Study of 20.11.2026: lines in the generic voice (own-audio clones, phantom people, unmerged names)
 
 Asked by the user: fewer lines in a voice that is not the speaker's; idea: clone from the line's own few seconds. Facts
