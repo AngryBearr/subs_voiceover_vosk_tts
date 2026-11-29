@@ -304,10 +304,14 @@ def test_manner_similarity_keeps_zero_spreads() -> None:
 def test_int16_pcm_and_edge_inputs_in_measure_speech_manner() -> None:
     f_clip = calm_speech(seconds=4.0)
     i16_clip = np.round(f_clip * 32768.0).astype(np.int16)
+    i32_clip = np.round(f_clip * 2147483647.0).astype(np.int32)
     mf = measure_speech_manner(f_clip, RATE, "Hello world")
     mi = measure_speech_manner(i16_clip, RATE, "Hello world")
+    mi32 = measure_speech_manner(i32_clip, RATE, "Hello world")
     assert mi["calmness_score"] == pytest.approx(mf["calmness_score"], abs=0.02)
     assert mi["f0_median_hz"] == pytest.approx(mf["f0_median_hz"], abs=1.0)
+    assert mi32["calmness_score"] == pytest.approx(mf["calmness_score"], abs=0.02)
+    assert mi32["f0_median_hz"] == pytest.approx(mf["f0_median_hz"], abs=1.0)
     # Quiet int16 (~-70 dBFS) must match float32 and be treated as silence, not active speech.
     quiet_f = np.full(RATE, 3e-4, dtype=np.float32)
     quiet_i16 = np.round(quiet_f * 32768.0).astype(np.int16)
@@ -376,3 +380,56 @@ def test_deep_search_does_not_stop_early_on_rough_clean_clip(tmp_path: Path, mon
     index = voice_bank.export_references(bank, tmp_path / "refs", "cpu", stitch=False, search_top=3)
     assert index[0]["start"] == pytest.approx(20.0, abs=0.1)
     assert len(starts_seen) == 3
+
+
+def test_deep_search_stops_early_when_first_clip_is_calm_and_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the top ordinary candidate is already clean and calm, deeper lower-similarity candidates are skipped."""
+    import stt.separate
+
+    bank = voice_bank.VoiceBank(tmp_path / "Season 51.voices.json")
+    folder = tmp_path / ORDINARY
+    folder.mkdir()
+    sf.write(folder / "audio.wav", calm_speech(seconds=40.0), RATE)
+    records = [
+        {"start": 0, "end": 8000, "speaker": "S1", "text": ["Calm clip one"]},
+        {"start": 10000, "end": 18000, "speaker": "S1", "text": ["Calm clip two"]},
+        {"start": 20000, "end": 28000, "speaker": "S1", "text": ["Calm clip three"]},
+    ]
+    (folder / "subs.en.json").write_text(json.dumps(records), encoding="utf-8")
+    (folder / "source.json").write_text(json.dumps({"media": ORDINARY}), encoding="utf-8")
+    bank.prints.append({"episode": ORDINARY, "speaker": "S1", "name": "Test Person",
+                        "embedding": [1.0, 0.0], "speech_s": 30.0})
+
+    scores = iter([0.95, 0.85, 0.80])
+
+    class Embedder:
+        def __call__(self, audio: np.ndarray, rate: int) -> np.ndarray:
+            s = next(scores, 0.75)
+            return np.array([s, float(np.sqrt(max(0.0, 1.0 - s * s)))])
+
+    starts_seen: list[float] = []
+
+    def read(media: str, start: float, *args: Any) -> np.ndarray:
+        starts_seen.append(start)
+        sig = calm_speech()
+        return np.stack([sig, sig])
+
+    class Separator:
+        rate = RATE
+
+        def __call__(self, stereo: np.ndarray) -> tuple[np.ndarray, float]:
+            return stereo, -30.0
+
+    monkeypatch.setattr(voice_bank, "SEPARATE_TOP", 1)
+    monkeypatch.setattr(voice_bank, "SegmentEmbedder", lambda device: Embedder())
+    monkeypatch.setattr(stt.separate, "VocalSeparator", lambda device: Separator())
+    monkeypatch.setattr(voice_bank, "_read_media", read)
+    monkeypatch.setattr(voice_bank, "_window_scores", lambda *args: [0.95])
+    monkeypatch.setattr(voice_bank, "load_transcriber", lambda device: object())
+    monkeypatch.setattr(voice_bank, "transcribe_clip", lambda *args: "words")
+
+    index = voice_bank.export_references(bank, tmp_path / "refs", "cpu", stitch=False, search_top=3)
+    assert index[0]["start"] == pytest.approx(0.0, abs=0.1)
+    assert len(starts_seen) == 1

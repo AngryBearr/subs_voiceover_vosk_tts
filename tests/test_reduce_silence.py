@@ -231,3 +231,11 @@ def test_edge_parameters_fade_zero_small_sr_and_independent_stereo() -> None:
     stereo_indep = np.stack([ch0, ch1], axis=1)
     out_st, r_st = reduce_silence_audio(stereo_indep, SR)
     assert r_st == 0 and out_st.shape == stereo_indep.shape
+
+
+def test_zero_threshold_reduces_pauses_longer_than_target() -> None:
+    audio, a, b = line_with_pause(pause_s=0.9)
+    out, reduced = reduce_silence_audio(audio, SR, threshold_sec=0.0, target_sec=0.2)
+    assert reduced == 1 and out.shape == (len(audio) - (b - a) + int(0.2 * SR), 1)
+    out_zero, reduced_zero = reduce_silence_audio(audio, SR, threshold_sec=0.0, target_sec=0.0)
+    assert reduced_zero == 1 and out_zero.shape == (len(audio) - (b - a), 1)

@@ -172,7 +172,7 @@ def reduce_silence_audio(
         b = min(n, cur * frame)
         run_len = cur - run_start
 
-        if silent and threshold_frames and run_len > threshold_frames and target_frames < run_len:
+        if silent and run_len > threshold_frames and target_frames < run_len:
             new_len = min(b - a, target_frames * frame)
             reduced += 1
             if hard_zero:
