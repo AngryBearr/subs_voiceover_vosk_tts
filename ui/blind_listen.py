@@ -1367,7 +1367,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--analyze", action="store_true",
                         help="не запускать страницу, а расшифровать ratings.json по key.json в results_decoded.*")
     parser.add_argument("--check-duplicates", action="store_true",
-                        help="проверить на 100%, что в каждой группе сравнения нет одинаковых вариантов (выход 1 при дублях)")
+                        help="проверить на 100%%, что в каждой группе сравнения нет одинаковых вариантов (выход 1 при дублях)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"порт страницы (по умолчанию {DEFAULT_PORT})")
     parser.add_argument("--host", default="127.0.0.1", help="адрес (по умолчанию только этот компьютер)")
     parser.add_argument("--state-dir", type=Path, default=None,

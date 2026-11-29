@@ -138,6 +138,21 @@ def test_episode_voiceover_policy_matches_shared_helper(tmp_path: Path) -> None:
     assert generated["policy"] == config.effective_voiceover_policy(stt, vo)
 
 
+def test_f5_rescue_setting_reaches_the_engine_config_and_is_off(tmp_path: Path) -> None:
+    from voiceover import engine_f5
+
+    stt = json.loads((ROOT / "stt_config.json").read_text(encoding="utf-8"))
+    assert stt["voiceover"]["engines"]["f5"]["rescue"] is False
+    episode = run.Episode(Path("/Survivor/Season_20/S20E01.mkv"), tmp_path,
+                          argparse.Namespace(season_glossary=None, force=None, engine="f5"), stt)
+    refs = {"female": str(tmp_path / "f.wav"), "male": str(tmp_path / "m.wav")}
+    with patch.object(episode, "llm", return_value="model"), \
+            patch.object(engine_f5, "fallback_references", return_value=refs), \
+            patch.object(engine_f5, "voice_id", side_effect=lambda path: f"{path}#x"):
+        generated = json.loads(episode._voiceover_config().read_text(encoding="utf-8"))
+    assert generated["engine"]["name"] == "f5" and generated["engine"]["rescue"] is False
+
+
 def test_diagnostic_redacts_credentials_but_not_variable_names() -> None:
     raw = {"llm": {"api_key": "private", "api_key_env": "OPENROUTER_API_KEY", "max_tokens": 8192},
            "nested": [{"access_token": "private", "password": "private"}], "secret": "private"}

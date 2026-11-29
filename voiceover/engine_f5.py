@@ -120,6 +120,9 @@ class F5Engine(VoskEngine):
         self.audio_check = str(config.get("audio_check", "retry"))
         if self.audio_check not in ("retry", "report", "off"):
             raise ValueError(f"F5 audio_check must be retry, report or off, got {self.audio_check!r}")
+        # rescue ladder in the worker for lines whose ordinary takes all have a flag (voiceover.f5_worker.rescue_steps).
+        # Off until the M3 blind listening; like audio_check not part of the cache identity (only which take is kept).
+        self.rescue = bool(config.get("rescue", False))
         self.python = worker_python(ENV_WORKERS["f5"],
                                     Path(str(config.get("python", REPO_ROOT / "f5_env" / "bin" / "python"))))
         self.normalization = dict(config.get("normalization", {}))
@@ -225,7 +228,8 @@ class F5Engine(VoskEngine):
                 entry = {"path": str(wav), "sha256": _sha256_file(wav), "raw_sec": raw_sec, "speech_sec": speech_sec,
                          "edge_trimmed_ms": edge_ms, "reduced_pauses": reduced, "error": None, "tts_text": item["text"],
                          "voice": item["ref_wav"],
-                         **{k: result[k] for k in ("seed", "takes", "check", "stress", "audio_flags") if k in result}}
+                         **{k: result[k] for k in ("seed", "takes", "check", "stress", "audio_flags", "rescue_step")
+                            if k in result}}
                 write_cache_entry(cache_dir / f"{key}.json", entry)
                 (cache_dir / f"{key}.take.json").unlink(missing_ok=True)
             entries[key] = entry
@@ -246,7 +250,7 @@ class F5Engine(VoskEngine):
             job.write_text(json.dumps({"model": self.repo, "nfe": self.nfe, "attempts": self.attempts,
                                        "device": self.device, "prefix": self.prefix, "slack_s": self.slack_s,
                                        "retry_lost_words": self.retry_lost_words, "compile": self.compile,
-                                       "audio_check": self.audio_check, "trim": self.trim,
+                                       "audio_check": self.audio_check, "rescue": self.rescue, "trim": self.trim,
                                        "items": items,
                                        "stats_path": str(cache_dir / "f5_timing.json")},
                                       ensure_ascii=False), encoding="utf-8")

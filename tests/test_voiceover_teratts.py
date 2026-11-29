@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from voiceover.engine_teratts import TeraTTSEngine, style_dir
+from voiceover.engine_teratts import TeraTTSEngine, prevent_pcm_clipping, style_dir
 
 
 def _release(tmp_path: Path) -> Path:
@@ -84,3 +84,32 @@ def test_a_take_heard_with_another_stress_is_taken_again(tmp_path: Path, monkeyp
     cached = {**entry, "stress": None}
     again = engine._synth_one(None, "Н+атали, прив+ет.", "ru_m5", tmp_path / "a.wav", cached)
     assert seeds == [] and again["seed"] == 1236  # the cached take was right: only heard
+
+
+def test_loud_takes_are_scaled_under_full_scale_before_16_bit(tmp_path: Path) -> None:
+    import soundfile as sf
+
+    from voiceover.audio_quality import check_audio_quality
+
+    rate = 44100
+    t = np.arange(rate) / rate
+    loud = (1.4 * np.sin(2 * np.pi * 220 * t)).astype(np.float64)
+    out = prevent_pcm_clipping(loud)
+    assert out.dtype == np.float32 and float(np.max(np.abs(out))) == pytest.approx(0.95, abs=1e-6)
+    wav = tmp_path / "take.wav"
+    sf.write(str(wav), out, rate, subtype="PCM_16")
+    pcm, _ = sf.read(str(wav), dtype="int16")
+    assert int(np.abs(pcm.astype(np.int32)).max()) < 32767  # no saturated samples
+    assert "clipping" not in check_audio_quality(sf.read(str(wav), dtype="float32")[0], rate).flags
+    sf.write(str(wav), loud, rate, subtype="PCM_16")  # without the fix: flat tops
+    assert "clipping" in check_audio_quality(sf.read(str(wav), dtype="float32")[0], rate).flags
+
+
+def test_quiet_empty_and_silent_takes_are_left_alone() -> None:
+    quiet = (0.8 * np.sin(np.linspace(0, 50, 4000))).astype(np.float32)
+    out = prevent_pcm_clipping(quiet)
+    assert out.dtype == np.float32 and out.tobytes() == quiet.tobytes()
+    assert prevent_pcm_clipping(np.array([], dtype=np.float32)).size == 0
+    assert not prevent_pcm_clipping(np.zeros(100)).any()
+    exact = np.array([0.95, -0.95], dtype=np.float32)
+    assert prevent_pcm_clipping(exact).tobytes() == exact.tobytes()

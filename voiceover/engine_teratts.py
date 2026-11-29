@@ -47,6 +47,19 @@ _MODELS: dict[tuple[str, str, str], Any] = {}
 STYLES_DIR = Path(__file__).resolve().parent.parent / "models" / "teratts_styles"
 _STYLE_FILES = ("style_ttl.npy", "style_dp.npy")
 LOST_WORD_SCORE = 0.15  # per word of the text not heard, with verify.retry_lost_words
+PEAK_LIMIT = 0.95  # TeraTTS returns float audio up to ~1.4 (24 of 46 lines in M3-B2): scaled under full scale
+
+
+def prevent_pcm_clipping(audio: np.ndarray, peak_limit: float = PEAK_LIMIT) -> np.ndarray:
+    """``audio`` as float32, scaled down to ``peak_limit`` when its peak is above it (16-bit PCM would flatten the
+    tops otherwise); unchanged when it is quiet enough, empty, or not finite."""
+    data = np.asarray(audio, dtype=np.float32)
+    if not data.size or not np.isfinite(data).all():
+        return data
+    peak = float(np.max(np.abs(data)))
+    if peak <= peak_limit:
+        return data
+    return (data * np.float32(peak_limit / peak)).astype(np.float32)
 
 
 def style_dir(release: Path, voice: str, styles_dir: Path = STYLES_DIR) -> Path:
@@ -196,7 +209,7 @@ class TeraTTSEngine(VoskEngine):
               ) -> tuple[float, float, int, int]:
         style = voice if "+" not in voice else str(style_dir(self.path, voice))  # TeraTTS joins it to styles/
         audio = model.generate_speech(f"<ru>{text}</ru>", voice=style, duration_scale=scale, seed=seed)
-        sf.write(str(wav), np.asarray(audio, dtype=np.float32), SAMPLE_RATE, subtype="PCM_16")
+        sf.write(str(wav), prevent_pcm_clipping(audio), SAMPLE_RATE, subtype="PCM_16")
         return postprocess_wav(wav, self.trim)
 
     def _check(self, text: str, wav: Path) -> dict[str, Any]:

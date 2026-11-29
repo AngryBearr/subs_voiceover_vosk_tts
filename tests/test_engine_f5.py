@@ -268,3 +268,36 @@ def test_standin_voice_for_the_three_spec_kinds(tmp_path: Path) -> None:
     with mock.patch.object(engine_f5.subprocess, "run", side_effect=synth):  # file names of the generic voices stay
         refs = engine_f5.fallback_references(tmp_path / "fb", tmp_path, {"female": 49})
     assert refs == {"female": str(tmp_path / "fb" / "fallback_female_vosk49.wav")}
+
+
+def test_rescue_is_off_by_default_reaches_the_job_and_keeps_the_cache(tmp_path: Path,
+                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from voiceover import engine_f5
+
+    python = tmp_path / "python"
+    python.write_text("")
+    default = _ref(tmp_path, "default")
+    plain = F5Engine({"voice": default, "python": str(python)})
+    rescue = F5Engine({"voice": default, "python": str(python), "rescue": True})
+    assert plain.rescue is False and rescue.rescue is True
+    assert plain.synth_identity() == rescue.synth_identity() and "rescue" not in plain.synth_identity()
+    jobs: list[dict[str, Any]] = []
+
+    def fake_run_worker(env: str, args: list[str], log_path: Path, **kwargs: Any) -> None:
+        job = json.loads(Path(args[0]).read_text(encoding="utf-8"))
+        jobs.append(job)
+        for item in job["items"]:
+            audio = np.zeros(24000, dtype=np.float32)
+            audio[2400:-2400] = 0.3
+            sf.write(item["out_wav"], audio, 24000)
+        Path(args[1]).write_text(json.dumps([{"key": i["key"], "error": None, "seed": 1237, "takes": 4,
+                                              "rescue_step": "dur_plus"} for i in job["items"]]))
+
+    monkeypatch.setattr(engine_f5, "run_worker", fake_run_worker)
+    [result] = rescue.synthesize_many([PreparedText("c1", "a", "Прив+ет.", "ok")], tmp_path / "cache")
+    plain.synthesize_many([PreparedText("c2", "b", "Пок+а.", "ok")], tmp_path / "cache2")
+    assert jobs[0]["rescue"] is True and jobs[1]["rescue"] is False
+    meta = json.loads(Path(result.path).with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["rescue_step"] == "dur_plus" and meta["takes"] == 4

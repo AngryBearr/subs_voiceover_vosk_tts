@@ -612,3 +612,9 @@ def test_duplicate_detection_in_manifest_api_and_cli(tmp_path: Path) -> None:
     assert clean_app.pack_view(0)["groups"][0]["duplicates"] == []
     assert blind_listen.main([str(clean_pack), "--check-duplicates"]) == 0
 
+
+
+def test_help_prints_without_a_format_error(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        blind_listen.main(["--help"])
+    assert exit_info.value.code == 0 and "100%" in capsys.readouterr().out
