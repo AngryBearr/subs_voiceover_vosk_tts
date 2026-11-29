@@ -16,8 +16,9 @@ with the prints of the other episodes:
 Same person across S29E01/E02: similarity 0.67-0.98 (a host's narration and on-location voice
 are two clusters, 0.70-0.82); different people mostly under 0.5, twins 0.67. The bank also
 lists, per person, stretches of solo speech (6-12 s). ``export`` picks the cleanest one per
-person (no other diarized voice inside, every 3 s window sounding like the person, the least
-music) and writes its separated vocals (Hybrid Demucs) as a voice-cloning reference: 24 kHz
+person (no other diarized voice inside, every 3 s window sounding like the person, then by a soft rank: the
+least music, an ordinary episode over the reunion studio's echo, calm even speech over shouts and torn pauses;
+``stt.ref_quality``) and writes its separated vocals (Hybrid Demucs) as a voice-cloning reference: 24 kHz
 mono, 1 s of silence at the end, transcript by Whisper from the clip itself (F5 speaks any
 mismatch between clip and transcript into the cloned line).
 
@@ -51,6 +52,7 @@ from typing import Any
 
 import numpy as np
 
+from stt.ref_quality import is_reunion_episode, measure_speech_manner
 from utils.atomic_io import write_text_atomic
 
 log = logging.getLogger(__name__)
@@ -74,6 +76,15 @@ MAX_OTHER_VOICE_S = 0.15  # seconds of another diarized speaker allowed inside a
 MUSIC_DB = -20.0  # accompaniment below the voice by more than this counts as clean
 MIN_VOCAL_RMS_DB = -45.0  # p90 of 50 ms mono RMS frames, before normalization or padding
 SEPARATE_TOP = 8  # candidates per person that go through vocal separation
+# soft rank of a separated candidate (candidate_rank): similarity minus penalties. A loud-music clip still loses to a
+# clean one of the same episode kind, but a reunion / live-finale clip (studio echo, 29.11 blind test: ordinary clips
+# won 11 of 12) pays REUNION_PENALTY, more than the music penalty of an ordinary clip at -10 dB; a rough clip (calmness
+# under CALM_OK: jumping pitch, shouts, torn pauses) pays CALM_WEIGHT per point, so a calm reunion clip can still win.
+MUSIC_STEP = 0.06  # music penalty once the accompaniment is above MUSIC_DB ...
+MUSIC_SLOPE = 0.006  # ... plus this per dB above MUSIC_DB
+REUNION_PENALTY = 0.2
+CALM_OK = 0.85
+CALM_WEIGHT = 0.6
 REJECT_SEARCH_TOP = 40  # after a rejection: look this deep for a clip with quiet music (MUSIC_DB) if the top ones are loud
 MIN_SUPPORT = 2  # a rename needs the voice under the other name in at least this many other episodes
 RECHECK_SCORE = 0.85  # ... and this similarity (S29 twins Nadiya/Natalie: 0.80)
@@ -853,10 +864,45 @@ def stitched_best(places: list[tuple[str, Path, set[str], str, str, list[dict[st
     return best
 
 
+def music_penalty(music_db: float) -> float:
+    """Rank penalty of the accompaniment under the voice: none at ``MUSIC_DB`` or quieter, then a step and a slope."""
+    return 0.0 if music_db < MUSIC_DB else MUSIC_STEP + MUSIC_SLOPE * (music_db - MUSIC_DB)
+
+
+def calm_penalty(calmness: float | None) -> float:
+    """Rank penalty of rough speech: ``CALM_WEIGHT`` per point of calmness under ``CALM_OK`` (none when unknown)."""
+    return 0.0 if calmness is None else CALM_WEIGHT * max(0.0, CALM_OK - float(calmness))
+
+
+def candidate_rank(c: dict[str, Any]) -> float:
+    """Soft rank of a separated candidate (higher wins): its similarity to the person's prints minus the music,
+    reunion and roughness penalties. ``c``: ``score``, ``music_db``, ``episode``, ``calmness`` (optional)."""
+    reunion = REUNION_PENALTY if is_reunion_episode(c.get("episode")) else 0.0
+    return round(float(c["score"]) - music_penalty(float(c["music_db"])) - reunion - calm_penalty(c.get("calmness")), 4)
+
+
+def is_settled(c: dict[str, Any]) -> bool:
+    """A found clip no deeper search can beat on the episode kind and the music: clean and from an ordinary episode."""
+    return c["music_db"] < MUSIC_DB and not is_reunion_episode(c.get("episode"))
+
+
+def separation_pool(candidates: list[dict[str, Any]], top: int) -> list[dict[str, Any]]:
+    """The candidates (sorted by score) that always go through vocal separation: the first ``top`` ones plus, when
+    reunion clips take places among them, the best ordinary-episode ones up to ``top`` of those (a person seen mostly in
+    the reunion still gets ordinary clips checked). A deeper search (``search_top``) goes on with the rest."""
+    head = candidates[:top]
+    ordinary = [c for c in candidates if not is_reunion_episode(c.get("episode"))][:top]
+    return head + [c for c in ordinary if all(c is not h for h in head)]
+
+
 def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only: str | None = None,
                       missing: bool = False, stitch: bool = True,
-                      search_top: int = SEPARATE_TOP) -> list[dict[str, Any]]:
+                      search_top: int = SEPARATE_TOP,
+                      trace: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Cut the cleanest reference stretch of every person (or only ``only``) into ``out_dir``.
+
+    ``trace`` (a list) gets one entry per separated candidate (person, episode, span, score, music, window score,
+    manner of speech, rank, the reason it fell out), for dry runs and reports.
 
     ``search_top`` above ``SEPARATE_TOP`` (``--reject``): when none of the first ``SEPARATE_TOP`` candidates has quiet
     music, the next ones are separated too, up to ``search_top``, until one has.
@@ -867,8 +913,10 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
 
     Candidates: the person's solo stretches in every episode of the bank, without another
     diarized speaker inside. The closest to the person's prints go through vocal separation;
-    vocals must first pass an absolute level/validity check, then every 3 s window must sound like the person. Clean ones
-    (accompaniment more than 20 dB under the voice) win, then the most similar. The clip is
+    vocals must first pass an absolute level/validity check, then every 3 s window must sound like the person. The
+    survivors are ranked by ``candidate_rank``: similarity minus penalties for music above -20 dB, a reunion / live
+    finale episode and rough speech (``stt.ref_quality``). When reunion clips are among the first candidates, the
+    best ordinary-episode ones are separated as well (``separation_pool``). The clip is
     the separated vocals, 24 kHz mono, with 1 s of silence at the end. For a person left without
     a clip the reasons are counted into ``missing.json``. When no single stretch passes and ``stitch`` is on,
     one clip stitched from several short solo cues of the person is tried per episode (same checks).
@@ -965,19 +1013,30 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
             target_why = why if counts is None else counts
             found: dict[str, Any] | None = None
             noisy = 0
-            for n, c in enumerate(pool[:max(search_top, SEPARATE_TOP)]):
+            first = separation_pool(pool, SEPARATE_TOP)
+            ordered = first + [c for c in pool if all(c is not f for f in first)]
+
+            def note(c: dict[str, Any], out: str | None, **extra: Any) -> None:
+                if trace is not None:
+                    trace.append({"person": key, **{k: c.get(k) for k in ("episode", "start", "end", "score", "text")},
+                                  "stitched": bool(c.get("stitched")), "reunion": is_reunion_episode(c.get("episode")),
+                                  "out": out, **extra})
+
+            for n, c in enumerate(ordered[:max(search_top, len(first))]):
                 if c["score"] < MIN_SAMPLE_SCORE:
-                    break
-                if n >= SEPARATE_TOP and found is not None and found["music_db"] < MUSIC_DB:
-                    break  # a clean clip is in hand: search no deeper
+                    continue
+                if n >= len(first) and found is not None and is_settled(found):
+                    break  # a clean ordinary clip is in hand: search no deeper
                 try:
                     stereo = read(c)
                 except (OSError, ValueError, subprocess.CalledProcessError):
                     target_why["broken"] = target_why.get("broken", 0) + 1
+                    note(c, "broken")
                     continue
                 if (stereo.ndim != 2 or stereo.shape[0] != 2
                         or vocal_rejection(stereo, separate.rate) == "broken"):
                     target_why["broken"] = target_why.get("broken", 0) + 1
+                    note(c, "broken")
                     continue
                 vocals, music_db = separate(stereo)
                 reason = ("broken" if vocals.ndim != 2 or vocals.shape[0] != 2
@@ -986,14 +1045,21 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
                     reason = "broken"
                 if reason is not None:
                     target_why[reason] = target_why.get(reason, 0) + 1
+                    note(c, reason, music_db=music_db)
                     continue
                 mono16 = soxr.resample(vocals.mean(0), separate.rate, 16_000)
                 windows = _window_scores(embed, mono16, 16_000, prints)
+                manner = measure_speech_manner(mono16, 16_000, str(c.get("text") or ""))
                 if min(windows) < MIN_WINDOW_SCORE:
                     noisy += 1
+                    note(c, "noisy", music_db=music_db, min_window=round(min(windows), 3), manner=manner)
                     continue
-                c = {**c, "music_db": music_db, "min_window": round(min(windows), 3), "_vocals": vocals}
-                if found is None or (c["music_db"] < MUSIC_DB, c["score"]) > (found["music_db"] < MUSIC_DB, found["score"]):
+                c = {**c, "music_db": music_db, "min_window": round(min(windows), 3),
+                     "calmness": manner["calmness_score"], "_vocals": vocals}
+                c["rank"] = candidate_rank(c)
+                note(c, None, music_db=music_db, min_window=c["min_window"], manner=manner, rank=c["rank"],
+                     first_pool=n < len(first), top=n < SEPARATE_TOP)
+                if found is None or c["rank"] > found["rank"]:
                     found = c
             return found, noisy
 
@@ -1028,14 +1094,15 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
         write_text_atomic(out_dir / f"{stem}.txt", text + "\n")
         index.append({"name": person.get("name"), "identity": person.get("identity"), "label_ru": person.get("label_ru"), "gender": person.get("gender"),
                       "wav": f"{stem}.wav", "text": text, "candidates": len(candidates),
-                      **{k: best[k] for k in ("episode", "speaker", "start", "end", "score", "min_window", "music_db")},
+                      **{k: best[k] for k in ("episode", "speaker", "start", "end", "score", "min_window", "music_db",
+                                              "calmness", "rank")},
                       **({"stitched": True, "pieces": best["pieces"]} if best.get("stitched") else {})})
         if best.get("stitched"):
             log.info("%s: stitched from %d pieces, %s %.1f-%.1fs, score %.2f", key, len(best["pieces"]),
                      short(best["episode"]), best["start"], best["end"], best["score"])
-        log.info("%-24s %s %.1f-%.1fs score %.2f, windows >= %.2f, music %+.0f dB (%d candidates)", key,
-                 short(best["episode"]), best["start"], best["end"], best["score"], best["min_window"],
-                 best["music_db"], len(candidates))
+        log.info("%-24s %s %.1f-%.1fs score %.2f, windows >= %.2f, music %+.0f dB, calmness %.2f, rank %.2f "
+                 "(%d candidates)", key, short(best["episode"]), best["start"], best["end"], best["score"],
+                 best["min_window"], best["music_db"], best["calmness"], best["rank"], len(candidates))
     write_text_atomic(out_dir / "missing.json", json.dumps(dict(sorted(why_missing.items())), ensure_ascii=False,
                                                            indent=1) + "\n")
     return write_index(out_dir, index)

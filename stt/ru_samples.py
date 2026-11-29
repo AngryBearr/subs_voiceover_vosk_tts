@@ -13,8 +13,9 @@ Per person: the Russian text is taken from the episode's ``subs.ru.json`` (rows 
 run; each take is trimmed of silence, heard by GigaAM (character errors against the text; a leaked end of the English
 reference before the line is cut off when that checks better) and compared with the English clip by the speaker
 embedder of the pipeline, and its sound is checked for acoustic defects (``voiceover.audio_quality``: noise tail,
-click, clipping, silence). The pick is the take within the character-error and length gates with the best similarity,
-among those without an acoustic defect when there is one (else the fewest errors). ``<Stem>.ru.wav`` (finished like voice_bank's clips) and ``<Stem>.ru.txt`` are written beside
+click, clipping, silence). The pick is the take within the character-error and length gates with the best similarity
+plus a small bonus for speaking like the English clip (``stt.ref_quality.manner_similarity``: pitch, expressiveness,
+dynamics, tempo; ``MANNER_WEIGHT``), among those without an acoustic defect when there is one (else the fewest errors). ``<Stem>.ru.wav`` (finished like voice_bank's clips) and ``<Stem>.ru.txt`` are written beside
 the English clip and ``ru_samples.json`` lists them; ``references.json`` is not touched (``stt.run`` watches its time).
 A person without a usable take or Russian text is remembered in the index (``failed``) and skipped on later runs
 until ``--force`` / ``--only`` or a changed English clip (``clip``: episode, span, hash of the wav).
@@ -36,6 +37,7 @@ from typing import Any
 
 import numpy as np
 
+from stt.ref_quality import manner_similarity, measure_speech_manner
 from stt.runner import ENV_WORKERS, REPO_ROOT, load_json, run_worker as launch_worker
 from utils.atomic_io import write_text_atomic
 from voiceover.text import syllables
@@ -49,6 +51,10 @@ MAX_CER = 0.05
 MIN_SPEECH_S, MAX_SPEECH_S = 3.5, 11.0
 RATE = 24_000
 SIMILARITY_MODEL = "resnet293-ft"
+# weight of the manner similarity (0..1) next to the voice similarity (r3) in the pick: small, so a take of another
+# voice never wins by its tempo, but of takes with close voices the one spoken like the English clip goes first
+MANNER_WEIGHT = 0.15
+RU_TEMPO_RATIO = 1.15  # Russian takes say ~15% more syllables per second than the English clip (45 pairs, 29.11)
 INDEX = "ru_samples.json"
 _SENTENCE = re.compile(r"(?<=[.!?…])\s+")
 
@@ -104,18 +110,27 @@ def russian_text(rows: list[dict[str, Any]], ref: dict[str, Any]) -> str:
     return cut_sentences(_clean(chosen))
 
 
-def select_take(takes: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """The best take: within the error and length gates with the best similarity, else the fewest errors.
+def take_rank(take: dict[str, Any], manner_weight: float = MANNER_WEIGHT, use_manner: bool = True) -> float:
+    """Rank of a take inside the gates: ``similarity + manner_weight * manner_similarity`` (only the similarity
+    when ``use_manner`` is off or the take has no ``manner_similarity``)."""
+    bonus = take.get("manner_similarity") if use_manner else None
+    return float(take["similarity"]) + (manner_weight * float(bonus) if bonus is not None else 0.0)
 
-    A take is ``{"cer", "speech_s", "similarity", "audio_flags"?, ...}``; inside the gates the takes without
-    ``audio_flags`` (acoustic defects worth avoiding) go first, a flagged one is taken only when all are flagged.
-    None for no takes."""
+
+def select_take(takes: list[dict[str, Any]], manner_weight: float = MANNER_WEIGHT) -> dict[str, Any] | None:
+    """The best take: within the error and length gates with the best rank (``take_rank``), else the fewest errors.
+
+    A take is ``{"cer", "speech_s", "similarity", "audio_flags"?, "manner_similarity"?, ...}``; inside the gates the
+    takes without ``audio_flags`` (acoustic defects worth avoiding) go first, a flagged one is taken only when all are
+    flagged. The manner bonus counts only when every take of that group has ``manner_similarity`` (else the pick is
+    by similarity alone, as before). None for no takes."""
     if not takes:
         return None
     ok = [t for t in takes if t["cer"] <= MAX_CER and MIN_SPEECH_S <= t["speech_s"] <= MAX_SPEECH_S]
     if ok:
-        clean = [t for t in ok if not t.get("audio_flags")]
-        return max(clean or ok, key=lambda t: t["similarity"])
+        group = [t for t in ok if not t.get("audio_flags")] or ok
+        use_manner = all(t.get("manner_similarity") is not None for t in group)
+        return max(group, key=lambda t: take_rank(t, manner_weight, use_manner))
     return min(takes, key=lambda t: (t["cer"], -t["similarity"]))
 
 
@@ -170,9 +185,12 @@ def run_worker(items: list[dict[str, Any]], tmp: Path) -> list[dict[str, Any]]:
     return json.loads(out.read_text(encoding="utf-8"))
 
 
-def score_take(path: Path, text: str, recognizer: Any, embed: Any, reference_print: np.ndarray) -> dict[str, Any] | None:
+def score_take(path: Path, text: str, recognizer: Any, embed: Any, reference_print: np.ndarray,
+               en_manner: dict[str, float] | None = None) -> dict[str, Any] | None:
     """Trim, hear and compare one take; ``{"cer", "speech_s", "similarity", "audio" (24 kHz speech), "cut_s",
-    "audio_flags"}`` (``audio_flags``: the acoustic defects worth avoiding found in the trimmed speech)."""
+    "audio_flags", "manner"}`` (``audio_flags``: the acoustic defects worth avoiding found in the trimmed speech;
+    ``manner``: ``stt.ref_quality.measure_speech_manner`` of it). With ``en_manner`` (the English clip's manner) also
+    ``manner_similarity`` (0..1)."""
     import librosa
 
     from voiceover.audio_quality import check_audio_quality
@@ -192,10 +210,14 @@ def score_take(path: Path, text: str, recognizer: Any, embed: Any, reference_pri
         trial_error = cer(text, recognizer(trial, RATE)[0])
         if trial_error < error:
             speech, error, cut = trial, trial_error, max(0.0, start - 0.05)
-    vector = embed.batch(_windows(librosa.resample(speech, orig_sr=RATE, target_sr=16_000))).mean(axis=0)
+    speech16 = librosa.resample(speech, orig_sr=RATE, target_sr=16_000)
+    vector = embed.batch(_windows(speech16)).mean(axis=0)
+    manner = measure_speech_manner(speech16, 16_000, text)
     return {"cer": round(error, 4), "speech_s": round(len(speech) / RATE, 2), "cut_s": round(cut, 2),
             "similarity": round(float(vector @ reference_print / np.linalg.norm(vector)), 4), "audio": speech,
-            "audio_flags": check_audio_quality(speech, RATE).retry_flags}
+            "audio_flags": check_audio_quality(speech, RATE).retry_flags, "manner": manner,
+            **({"manner_similarity": manner_similarity(en_manner, manner, RU_TEMPO_RATIO)}
+               if en_manner is not None else {})}
 
 
 def clip_id(wav: Path, ref: dict[str, Any]) -> dict[str, Any]:
@@ -282,10 +304,11 @@ def make_samples(references: Path, takes: int = 6, only: list[str] | None = None
             english, _ = librosa.effects.trim(_read_mono(references / ref["wav"], 16_000), top_db=40)
             reference_print = embed.batch(_windows(english)).mean(axis=0)
             reference_print = reference_print / np.linalg.norm(reference_print)
+            en_manner = measure_speech_manner(english, 16_000, str(ref.get("text") or ""))
             scored: list[dict[str, Any]] = []
             for seed in range(takes):
                 path = tmp / f"{stem}_{seed}.wav"
-                if path.exists() and (one := score_take(path, text, recognizer, embed, reference_print)):
+                if path.exists() and (one := score_take(path, text, recognizer, embed, reference_print, en_manner)):
                     scored.append({"take": seed, **one})
             best = select_take(scored)
             if best is None:
@@ -299,6 +322,8 @@ def make_samples(references: Path, takes: int = 6, only: list[str] | None = None
             index[stem] = {"text": text, "take": best["take"], "cer": best["cer"], "similarity": best["similarity"],
                            "speech_s": best["speech_s"], "episode": ref.get("episode"), "clip": clip,
                            "made_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                           **({"manner_similarity": best["manner_similarity"]}
+                              if best.get("manner_similarity") is not None else {}),
                            **({"audio_flags": best["audio_flags"]} if best.get("audio_flags") else {})}
             made += 1
             log.info("%s: take %d, CER %.1f%%, similarity %.3f, %.1f s: %s", stem, best["take"], 100 * best["cer"],

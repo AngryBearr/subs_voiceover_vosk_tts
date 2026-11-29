@@ -94,6 +94,68 @@ def test_score_take_checks_the_sound_of_the_trimmed_speech(tmp_path: Path) -> No
     assert results["noisy"]["audio_flags"] == ["tail_noise"]  # type: ignore[index]
 
 
+def _manner_take(similarity: float, manner: float | None, take: int, flags: list[str] | None = None) -> dict[str, Any]:
+    out = {**_take(0.01, 6.0, similarity, take), "audio_flags": flags or []}
+    return out if manner is None else {**out, "manner_similarity": manner}
+
+
+def test_select_take_prefers_the_manner_among_close_voices() -> None:
+    """Selectel idea: of takes with close voice similarity the one spoken like the English clip goes first."""
+    takes = [_manner_take(0.66, 0.30, 0), _manner_take(0.65, 0.95, 1)]
+    assert ru_samples.select_take(takes)["take"] == 1  # type: ignore[index]
+    assert ru_samples.select_take(takes, manner_weight=0.0)["take"] == 0  # type: ignore[index]
+
+
+def test_select_take_manner_never_buys_another_voice() -> None:
+    """A take clearly less like the person loses whatever its manner: the bonus is at most MANNER_WEIGHT."""
+    takes = [_manner_take(0.70, 0.0, 0), _manner_take(0.70 - ru_samples.MANNER_WEIGHT - 0.01, 1.0, 1)]
+    assert ru_samples.select_take(takes)["take"] == 0  # type: ignore[index]
+
+
+def test_select_take_without_manner_is_as_before() -> None:
+    old = [_manner_take(0.60, None, 0), _manner_take(0.65, None, 1)]
+    assert ru_samples.select_take(old)["take"] == 1  # type: ignore[index]
+    mixed = [_manner_take(0.60, 1.0, 0), _manner_take(0.65, None, 1)]  # not every take has it: similarity alone
+    assert ru_samples.select_take(mixed)["take"] == 1  # type: ignore[index]
+
+
+def test_select_take_manner_keeps_gates_and_defect_order() -> None:
+    flagged = _manner_take(0.66, 1.0, 0, ["tail_noise"])
+    clean = _manner_take(0.60, 0.0, 1)
+    outside = {**_manner_take(0.9, 1.0, 2), "cer": 0.3}
+    assert ru_samples.select_take([flagged, clean, outside])["take"] == 1  # type: ignore[index]
+    assert ru_samples.take_rank(clean) == 0.60
+    assert ru_samples.take_rank(flagged) == 0.66 + ru_samples.MANNER_WEIGHT
+    assert ru_samples.take_rank(flagged, use_manner=False) == 0.66
+
+
+def _voiced(seconds: float, f0: float, rate: int) -> np.ndarray:
+    t = np.arange(int(seconds * rate)) / rate
+    envelope = (0.65 + 0.35 * np.abs(np.sin(2 * np.pi * 2 * t))) * np.minimum(t / 0.08, 1) * np.minimum((seconds - t) / 0.12, 1)
+    return (0.15 * envelope * sum(np.sin(2 * np.pi * k * f0 * t) / k for k in range(1, 5))).astype(np.float32)
+
+
+def test_score_take_measures_the_manner_against_the_english_clip(tmp_path: Path) -> None:
+    import soundfile as sf
+
+    from stt.ref_quality import measure_speech_manner
+
+    rate = ru_samples.RATE
+    embed = type("Embed", (), {"batch": staticmethod(lambda windows: np.ones((len(windows), 4)))})()
+    recognizer = lambda audio, rate: ("привет", [("привет", 0.1, 0.6)])  # noqa: E731
+    english = measure_speech_manner(_voiced(4.0, 130.0, 16_000), 16_000)
+    scores = {}
+    for name, f0 in (("same", 132.0), ("high", 260.0)):
+        sf.write(str(tmp_path / f"{name}.wav"), np.concatenate([_voiced(4.0, f0, rate), np.zeros(rate, np.float32)]),
+                 rate)
+        scores[name] = ru_samples.score_take(tmp_path / f"{name}.wav", "Привет", recognizer, embed, np.ones(4) / 2,
+                                             english)
+    assert scores["same"]["manner_similarity"] > 0.9 > 0.6 > scores["high"]["manner_similarity"]  # type: ignore[index]
+    assert abs(scores["same"]["manner"]["f0_median_hz"] - 132) < 4  # type: ignore[index]
+    plain = ru_samples.score_take(tmp_path / "same.wav", "Привет", recognizer, embed, np.ones(4) / 2)
+    assert plain is not None and "manner_similarity" not in plain and "manner" in plain
+
+
 def test_cer_and_finish() -> None:
     assert ru_samples.cer("Привет, мир", "привет мир") == 0.0
     assert ru_samples.cer("абвг", "абвд") == 0.25
