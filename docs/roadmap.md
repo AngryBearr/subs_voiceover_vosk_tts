@@ -6,27 +6,14 @@ and verdict) is `docs/history.md`; measurements are in `docs/experiments.md`; ho
 
 ## Approved milestones (29.11.2026)
 
-Blind Step 1-2 results, quick wins and completed **M1** (speech-check & timing audit, `voiceover/audio_quality.py`,
-`truncated_end`, soft retry guard in `f5_worker` / `ru_samples`, and the rejected U³-xi centroid check) are in
-`docs/history.md` and `docs/experiments.md`. M2-M5 below are open follow-ups.
+Blind Step 1-2 results, quick wins, completed **M1** (audit, `voiceover/audio_quality.py`, `truncated_end`,
+soft retry guard, rejected U³-xi check) and completed **M2** (smooth `reduce_silence` splices, opt-in
+`mix.match_dynamics`, calm non-Reunion + Selectel speech-manner reference ranking in `stt/ref_quality.py`,
+and full-episode `torch.compile` + TensorRT-LLM evaluation) are in `docs/history.md` and `docs/experiments.md`.
+M2 blind listening (`STT_listen_2026-11-29_m2/`: `01_reduce_silence`, `02_loudness_dynamics`, `03_f5_compile`)
+is pending before flipping `mix.match_dynamics` or adding large-batch-only `compile`. M3-M5 below are open.
 
-### M2: reference selection, dynamics, `reduce_silence` and speed — next
-
-- Fix `utils/reduce_silence.py` hard zero-splices: M1B calibration (`output/exp_m1_20261129/audio_quality_calibration.md`)
-  found that 4 of 5 audible clipped-word/click defects in the 25.11 blind set sat directly on
-  `reduce_silence` zero-insertions (no fade, cutting quiet final consonants). Keep 0.1-0.15 s of natural
-  pause tail with short crossfade/ramps and verify by blind listening (affects all three TTS engines).
-- Prefer calm non-Reunion references when suitable, retaining the Hatch/Russell/Parvati caveats
-  from the blind test. Rank prosody, tempo and loudness against the original (the Selectel
-  author's approach), together with UTMOSv2/DNSMOS quality in `stt/voice_bank.py` and `stt/ru_samples.py`.
-- Transfer the original speech's loudness envelope to the dub rather than making every line equally loud.
-- Verify `voiceover.engines.f5.compile: true` on a full episode, including dynamic lengths,
-  recompilation/startup cost and quality, before recommending it.
-- The user explicitly requested a future F5-TTS TensorRT-LLM runtime evaluation after the real
-  timing audit. Compare against measured whole-stage time, including checks and retries, not
-  model-only throughput; no runtime replacement has been selected.
-
-### M3: rescue the roughly 3% of ESpeech lines still flagged
+### M3: rescue the roughly 3% of ESpeech lines still flagged — next
 
 The current six-episode audit has 3.02% pronunciation flags, not 3.02% human-confirmed failures.
 Benchmark additional retries/seeds/parameters against `siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf`,
@@ -65,8 +52,10 @@ unknown gender (S50 84: the tribe "Kalo" named as a person). Planned:
 
 ## Listening and reference follow-ups
 
-- Russian clone samples: the Selectel author's taste ranking (melody, loudness, tempo against the original) is
-  still open in M2 (`docs/history.md`, experiment of 19.11).
+- M2 blind pack awaiting listening (`STT_listen_2026-11-29_m2/`: `01_reduce_silence`, `02_loudness_dynamics`,
+  `03_f5_compile`) before flipping `mix.match_dynamics` or adding large-batch-only `compile`; optional ear check
+  for M2C reference candidates (`output/exp_m2_20261129/ref_selection/`: Russell, Parvati, Richard Hatch, Brady,
+  Ana, Alexis).
 - Voiced seasons awaiting listening (see the run-state notes): S51 re-voiced 23.11, S48, S01E01, S20 rebuild.
 
 ## Other shows: The Amazing Race (M5)

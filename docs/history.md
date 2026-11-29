@@ -9,6 +9,54 @@ What comes after the current pipeline (`docs/stt_local.md`). Numbers are from S2
 The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `models/fireredtts3`,
 ...) were deleted on 29.10.2026; what each showed is summed up in `docs/experiments.md`.
 
+## Milestone 2 (29.11.2026): smooth pause splices, voice dynamics, reference selection and `torch.compile`
+
+Blind pack awaiting the user's ear: `/media/angrybear/new_large_storage/Survivor/STT_listen_2026-11-29_m2/`
+(28 groups across 3 tabs; `--check-duplicates`: `ok: true`).
+
+- **M2A — Smooth pause splices (`utils/reduce_silence.py`):** `output/exp_m2_20261129/reduce_silence_report.md`.
+  Replaced hard digital-zero insertions with 110 ms kept speech decay (`keep_head_sec`, ≤55% of shortened pause)
+  and 45 ms lead-in (`keep_tail_sec`, ≤25%) plus 15 ms cosine (half-Hann) fades (`fade_ms`); `hard_zero=True` /
+  `--hard-zero` keeps the legacy splice bit-for-bit. Across 63 real bench clips (81 pauses; 21 ESpeech clips):
+  median splice edge jump dropped from −45.0 dBFS (worst −35.2; ESpeech blind subset −43.8) to −167.3 dBFS
+  (blind subset −154.8; every `reduce_silence` gap < −125 dBFS), first-100 ms decay energy went −178 dB -> 0 dB,
+  clip durations stayed identical, no new clicks or tail noise. Blind tab `01_reduce_silence/` (12 groups).
+- **M2B — Opt-in voice dynamics matching (`stt/mix.py`, `stt/episode_media.py`, `stt_config.json`):**
+  `output/exp_m2_20261129/loudness_dynamics_report.md`. Added `mix.match_dynamics` (`false` by default; bit-exact
+  when off): 150 ms RMS / 15 ms hop, joint active median (`voice_db > -45` and `ref_db > -45`), bounded relative
+  gain (`strength=0.6`, `[-4, +3]` dB default), −6..−12 dB reference taper, 0.35 s bidirectional exponential
+  smoothing, block-wise interpolation (`MIX_BLOCK`). Across 8 real 30 s scenes (3 S51E01 on cached Demucs vocals,
+  5 S02E01 on full-episode original fallback): all 24 mixes hit −16.07..−15.92 LUFS and −1.30..−1.22 dBTP;
+  phrase RMS p90−p10 spread 0.69–1.83 dB (flat) -> 0.61–2.07 dB (soft) / 0.65–2.20 dB (medium); natural English
+  dropout median gain −0.015..−0.081 dB. Blind tab `02_loudness_dynamics/` (8 scenes × A/B/C); default stays
+  `false` pending listening.
+- **M2C — Calm non-Reunion reference ranking & Selectel speech-manner tie-breaker (`stt/ref_quality.py`,
+  `stt/voice_bank.py`, `stt/ru_samples.py`):** `output/exp_m2_20261129/ref_selection_report.md`. Pure NumPy/SciPy
+  `stt/ref_quality.py` measures YIN F0, pitch/loudness spread, speech ratio, internal pauses, tempo, calmness
+  (0..1), `manner_similarity`, and `is_reunion_episode`. `export_references` replaces the hard −20 dB music step
+  with a soft rank (`score - music_penalty - 0.20*reunion - 0.6*max(0, 0.85 - calmness)`) and searches 8 ordinary
+  candidates when Reunion fills the top 8 (existing season clips are untouched under `--missing`). Dry-run on 6
+  Reunion speakers + 6 S51 speakers: all 6 Reunion speakers move to ordinary episodes (Rob and Greg match blind
+  winners; Russell and Parvati move off chaotic game clips; caveat: Richard Hatch still picks S01E04 734.0 which
+  lost the blind test despite calmness 0.87); 4/6 S51 speakers move to calmer clips. `stt/ru_samples.py` ranks
+  takes by `r3 + 0.15 * manner_similarity` (`r = 0.16` vs `r3` across 45 EN/RU pairs; surfaces +5..7 semitone
+  shifts missed by `r3`; in 4×6 CPU takes, switches 1/4 near-tied `r3` pick to exact pitch match). `UTMOSv2`/
+  `DNSMOS` deferred: cached torchaudio SQUIM ignores Reunion echo and splits Greg/Richard; wait for a 20–30 clip
+  human-labelled set before adding neural MOS.
+- **M2D — Full-episode `torch.compile` & TensorRT-LLM evaluation:** `output/exp_m2_20261129/compile_bench/report.{md,json}`.
+  Benchmarked `voiceover.engines.f5.compile: true` vs `false` on all 580 distinct texts (586 cues, 20 refs, 198
+  stress checks, GigaAM + TeraAnaly + `audio_check: retry`) of S02E01. Clean noise-free pair: **14.74 min (884 s)
+  -> 13.97 min (838 s), −46 s (−5.2%)**; cold compile +45 s (30.5 s warm cache); steady-state sampling **×1.20**
+  (0.775 -> 0.644 s/attempt); **0 recompilations** across all 3 compile runs; VRAM unchanged (~3.2 GB PyTorch).
+  No measurable quality change across all 580 lines (same winning take in 552/580; CER p=0.49; r3 diff −0.002;
+  median log-mel distance 1.1 dB vs 16.7 dB between takes). Single-batch extrapolation for 1400 lines: 35.6 ->
+  32.1 min (−9.8%, ~49 min/14-ep season), but small worker launches (calibration 5×20 texts, measure pass) pay
+  30–45 s each and lose net time (break-even ~350 attempts/worker). Decision: keep `compile: false` by default
+  (narrow auto-compile for >~300-line batches with persistent cache only if `03_f5_compile` blind tab of 8 groups
+  confirms no audible difference). **TensorRT-LLM dropped for now:** sampling is 72% of line time, so even a
+  hypothetical 2× DiT speedup saves ≤10–13 min on 1400 lines while checks and 40% retries remain; reducing retries
+  and worker restarts is a bigger, cheaper lever.
+
 ## Milestone 1 (29.11.2026): quality guards, speech-check audit and U³-xi centroid check
 
 - **M1A — Audit of saved runs (CPU):** `output/exp_m1_20261129/audit_speech_check_and_timings.{md,json}`.
