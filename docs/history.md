@@ -9,24 +9,26 @@ What comes after the current pipeline (`docs/stt_local.md`). Numbers are from S2
 The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `models/fireredtts3`,
 ...) were deleted on 29.10.2026; what each showed is summed up in `docs/experiments.md`.
 
-## Audit of 29.11.2026: speech-check findings and real episode timings (M1A)
+## Milestone 1 (29.11.2026): quality guards, speech-check audit and U³-xi centroid check
 
-Read-only CPU audit of saved runs, not a new synthesis or listening test:
-`output/exp_m1_20261129/audit_speech_check_and_timings.{md,json}`. S51E01-E05 and S02E01 contain
-6124 checked lines: 185 pronunciation flags (3.02%), 5 drawn-out flags and 156 with CER > 15%.
-These are ASR disagreements, not 185 proven audible defects. The terminal-deletion heuristic finds
-10 multi-word candidates, mostly interjections, repeated words/names or ASR tokenization; listening
-is still needed. Short words participate in the worker's retry score, but not always in the final
-pronunciation flag. The final speech check is diagnostic, not another repair pass.
-
-Inventoried 41 processed episodes of S51/S02/S20 and retained stage intervals with provenance.
-The six targets' F5 voice-over stages took 23.49-37.99 min, including cached work, checks and retries;
-the separate final speech check took 0.60-0.88 min. First-pass quality and retry-only time cannot be
-recovered from the winning take number. Four separate retained worker jobs (2941 lines, no key
-overlap with these targets) recorded 3904 synthesis attempts: 68.5% sampling, 10.8% speech checking,
-19.9% stress listening. Their 1400-line estimate is 42.9 min of worker time, or 9.30/10.02 h for
-13/14 episodes, excluding loading, calibration, export and mix. These runs predate the 27.11 direct
-synthesizer; they do not measure its speed or `compile`. Approved follow-ups are M1-M5 in the roadmap.
+- **M1A — Audit of saved runs (CPU):** `output/exp_m1_20261129/audit_speech_check_and_timings.{md,json}`.
+  S51E01-E05 and S02E01 contain 6124 checked lines: 185 pronunciation flags (3.02%), 5 drawn-out flags
+  and 156 with CER > 15% (ASR disagreements, not 185 proven audible defects). The six targets' F5 voice-over
+  stages took 23.49-37.99 min (54-57% of episode time), while the final speech check took 0.60-0.88 min.
+  Four historical pre-direct/pre-compile worker jobs (2941 lines, 3904 attempts: 68.5% sampling, 10.8% speech
+  checking, 19.9% stress listening) scale to 42.9 min per 1400 lines (9.30/10.02 h for 13/14 episodes).
+- **M1B — Acoustic defect guard & `truncated_end`:** added pure-NumPy `voiceover/audio_quality.py`
+  (2.6 ms/clip median, integer PCM normalized; `tail_noise`, `clicks_pops`, `clipping`, `silent_or_corrupt`
+  calibrated on the 16 blind-labelled clips of `04_detected_artifacts`, `output/exp_m1_20261129/audio_quality_calibration.md`),
+  wired as a soft retry trigger (`audio_check: retry|report|off`, default `retry`, verified clean > checked
+  flagged > check error > text bad, cache key unchanged) in `voiceover/f5_worker.py` and tie-breaker in
+  `stt/ru_samples.py`. Caught 7 real 0.2 s digital-silence failures in S51E01/S02E01. Added `truncated_end`
+  in `voiceover/speech_check.py` (5 new real clipped endings across 2032 clips in S51E01/S02E01; triggers
+  retry in F5 and TeraTTS). **Root-cause finding:** 4 of 5 audible clipped-word/click defects in the 25.11
+  blind set sat directly on `utils/reduce_silence.py` hard zero-splices — queued for M2.
+- **M1C — U³-xi weighted centroids (rejected):** tested across 24 real episodes of S51 and S20
+  (`output/exp_m1_20261129/u3xi_centroid_eval.{md,json}`, see `docs/experiments.md`). No consistent gain
+  (S51 hidden 71.5% -> 71.2%, S20 F1 0.9063 -> 0.9055); cross-reviewed and not merged into production.
 
 ## Experiments of 27-29.11.2026: Reunion references, dereverb and alternative Russian TTS
 

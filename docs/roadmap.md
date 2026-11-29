@@ -6,19 +6,11 @@ and verdict) is `docs/history.md`; measurements are in `docs/experiments.md`; ho
 
 ## Approved milestones (29.11.2026)
 
-Blind Step 1-2 results and completed quick wins are in `docs/history.md` (24-29.11 entries).
-M1 is in progress: the read-only timing/speech-check audit is done; the guards below are not
-implemented yet. M2-M5 are approved follow-ups, not claims of completed work or changed defaults.
+Blind Step 1-2 results, quick wins and completed **M1** (speech-check & timing audit, `voiceover/audio_quality.py`,
+`truncated_end`, soft retry guard in `f5_worker` / `ru_samples`, and the rejected U³-xi centroid check) are in
+`docs/history.md` and `docs/experiments.md`. M2-M5 below are open follow-ups.
 
-### M1: quality guards and diagnostics — in progress
-
-- Read-only timing/speech-check audit done: `output/exp_m1_20261129/audit_speech_check_and_timings.{md,json}`.
-- Implemented on M1 branch (pending final M1C merge & release to `develop`): `voiceover/audio_quality.py`
-  (`tail_noise`, `clicks_pops`, `clipping`, `silent_or_corrupt` soft retry guard in `voiceover/f5_worker.py`
-  and `stt/ru_samples.py`) and `truncated_end` detection in `voiceover/speech_check.py`.
-- In progress: evaluate U³-xi-style quality-weighted ResNet293-ft speaker centroids on S20/S51 before any default.
-
-### M2: reference selection, dynamics, `reduce_silence` and speed
+### M2: reference selection, dynamics, `reduce_silence` and speed — next
 
 - Fix `utils/reduce_silence.py` hard zero-splices: M1B calibration (`output/exp_m1_20261129/audio_quality_calibration.md`)
   found that 4 of 5 audible clipped-word/click defects in the 25.11 blind set sat directly on
