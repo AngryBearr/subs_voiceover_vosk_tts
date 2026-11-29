@@ -72,16 +72,102 @@ def speech_envelope(voice: np.ndarray, sample_rate: int, *, threshold_db: float 
     return np.repeat(env, hop)[: len(voice)]
 
 
+def _dynamics_rms(audio: np.ndarray, length: int, hop: int, window: int) -> np.ndarray:
+    """Centered window RMS on a fixed frame grid; sample scratch is at most MIX_BLOCK + window."""
+    frames = (length + hop - 1) // hop
+    rms = np.empty(frames, np.float64)
+    step = max(1, MIX_BLOCK // hop)
+    for first in range(0, frames, step):
+        centers = np.arange(first, min(frames, first + step)) * hop
+        starts = np.maximum(0, centers - window // 2)
+        stops = np.minimum(length, centers + (window + 1) // 2)
+        left, right = int(starts[0]), int(stops[-1])
+        power = np.zeros(right - left + 1, np.float64)
+        part = audio[left:min(right, len(audio))]
+        if not np.isfinite(part).all():
+            raise ValueError("Dynamics audio must contain only finite samples")
+        mono = part.mean(axis=1, dtype=np.float64) if audio.ndim == 2 else part
+        np.square(mono, out=power[1:len(part) + 1])
+        np.cumsum(power, out=power)
+        rms[first:first + len(centers)] = np.sqrt(
+            np.maximum(0.0, power[stops - left] - power[starts - left]) / (stops - starts))
+    return rms
+
+
+def match_voice_dynamics(voice: np.ndarray, reference: np.ndarray, sample_rate: int, *,
+                         min_gain_db: float = -4.0, max_gain_db: float = 3.0,
+                         strength: float = 0.6, smooth_s: float = 0.35,
+                         inplace: bool = False) -> np.ndarray:
+    """Gently match relative speech contrast, not absolute English/Russian recording levels.
+
+    Compare 150 ms RMS windows every 15 ms, with medians over Russian speech above -45 dBFS.
+    The bounded correction fades to zero when the reference is 10..20 dB below its median
+    (translated speech can outlast the English). A forward/backward one-pole smoother and
+    sample interpolation avoid gain steps. Only the output and small frame curves span the track;
+    mono conversion, RMS scratch and gain application stay block-sized. A short reference ends
+    in silence. ``inplace`` reuses writable floating-point input, otherwise returns a float32 copy.
+    """
+    if voice.ndim != 1 or reference.ndim not in (1, 2) or (
+            reference.ndim == 2 and reference.shape[1] not in (1, 2)):
+        raise ValueError("Expected mono voice and mono/stereo reference")
+    if voice.dtype.kind != "f" or reference.dtype.kind != "f":
+        raise ValueError("Dynamics audio must be floating point")
+    if not isinstance(sample_rate, (int, np.integer)) or sample_rate <= 0:
+        raise ValueError("sample_rate must be a positive integer")
+    if not all(np.isfinite(v) for v in (min_gain_db, max_gain_db, strength, smooth_s)) or not (
+            min_gain_db <= 0 <= max_gain_db and 0 <= strength <= 1 and smooth_s > 0):
+        raise ValueError("Expected finite min_gain_db <= 0 <= max_gain_db, strength in [0, 1], smooth_s > 0")
+    out = voice if inplace and voice.flags.writeable else voice.astype(np.float32, copy=True)
+    if not len(voice):
+        return out
+    hop = max(1, round(sample_rate * 0.015))
+    window = max(1, round(sample_rate * 0.15))
+    voice_db = 20 * np.log10(np.maximum(_dynamics_rms(voice, len(voice), hop, window), 1e-6))
+    ref_db = 20 * np.log10(np.maximum(_dynamics_rms(reference, len(voice), hop, window), 1e-6))
+    active = voice_db > -45.0
+    if not active.any() or not strength:
+        return out
+    voice_median, ref_median = np.median(voice_db[active]), np.median(ref_db[active])
+    if ref_median <= -80.0:
+        return out  # no usable reference; never attenuate Russian speech against silence
+    gain = np.clip(strength * ((ref_db - ref_median) - (voice_db - voice_median)),
+                   min_gain_db, max_gain_db)
+    gain *= np.clip((ref_db - ref_median + 20.0) / 10.0, 0.0, 1.0)
+    gain[~active] = 0.0
+    alpha = -np.expm1(-hop / (sample_rate * smooth_s))
+    for indices in (range(len(gain)), range(len(gain) - 1, -1, -1)):
+        level = 0.0
+        for i in indices:
+            level += alpha * (gain[i] - level)
+            gain[i] = level
+    positions = np.arange(len(gain)) * hop
+    for start in range(0, len(out), MIX_BLOCK):
+        end = min(len(out), start + MIX_BLOCK)
+        block_gain = np.interp(np.arange(start, end), positions, gain)
+        out[start:end] *= np.power(10.0, block_gain / 20.0).astype(out.dtype)
+    return out
+
+
 def mix(original: np.ndarray, voice: np.ndarray, sample_rate: int, *, duck_db: float = 12.0,
         voice_gain_db: float = 0.0, extra: list[tuple[np.ndarray, float]] | None = None,
-        voices: np.ndarray | None = None, rest_duck_db: float = 3.0) -> np.ndarray:
+        voices: np.ndarray | None = None, rest_duck_db: float = 3.0,
+        match_dynamics: bool = False, dynamics_strength: float = 0.6,
+        dynamics_min_gain_db: float = -4.0, dynamics_max_gain_db: float = 3.0,
+        dynamics_smooth_s: float = 0.35, dynamics_reference: np.ndarray | None = None) -> np.ndarray:
     """Stereo mix: original * ducking gain + voice (centered) + `extra` layers (not ducking).
 
     With ``voices`` (the original's vocal stem, same shape) only the voices are ducked by
     ``duck_db``; music and effects (original - voices) only by ``rest_duck_db``.
+    ``match_dynamics`` uses ``dynamics_reference``, then ``voices``, then ``original`` as reference.
     """
     length = max([len(original), len(voice)] + [len(e) for e, _ in extra or []])
     env = speech_envelope(np.pad(voice, (0, length - len(voice))) if len(voice) < length else voice, sample_rate)
+    if match_dynamics:
+        voice = match_voice_dynamics(
+            voice, dynamics_reference if dynamics_reference is not None else (
+                voices if voices is not None else original), sample_rate,
+            strength=dynamics_strength, min_gain_db=dynamics_min_gain_db,
+            max_gain_db=dynamics_max_gain_db, smooth_s=dynamics_smooth_s)
     # Block by block into one preallocated array: a whole-episode expression made ~6 full-length temporaries
     # (a 131-min episode needed ~20 GB of RAM); the arithmetic per sample is the same, so is the result.
     out = np.empty((length, original.shape[1]), dtype=np.float32)
@@ -421,10 +507,17 @@ def main(argv: list[str] | None = None) -> None:
                         help="With --duck-voices-only: how much music and effects go down under speech")
     parser.add_argument("--separation-cache", default=None, metavar="DIR",
                         help="With --duck-voices-only: keep the separated voices in this folder and reuse them "
-                             "(other engines of the same episode, a rerun)")
+                             "(other engines of the same episode, a rerun); --match-dynamics also reuses "
+                             "an existing stem without starting separation")
     parser.add_argument("--vram-peaks", default=None, metavar="FILE",
                         help="With --duck-voices-only: JSON file that gets the peak video memory of the separation")
     parser.add_argument("--voice-gain-db", type=float, default=0.0, help="Raise (or lower) the voice-over, dB")
+    parser.add_argument("--match-dynamics", action="store_true",
+                        help="Gently match voice-over contrast to the vocal stem, or original audio")
+    parser.add_argument("--dynamics-strength", type=float, default=0.6)
+    parser.add_argument("--dynamics-min-gain-db", type=float, default=-4.0)
+    parser.add_argument("--dynamics-max-gain-db", type=float, default=3.0)
+    parser.add_argument("--dynamics-smooth-s", type=float, default=0.35)
     parser.add_argument("--loudness-lufs", type=float, default=None,
                         help="Bring the whole mix to this integrated loudness (default: leave the level as mixed)")
     parser.add_argument("--sample-rate", type=int, default=48000)
@@ -463,10 +556,24 @@ def main(argv: list[str] | None = None) -> None:
             if args.separation_cache else None
         voices = separated_voices(original, args.sample_rate, cache,
                                   Path(args.vram_peaks) if args.vram_peaks else None)
+    dynamics_reference = None
+    if args.match_dynamics and voices is None and args.separation_cache:
+        cache = separation_path(Path(args.separation_cache), Path(args.media), args.start,
+                                None if args.full_duration else duration, args.sample_rate)
+        if cache.exists():
+            try:
+                cached = np.load(cache, mmap_mode="r")
+                if cached.shape == original.shape and cached.dtype == np.float32:
+                    dynamics_reference = cached
+            except (OSError, ValueError):
+                log.warning("Dynamics reference cache unreadable: %s; using original audio", cache)
     t_separated = time.monotonic()
     out = mix(original, voice, args.sample_rate, duck_db=args.duck_db, voice_gain_db=args.voice_gain_db,
-              extra=layers, voices=voices, rest_duck_db=args.rest_duck_db)
-    del original, voice, voices, layers  # the mix is all that is needed now: free the inputs (gigabytes per hour)
+              extra=layers, voices=voices, rest_duck_db=args.rest_duck_db,
+              match_dynamics=args.match_dynamics, dynamics_strength=args.dynamics_strength,
+              dynamics_min_gain_db=args.dynamics_min_gain_db, dynamics_max_gain_db=args.dynamics_max_gain_db,
+              dynamics_smooth_s=args.dynamics_smooth_s, dynamics_reference=dynamics_reference)
+    del original, voice, voices, layers, dynamics_reference  # free the episode-sized inputs
     t_mixed = time.monotonic()
     out, measured, gain_db = finish_mix(out, args.sample_rate, args.loudness_lufs, inplace=True)
     t_finished = time.monotonic()

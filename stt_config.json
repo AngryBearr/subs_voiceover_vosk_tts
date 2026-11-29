@@ -97,6 +97,7 @@
     "duck": "voices",
     "rest_duck_db": 6.0,
     "voice_gain_db": 3.0,
+    "match_dynamics": false,
     "loudness_lufs": -16.0,
     "subtitles": true,
     "mux": true,

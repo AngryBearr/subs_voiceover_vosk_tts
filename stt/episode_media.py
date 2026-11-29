@@ -316,6 +316,13 @@ class MediaMixin:
                      "--separation-cache", str(self.out / "separation"),  # one separation for all engines
                      "--vram-peaks", str(self.vram_peaks)]
         argv += ["--voice-gain-db", str(cfg.get("voice_gain_db", 3.0))]
+        if cfg.get("match_dynamics", False):
+            argv.append("--match-dynamics")
+            if cfg.get("duck") != "voices":
+                argv += ["--separation-cache", str(self.out / "separation")]
+            for key in ("strength", "min_gain_db", "max_gain_db", "smooth_s"):
+                if f"dynamics_{key}" in cfg:
+                    argv += [f"--dynamics-{key.replace('_', '-')}", str(cfg[f"dynamics_{key}"])]
         if cfg.get("loudness_lufs") is not None:  # the whole mix to this level, peaks limited (null: leave as mixed)
             argv += ["--loudness-lufs", str(cfg["loudness_lufs"])]
         if self.args.start:  # a test piece: the voice-over is on the episode timeline from 0

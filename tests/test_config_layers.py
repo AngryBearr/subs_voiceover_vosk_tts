@@ -101,6 +101,8 @@ def test_survivor_defaults_are_unchanged() -> None:
     assert resolved["voiceover"]["engine"] == "f5,teratts,vosk"
     assert resolved["diarizer_options"]["ahc_threshold"] == 0.5
     assert sources["voice_bank.identities"] == "base"
+    assert resolved["mix"]["match_dynamics"] is False
+    assert sources["mix.match_dynamics"] == "base"
 
 
 def test_voiceover_policy_precedence_and_purity() -> None:
