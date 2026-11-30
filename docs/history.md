@@ -9,6 +9,40 @@ What comes after the current pipeline (`docs/stt_local.md`). Numbers are from S2
 The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `models/fireredtts3`,
 ...) were deleted on 29.10.2026; what each showed is summed up in `docs/experiments.md`.
 
+## Milestone 4 (30.11.2026): editing UX (time corrections, WAV reuse, instant line preview) and neighbor-pause scheduling audit
+
+- **M4A — Time-only edits without re-synthesis and instant per-line preview (`stt/review.py`, `stt/subtitle_edit.py`,
+  `voiceover/pipeline.py`, `stt/episode_vo.py`, `ui/line_preview.py`, `ui/tabs/edits.py`, `ui/help.md`):**
+  - `corrections.json` now supports `start` and `end` time overrides (milliseconds, validated `0 <= start < end`),
+    recalculating `duration` and `window_ms` while preserving cue order unless timestamps actually moved.
+    `stt/subtitle_edit.py` tracks explicit ASS `#N` line ids so lines moved by >5 s still match reliably, keeps
+    the 10 ms centisecond rounding tolerance scoped to ASS (`read_ass`) while preserving exact millisecond edits
+    in SRT and the UI (`set_line`), and exposes `Начало (с)` / `Конец (с)` controls in the editing tab.
+  - `voiceover/pipeline.py` (`stage_synth0`) reuses intact verified WAV rows from the previous `durations0.json`
+    keyed by `(source_text, voice)` (with `display_text` fallback for legacy runs) and SHA-256 verification, while
+    `stt/episode_vo.py` (`_reset_voiceover_dir`) keeps `durations0.json` alongside `overrides.json` on rebuild.
+    Verified on a temporary copy of real `S02E01` (`586` voiced units shifted +500 ms): **586/586** WAVs reused
+    with **0** `prepare()` or `synthesize_many()` calls (`0.0 s` prepare/synth).
+  - `ui/line_preview.py` adds standalone per-line playback (`line_clip` directly from `schedule1.json` /
+    `durations1.json` / `durations0.json` without requiring `export/track.wav`, refusing merged multi-cue units
+    so `edits.line_audio` prefers `export/track.wav` or slices only the selected cue's `est_start_ms` span via
+    `merged_line_segment`; verified **586/586** direct hits on real `S02E01`) and one-click `"▶ Послушать правку"`
+    subprocess preview through the shared `output/tts_cache` (keyed by live digests of `stress.json`,
+    `calibration.json`, `base_syl_per_sec`, and reference `.wav`/`.txt`, isolated per-run temp dirs, locked atomic
+    `index.json`).
+- **M4B — Neighbor-pause scheduling audit on 6 real episodes (CPU, no production solver change):**
+  `output/exp_m4_20261130/scheduling_audit.{md,json}`. Re-ran `voiceover.timeline.schedule()` across all **6,124**
+  voiced lines of `S51E01-E05` and `S02E01` (exact 0-diff match against every saved `schedule0.json`): **4,159**
+  `fits`, **1,707** `shifted`, **258** `tempo > 1` (4.2%, mean tempo 1.0962), **1** `over_comfort`, **1**
+  `needs_text` (resolved in `schedule1` by one-word shortening), **0** collisions. The current DP **already uses
+  100% of direct trailing pauses** (`subtitle.end` is not a constraint; 0/258 accelerated cues had unused trailing
+  gap above 150 ms). Simulating bounded empty-neighbor borrowing (`B1` lead 760 ms; `B2` lag 900 ms; `B3` 760/900;
+  `B4` 560/700, freezing baseline `fits` and adding extra-shift weight 8/s) yielded only **−2** accelerated lines
+  for `B1` and **−20..−24** net lines for `B4`/`B3` (0.33–0.39 pp of all lines) while **introducing 3–4 new
+  accelerated lines**, altering **186–196** previously un-accelerated `shifted` lines, pushing max shift to
+  700–900 ms without real video shot boundaries. Decision: keep `voiceover/timeline.py` and `stt/translate.py`
+  unchanged (`docs/experiments.md`).
+
 ## Milestone 3 (29.11.2026): rescuing flagged ESpeech lines, alternative Russian TTS benchmark and TeraTTS clipping fix
 
 Benchmark folder: `output/exp_m3_20261129/` (`report_b1.md`, `m3_rescue_report.md`). 46 real lines: 40 flagged

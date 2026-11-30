@@ -11,7 +11,10 @@ soft retry guard, rejected U³-xi check), completed **M2** (smooth `reduce_silen
 `mix.match_dynamics`, calm non-Reunion + Selectel speech-manner reference ranking in `stt/ref_quality.py`,
 full-episode `torch.compile` + TensorRT-LLM evaluation, and the blind listening of 29.11: the new splice won
 12 of 12, dynamics tied 8 of 8 so `match_dynamics` stays `false`, compile vs eager tied so `compile` stays
-`false`) and the **M3** benchmark and fixes (below) are in `docs/history.md` and `docs/experiments.md`.
+`false`), the **M3** benchmark and fixes (below), and completed **M4** (time-only `start`/`end` edits preserving
+verified WAVs with zero TTS calls, instant per-line playback and subprocess preview in `ui/line_preview.py`,
+and the 6-episode neighbor-pause scheduling audit keeping `voiceover/timeline.py` unchanged) are in
+`docs/history.md` and `docs/experiments.md`.
 
 ### M3: rescue the roughly 3% of ESpeech lines still flagged — benchmark and fixes done, awaiting listening
 
@@ -23,13 +26,7 @@ Done on 29.11: 46-line benchmark (ESpeech retries and rescue ladder 31/40 strict
 `rescue: true` on and whether Qwen3-TTS or Misha become an external fallback for lines ESpeech cannot pass;
 do not replace the main engine without listening evidence.
 
-### M4: editing UX and timing — next
-
-Use OpenDub/VideoLingo interaction patterns where useful: preserve WAVs for time-only edits;
-instant per-line playback without rebuilding the dub; verify existing scheduling and add borrowing
-of empty neighbouring pauses before speedup where it is missing.
-
-### M5: generic voices, permanent identities and multiple shows
+### M5: generic voices, permanent identities and multiple shows — next
 
 - Use permanent `person_id`, not string names, as identity; reduce the remaining generic voices
   with Survivor `voice_bank.identities` / `stitch` (the user's existing priority, detailed below).
@@ -54,10 +51,10 @@ unknown gender (S50 84: the tribe "Kalo" named as a person). Planned:
 
 ## Listening and reference follow-ups
 
-- M2 blind pack awaiting listening (`STT_listen_2026-11-29_m2/`: `01_reduce_silence`, `02_loudness_dynamics`,
-  `03_f5_compile`) before flipping `mix.match_dynamics` or adding large-batch-only `compile`; optional ear check
-  for M2C reference candidates (`output/exp_m2_20261129/ref_selection/`: Russell, Parvati, Richard Hatch, Brady,
-  Ana, Alexis).
+- M3 blind pack awaiting listening (`STT_listen_2026-11-29_m3/`: `01_rescue_flagged`, `02_stress_and_controls`)
+  before flipping `voiceover.engines.f5.rescue: true` or considering external rescue; optional ear check for M2C
+  reference candidates (`output/exp_m2_20261129/ref_selection/`: Russell, Parvati, Richard Hatch, Brady, Ana,
+  Alexis).
 - Voiced seasons awaiting listening (see the run-state notes): S51 re-voiced 23.11, S48, S01E01, S20 rebuild.
 
 ## Other shows: The Amazing Race (M5)
