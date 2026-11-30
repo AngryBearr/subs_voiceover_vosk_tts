@@ -103,3 +103,42 @@ def test_vosk_stand_in_is_cloned_from_the_fallback_sentence(tmp_path: Path) -> N
     with mock.patch("voiceover.engine_f5.standin_voice", return_value="/w.wav#abc") as stand:
         assert _voices(_episode(tmp_path, "e1", _cards()[:1], pool)) == {"S1": "/w.wav#abc"}
     assert stand.call_args.args[0] == "vosk:7"
+
+
+def _bank_episode(tmp_path: Path, name: str, cards: list[dict[str, Any]]) -> Episode:
+    episode = _episode(tmp_path, name, cards, POOL)
+    episode._module = lambda *args, **kwargs: None  # type: ignore[method-assign]  # no refresh / export run
+    return episode
+
+
+def test_a_voice_named_later_keeps_its_clip_and_stand_in_by_person_id(tmp_path: Path) -> None:
+    from stt.voice_bank import VoiceBank
+
+    bank = VoiceBank(tmp_path / "Season 1.voices.json")
+    pid = bank.register_person(None, "V01", gender="female")
+    twin = bank.register_person("Bob Brown", gender="male")
+    other_bob = bank.register_person("Bob Brown", gender="male", distinct=True)
+    bank.save()
+    raw = bank.path.read_bytes()
+    refs = tmp_path / "Season 1.references"
+    refs.mkdir()
+    sf.write(str(refs / "V01.wav"), np.zeros(24000, dtype=np.float32), 24000)
+    sf.write(str(refs / "Bob.wav"), np.ones(24000, dtype=np.float32) * 0.1, 24000)
+    (refs / "references.json").write_text(json.dumps([
+        {"name": None, "identity": "V01", "person_id": pid, "wav": "V01.wav"},
+        {"name": "Bob Brown", "identity": None, "person_id": twin, "wav": "Bob.wav"}]), encoding="utf-8")
+    (refs / "standins.json").write_text(json.dumps(
+        {"Cara": {"voice": "teratts:ru_f2", "gender": "female", "episode": "e0"}}), encoding="utf-8")
+    cards = [{"id": "S1", "name": "Danny Kilby", "person_id": pid, "gender": "female"},  # V01, named since
+             {"id": "S2", "name": "Bob Brown", "person_id": twin, "gender": "male"},
+             {"id": "S3", "name": "Bob Brown", "person_id": other_bob, "gender": "male"},  # same name, no clip
+             {"id": "S4", "name": "Cara", "gender": "female"}]  # a legacy card: no id, found by name
+    voices = _voices(_bank_episode(tmp_path, "e1", cards))
+    assert voices["S1"].startswith(str((refs / "V01.wav").resolve()) + "#")
+    assert voices["S2"].startswith(str((refs / "Bob.wav").resolve()) + "#")
+    assert voices["S3"] == "teratts:ru_m5" and voices["S4"] == "teratts:ru_f2"  # the other Bob: a stand-in
+    stored = json.loads((refs / "standins.json").read_text(encoding="utf-8"))
+    assert stored["Bob Brown"] == {"voice": "teratts:ru_m5", "gender": "male", "episode": "e1", "person_id": other_bob}
+    renamed = [{**cards[2], "id": "S9", "name": "Robert Brown"}]  # renamed and renumbered in a later episode
+    assert _voices(_bank_episode(tmp_path, "e2", renamed)) == {"S9": "teratts:ru_m5"}
+    assert bank.path.read_bytes() == raw  # the dub stage only reads the bank

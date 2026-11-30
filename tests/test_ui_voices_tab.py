@@ -435,3 +435,34 @@ def test_revert_and_save_refresh_the_tab(app: Any, season: tuple[Path, Path, Voi
     revert = _fn(app, "run_revert")(str(source), str(results), "Ann Lee")
     assert revert[-1].startswith("✅ Ручной образец убран") and next(r for r in revert[0]["value"] if r[0] == "Ann Lee")[4] == "✅ найден сам"
     assert _fn(app, "run_revert")(str(source), str(results), None)[-1].startswith("❌ Сначала выберите")
+
+
+# ---------------------------------------------------------------- permanent person ids (M5B)
+
+def test_rows_carry_person_ids_and_a_row_is_found_by_one(season: tuple[Path, Path, VoiceBank]) -> None:
+    _, _, bank = season
+    raw = bank.path.read_bytes()  # a bank file without the person table (v1)
+    states = voices.read_states(bank.path)
+    ids = {voice_bank.person_key(r): r["person_id"] for r in states}
+    assert sorted(ids.values()) == ["P001", "P002", "P003"] and bank.path.read_bytes() == raw  # read only
+    assert voices.find_state(states, ids["Bob Ray"]) is voices.find_state(states, "Bob Ray")
+    assert voices.table_rows(states)[0][0] == "Bob Ray"  # the table still shows names
+    ann = voices.find_state(states, "Ann Lee")
+    assert ann is not None and ann["state"] == "auto" and ann["person_id"] == ids["Ann Lee"]
+
+
+def test_reference_freshness_follows_the_person_id_after_a_rename(season: tuple[Path, Path, VoiceBank],
+                                                                   tmp_path: Path) -> None:
+    source, results, bank = season
+    refs = voice_bank.references_dir(bank.path)
+    folder = _voiced(results, source, refs, tmp_path)
+    index = json.loads((refs / "references.json").read_text(encoding="utf-8"))
+    index[0]["person_id"] = "P007"
+    (refs / "references.json").write_text(json.dumps(index), encoding="utf-8")
+    # Ann was renamed by hand after the script was made: her card has the new name and the same person id
+    (folder / "speakers.json").write_text(json.dumps([{"id": "S01", "name": "Anne Leigh", "person_id": "P007"},
+                                                      {"id": "S02", "name": "Bob Ray"}]), encoding="utf-8")
+    assert voices.episode_changes(refs, folder) == []
+    (folder / "speakers.json").write_text(json.dumps([{"id": "S01", "name": "Ann Lee", "person_id": "P008"}]),
+                                          encoding="utf-8")  # another person of the same name: not Ann's clip
+    assert voices.episode_changes(refs, folder) == ["Ann Lee"]

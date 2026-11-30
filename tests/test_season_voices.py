@@ -891,3 +891,47 @@ def test_apply_season_passes_the_guard_and_the_repair_option(kalo_season: list[P
     assert results["e4"].status == "applied"
     assert seen and all(o.get("short_repair") and "kalo" in o.get("nonpersons", ()) for o in seen)
     assert "Kalo" not in sv.SeasonVoices.load(path).names
+
+
+# ---------------------------------------------------------------- permanent person ids (M5B)
+def _with_person_ids(folder: Path, ids: dict[str, str]) -> None:
+    cards = load_json(folder / "speakers.json")
+    for card in cards:
+        if card.get("name") in ids:
+            card["person_id"] = ids[card["name"]]
+    save_json(folder / "speakers.json", cards)
+
+
+def test_person_ids_survive_the_renumbering(tmp_path: Path, season: list[Path]) -> None:
+    _with_person_ids(season[0], {"Alice Smith": "P001"})  # e1: only Alice's card has an id
+    _with_person_ids(season[1], {"Alice Smith": "P001", "Bob Jones": "P002"})
+    path = tmp_path / "s.season_voices.npz"
+    voices = sv.ensure_voices(season, path, MODEL, 20)
+    assert voices.cards["Alice Smith"]["person_id"] == "P001" and voices.cards["Bob Jones"]["person_id"] == "P002"
+    assert sv.SeasonVoices.load(path).cards == voices.cards  # type: ignore[union-attr]
+    sv.apply_episode(season[0], voices, model=MODEL)
+    cards = {c.get("name") or c["diarizer_label"]: c for c in load_json(season[0] / "speakers.json")}
+    assert cards["Alice Smith"]["person_id"] == "P001"
+    assert cards["Bob Jones"]["person_id"] == "P002"  # e1's Bob card had none: the season's card gives it
+    assert "person_id" not in cards["Z"]
+    rows = load_json(season[0] / "subs.en.json")
+    assert {r["speaker"]: r.get("person_id") for r in rows} == {c["id"]: c.get("person_id") for c in cards.values()}
+
+
+def test_season_voices_without_person_ids_load_as_before(tmp_path: Path, season: list[Path]) -> None:
+    path = tmp_path / "s.season_voices.npz"
+    voices = sv.ensure_voices(season, path, MODEL, 20)  # first-pass cards of an older run: no ids anywhere
+    loaded = sv.SeasonVoices.load(path)
+    assert loaded is not None and all("person_id" not in c for c in loaded.cards.values())
+    sv.apply_episode(season[0], voices, model=MODEL)
+    assert all("person_id" not in c for c in load_json(season[0] / "speakers.json"))
+
+
+def test_merge_identities_off_keeps_spellings_apart_but_follows_the_cast() -> None:
+    cast = {"cast": [{"name": "Kilby", "aliases": ["Danny Kilby"]}]}
+    keys = sv.group_names({"Jon Misch": 30, "John Misch": 20, "Kilby": 40, "Danny Kilby": 300}, cast, merge=False)
+    assert keys["Jon Misch"] != keys["John Misch"]
+    assert keys["Kilby"] == keys["Danny Kilby"] == "Danny Kilby"  # the cast says these are one person
+    voices = sv.SeasonVoices(["Jon Misch", "John Misch"], np.zeros((2, 2)), [30, 20], MODEL, merge_identities=False)
+    assert voices.person_of("Jon Misch") == "Jon Misch" and voices.person_of("Jon") is None
+    assert sv.SeasonVoices(["Jon Misch"], np.zeros((1, 2)), [30], MODEL).person_of("Jon") == "Jon Misch"

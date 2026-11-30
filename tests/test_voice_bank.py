@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -445,3 +446,221 @@ def test_no_print_of_a_tribe_name_unless_a_person_named_it(tmp_path: Path) -> No
     assert bank.add_episode("E04", [card, guest], [], nonpersons=nonperson_names(cast), cast=cast) == 1
     assert [p["name"] for p in bank.prints] == ["Barry"]
     assert bank.add_episode("E04", [card], [], nonpersons=nonperson_names(cast), cast=cast, keep={"S18"}) == 1
+
+
+# ---------------------------------------------------------------- permanent person ids (M5B)
+def _v1_bank(path: Path) -> bytes:
+    """A bank as the code before the person table wrote it: prints only, no ``people``."""
+    prints = [
+        {"episode": "ep1", "speaker": "S01", "name": "Jeff", "identity": None, "label_ru": "Джефф", "gender": "male",
+         "speech_s": 90.0, "embedding": _vec(1), "samples": [{"start": 1.0, "end": 8.0, "text": "a", "cues": 1}]},
+        {"episode": "ep1", "speaker": "S02", "name": None, "identity": "V01", "label_ru": None, "gender": "female",
+         "speech_s": 30.0, "embedding": _vec(2), "samples": []},
+        {"episode": "ep2", "speaker": "S04", "name": "Jeff Probst", "identity": None, "label_ru": "Джефф Пробст",
+         "gender": "male", "speech_s": 80.0, "embedding": _vec(1, 0.2, base=1), "samples": []},
+        {"episode": "ep2", "speaker": "S05", "name": "Kilby", "identity": None, "label_ru": "Килби", "gender": "male",
+         "speech_s": 40.0, "embedding": _vec(3), "samples": []},
+    ]
+    raw = json.dumps({"schema": voice_bank.SCHEMA, "prints": prints, "conflicts": [], "next_identity": 2},
+                     ensure_ascii=False, indent=1) + "\n"
+    path.write_text(raw, encoding="utf-8")
+    return path.read_bytes()
+
+
+def _legacy_people(prints: list[dict[str, Any]]) -> list[tuple[str, list[str], float]]:
+    """``people`` as the code before the person table grouped prints (by name, else identity, fuzzy names)."""
+    people: list[dict[str, Any]] = []
+    for p in prints:
+        key = voice_bank.person_key(p)
+        person = next((x for x in people if voice_bank.same_key(voice_bank.person_key(x) or "", key or "")), None)
+        if person is None:
+            person = {"name": p.get("name"), "identity": None if p.get("name") else key, "episodes": [], "speech_s": 0.0}
+            people.append(person)
+        elif p.get("name") and len(p["name"]) > len(person["name"] or ""):
+            person["name"] = p["name"]
+        person["episodes"].append(p["episode"])
+        person["speech_s"] += p["speech_s"]
+    return [(voice_bank.person_key(x) or "", sorted(set(x["episodes"])), x["speech_s"])
+            for x in sorted(people, key=lambda x: -x["speech_s"])]
+
+
+def test_v1_bank_is_read_losslessly_with_ids_in_memory_and_no_rewrite(tmp_path: Path) -> None:
+    path = tmp_path / "S.voices.json"
+    raw = _v1_bank(path)
+    bank = VoiceBank.load(path)
+    people = bank.people()
+    assert [(voice_bank.person_key(p) or "", p["episodes"], p["speech_s"]) for p in people] == \
+        _legacy_people(json.loads(raw)["prints"])
+    assert {voice_bank.person_key(p): p["person_id"] for p in people} == {"Jeff Probst": "P001", "V01": "P002",
+                                                                          "Kilby": "P003"}
+    assert bank.registry["P001"]["aliases"] == ["Jeff"] and bank.registry["P002"]["identity"] == "V01"
+    assert path.read_bytes() == raw  # reading, people(), lookups: the v1 file is untouched
+    voice_bank.clip_states(path, tmp_path / "refs")
+    assert path.read_bytes() == raw
+    again = VoiceBank.load(path)  # deterministic: the same ids from the same file
+    assert {p["person_id"] for p in again.people()} == {"P001", "P002", "P003"} and again.find_person("Jeff") == "P001"
+    bank.save()  # only an explicit save writes the table
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["schema"] == voice_bank.SCHEMA and saved["people_version"] == voice_bank.PEOPLE_VERSION
+    assert [p["person_id"] for p in saved["prints"]] == ["P001", "P002", "P001", "P003"]
+    assert saved["next_person_id"] == 4 and saved["next_identity"] == 2
+
+
+def test_anonymous_voice_named_later_keeps_its_id_clip_manual_clip_and_stand_in(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "S.voices.json")
+    bank.add_episode("ep1", [_speaker("S01", None, _vec(1), identity="V01")], [])
+    pid = bank.prints[0]["person_id"]
+    assert voice_bank.is_person_id(pid) and bank.registry[pid]["identity"] == "V01"
+    refs = [{"name": None, "identity": "V01", "person_id": pid, "wav": "V01.wav"},
+            {"name": "Other One", "identity": None, "wav": "Other_One.wav"}]
+    manual = [{"name": None, "identity": "V01", "person_id": pid, "wav": "V01.manual.wav", "source": "manual"}]
+    standins = {"V01": {"voice": "teratts:ru_f2", "gender": "female", "person_id": pid}}
+    # a rerun of the episode names the voice: the card's earlier print passes its id on
+    named = _speaker("S01", "Danny Kilby", _vec(1))
+    bank.add_episode("ep1", [named], [])
+    assert named["person_id"] == pid and bank.prints[0]["person_id"] == pid
+    assert bank.registry[pid]["display_name"] == "Danny Kilby" and bank.registry[pid]["identity"] == "V01"
+    assert bank.data["next_person_id"] == int(pid[1:]) + 1  # no new id
+    for card in (named, {"name": "Danny Kilby"}, {"identity": "V01"}, pid):
+        assert voice_bank.find_entry(refs, card, bank) is refs[0]
+        assert voice_bank.find_standin(standins, card, bank) == "V01"
+        assert voice_bank.has_manual(manual, "Danny Kilby", None, bank)
+    later = _speaker("S07", "Danny Kilby", _vec(1, 0.1, base=1))  # another episode, by name
+    bank.add_episode("ep2", [later], [])
+    assert later["person_id"] == pid and [p["person_id"] for p in bank.people()] == [pid]
+
+
+def test_rename_and_cast_alias_keep_the_person_id(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "S.voices.json")
+    kilby = _speaker("S01", "Kilby", _vec(1))
+    bank.add_episode("ep1", [kilby], [])
+    pid, next_id = kilby["person_id"], bank.data["next_person_id"]
+    assert bank.register_person("Danny Kilby", aliases=["Kilby", "Danny"]) == pid  # the cast's spellings
+    assert bank.data["next_person_id"] == next_id and bank.registry[pid]["display_name"] == "Kilby"
+    assert bank.rename_person("Kilby", "Daniel Kilby") == pid
+    assert bank.prints[0]["name"] == "Daniel Kilby" and bank.find_person("Kilby") == pid
+    assert bank.find_person("Danny Kilby") == pid and bank.data["next_person_id"] == next_id
+    card = _speaker("S03", "Danny Kilby", _vec(1, 0.1, base=1))
+    bank.add_episode("ep2", [card], [])
+    assert card["person_id"] == pid and bank.registry[pid]["display_name"] == "Daniel Kilby"  # a manual name stays
+
+
+def test_two_people_of_one_name_and_twins_stay_apart(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "S.voices.json")
+    first = bank.register_person("Alex Smith", gender="male")
+    second = bank.register_person("Alex Smith", gender="female", distinct=True)
+    assert first != second and bank.register_person("Alex Smith", person_id=second) == second
+    refs = [{"name": "Alex Smith", "person_id": first, "wav": "a1.wav"},
+            {"name": "Alex Smith", "person_id": second, "wav": "a2.wav"}]
+    assert voice_bank.find_entry(refs, {"name": "Alex Smith", "person_id": second}, bank) is refs[1]
+    assert voice_bank.find_entry(refs, second, bank) is refs[1]
+    card = _speaker("S02", "Alex Smith", _vec(2), person_id=second)
+    bank.add_episode("ep1", [_speaker("S01", "Alex Smith", _vec(1), person_id=first), card], [])
+    assert card["person_id"] == second and {p["person_id"] for p in bank.people()} == {first, second}
+    standins = {"Alex Smith": {"voice": "v1", "person_id": first}}
+    assert voice_bank.find_standin(standins, card, bank) is None  # never the other Alex's voice
+    twins = [bank.register_person("Nadiya Anderson"), bank.register_person("Natalie Anderson")]
+    assert twins[0] != twins[1]
+
+
+def test_merge_identities_off_never_merges_by_voice_or_spelling(tmp_path: Path) -> None:
+    path = tmp_path / "S.voices.json"
+    bank = VoiceBank(path, merge_identities=False)
+    bank.add_episode("ep1", [_speaker("S01", "Jon Misch", _vec(1)), _speaker("S02", None, _vec(2), identity="V01")], [])
+    bank.save()
+    bank = VoiceBank.load(path, merge_identities=False)
+    assert bank.find_person("John Misch") is None and bank.register_person("John Misch") != bank.find_person("Jon Misch")
+    ep2 = [_speaker("S01", None, _vec(11, 0.2, base=1)), _speaker("S02", None, _vec(12, 0.2, base=2), cues=5)]
+    attach_matches(ep2, bank, "ep2")
+    assert ep2[0]["voice_bank"][0]["name"] == "Jon Misch"  # the evidence is still shown ...
+    resolve(ep2, merge=False)
+    assert ep2[0]["name"] is None  # ... but nobody is named by voice
+    voice_bank.resolve_identities(ep2, bank, "ep2", [])
+    assert ep2[1]["identity"] != "V01"  # the same sound is not the other episode's character
+    assert voice_bank.recheck(bank) == []
+    merged = VoiceBank(tmp_path / "T.voices.json")  # the default keeps today's behaviour
+    merged.add_episode("ep1", [_speaker("S01", "Jon Misch", _vec(1))], [])
+    assert merged.find_person("John Misch") == merged.prints[0]["person_id"]
+
+
+def test_manual_metadata_survives_migration_and_reruns_are_idempotent(tmp_path: Path) -> None:
+    path = tmp_path / "S.voices.json"
+    _v1_bank(path)
+    refs = tmp_path / "S.references"
+    refs.mkdir()
+    manual = [{"name": "Jeff", "label_ru": "Джефф", "gender": "male", "wav": "Jeff.manual.wav", "text": "hi",
+               "source": "manual", "episode": "ep1", "ranges": [[1.0, 4.0]], "duration": 3.0, "note": "by hand",
+               "replaced": {"name": "Jeff Probst", "wav": "Jeff_Probst.wav"}}]
+    (refs / "manual.json").write_text(json.dumps(manual, ensure_ascii=False), encoding="utf-8")
+    bank = VoiceBank.load(path)
+    auto = [{"name": "Jeff Probst", "person_id": bank.find_person("Jeff"), "wav": "Jeff_Probst.wav"},
+            {"name": "Kilby", "person_id": bank.find_person("Kilby"), "wav": "Kilby.wav"}]
+    index = voice_bank.write_index(refs, auto)
+    assert [r["wav"] for r in index] == ["Jeff.manual.wav", "Kilby.wav"]  # the manual clip wins for its person
+    assert index[0] == {k: v for k, v in manual[0].items() if k != "replaced"}  # every field kept
+    assert json.loads((refs / "manual.json").read_text(encoding="utf-8")) == manual  # never rewritten
+    stamp = (refs / "references.json").stat().st_mtime_ns
+    assert voice_bank.write_index(refs, auto) == index and (refs / "references.json").stat().st_mtime_ns == stamp
+    cards = [_speaker("S01", "Jeff Probst", _vec(1)), _speaker("S02", None, _vec(2), identity="V01")]
+    bank.add_episode("ep1", cards, [])
+    bank.save()
+    snapshot = path.read_bytes()
+    again = VoiceBank.load(path)
+    again.add_episode("ep1", [dict(c) for c in cards], [])
+    again.save()
+    assert path.read_bytes() == snapshot  # the same episode again: the same ids, the same file
+
+
+def test_separate_banks_do_not_collide(tmp_path: Path) -> None:
+    show_a, show_b = VoiceBank(tmp_path / "A" / "S.voices.json"), VoiceBank(tmp_path / "B" / "S.voices.json")
+    show_a.add_episode("S01E01", [_speaker("S01", "Amy Adams", _vec(1))], [])
+    show_b.add_episode("S01E01", [_speaker("S01", "Bob Brown", _vec(2))], [])
+    show_a.save()
+    show_b.save()
+    a, b = VoiceBank.load(show_a.path), VoiceBank.load(show_b.path)
+    assert a.prints[0]["person_id"] == b.prints[0]["person_id"] == "P001"  # ids are per bank ...
+    assert a.person("P001")["display_name"] == "Amy Adams" and b.person("P001")["display_name"] == "Bob Brown"
+    assert a.find_person("Bob Brown") is None and b.find_person("Amy Adams") is None  # ... and never shared
+
+
+def test_legacy_name_only_lookups_still_work(tmp_path: Path) -> None:
+    refs = [{"name": "Jeff Probst", "identity": None, "wav": "Jeff.wav"}, {"name": None, "identity": "V02", "wav": "V.wav"}]
+    assert voice_bank.find_entry(refs, {"name": "Jeff"}) is refs[0]  # no bank, no ids: spellings as before
+    assert voice_bank.find_entry(refs, {"name": None, "identity": "V02"}) is refs[1]
+    assert voice_bank.find_entry(refs, "V03") is None and voice_bank.has_manual(refs, "Jeff")
+    assert voice_bank.find_standin({"Jeff Probst": {"voice": "x"}}, {"name": "Jeff"}) == "Jeff Probst"
+    path = tmp_path / "S.voices.json"
+    _v1_bank(path)
+    bank = VoiceBank.load(path)
+    assert voice_bank.find_entry(refs, {"name": "Jeff"}, bank) is refs[0]
+    assert voice_bank.is_person_id("P012") and not voice_bank.is_person_id("V01") and not voice_bank.is_person_id(None)
+
+
+def test_a_short_alias_does_not_pull_in_a_stranger(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "S.voices.json")
+    bank.add_episode("ep1", [_speaker("S01", "Jeff", _vec(1))], [])
+    bank.add_episode("ep2", [_speaker("S01", "Jeff Probst", _vec(1, 0.1, base=1))], [])
+    host = bank.find_person("Jeff")
+    assert bank.registry[host]["display_name"] == "Jeff Probst" and bank.registry[host]["aliases"] == ["Jeff"]
+    stranger = _speaker("S02", "Jeff Varner", _vec(5))
+    bank.add_episode("ep3", [stranger], [])
+    assert stranger["person_id"] != host  # "Jeff Varner" is not "Jeff Probst", whatever the alias "Jeff" says
+
+
+def test_an_alias_is_not_a_fuzzy_key_for_clips_and_stand_ins(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "S.voices.json")
+    bank.add_episode("ep1", [_speaker("S01", "Jeff", _vec(1))], [])
+    bank.add_episode("ep2", [_speaker("S01", "Jeff Probst", _vec(1, 0.1, base=1))], [])
+    refs = [{"name": "Jeff Varner", "wav": "Varner.wav"}, {"name": "Jeff", "wav": "Probst.wav"}]
+    assert voice_bank.find_entry(refs, {"name": "Jeff Probst"}, bank) is refs[1]  # the alias, exactly
+    assert voice_bank.find_standin({"Jeff Varner": {"voice": "x"}}, {"name": "Jeff Probst"}, bank) is None
+
+
+def test_a_cast_alias_on_a_card_finds_the_person_of_the_other_spelling(tmp_path: Path) -> None:
+    cast = {"cast": [{"name": "Kilby", "aliases": ["Danny Kilby", "Danny"]}]}
+    bank = VoiceBank(tmp_path / "S.voices.json")
+    first = _speaker("S01", "Danny Kilby", _vec(1))
+    bank.add_episode("ep1", [first], [], cast=cast)
+    later = _speaker("S04", "Kilby", _vec(1, 0.1, base=1))  # same_person cannot tell: only the cast can
+    bank.add_episode("ep2", [later], [], cast=cast)
+    assert later["person_id"] == first["person_id"] and bank.data["next_person_id"] == 2

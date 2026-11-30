@@ -303,3 +303,46 @@ def test_current_sample_is_kept_and_index_not_rewritten_but_stale_one_is_remade(
             assert str(error) == "must not run"  # the worker was reached: the sample is remade
         else:
             raise AssertionError("stale sample kept")
+
+
+def _named(start_s: float, end_s: float, text: str, speaker: str, name: str, person_id: str | None = None
+           ) -> dict[str, Any]:
+    return {**_row(start_s, end_s, text, speaker), "speaker_name": name,
+            **({"person_id": person_id} if person_id else {})}
+
+
+def test_renumbered_speaker_is_found_by_person_id_or_name_never_by_everyone() -> None:
+    # the clip was cut when Amy was S1; a later season voices run renumbered her to S3 and gave S1 to Bob
+    rows = [_named(1, 3, "Реплика Боба поверх клипа.", "S1", "Боб", "P002"),
+            _named(1, 3, "Реплика Эми над клипом сейчас.", "S3", "Эми", "P001"),
+            _named(9, 11, "Ещё одна реплика Боба тут.", "S1", "Боб", "P002")]
+    clip = {"start": 1.0, "end": 3.0, "speaker": "S1", "name": "Amy Adams", "label_ru": "Эми"}
+    assert ru_samples.russian_text(rows, {**clip, "person_id": "P001"}) == "Реплика Эми над клипом сейчас."
+    assert ru_samples.russian_text(rows, clip) == "Реплика Эми над клипом сейчас."  # legacy clip: by speaker_name
+    gone = {"start": 1.0, "end": 3.0, "speaker": "S7", "name": "Cy Dunn", "person_id": "P009"}
+    assert ru_samples.russian_text(rows, gone) == ""  # nobody matches: no other person's rows
+    stale = {"start": 1.0, "end": 3.0, "speaker": "S1", "name": "Cy Dunn", "label_ru": "Сай"}
+    assert ru_samples.russian_text(rows, stale) == ""  # the old S id is someone else now
+    assert ru_samples.person_rows([_row(1, 3, "Старый файл без имён.")], {"start": 1, "end": 3, "name": "Amy"})
+
+
+def test_only_matches_a_person_id_and_the_index_keeps_it(tmp_path: Path) -> None:
+    from unittest import mock
+
+    refs, season = _season(tmp_path)
+    data = json.loads((refs / "references.json").read_text(encoding="utf-8"))
+    data[0].update(person_id="P004", speaker="S1")
+    (refs / "references.json").write_text(json.dumps(data), encoding="utf-8")
+    (season / "E01" / "subs.ru.json").write_text("[]", encoding="utf-8")
+    ru_samples.make_samples(refs, only=["p004"], season_dir=season)
+    entry = json.loads((refs / "ru_samples.json").read_text(encoding="utf-8"))["Amy"]
+    assert "failed" in entry and entry["person_id"] == "P004"
+    (season / "E01" / "subs.ru.json").write_text(
+        json.dumps([_row(0, 6, "Это достаточно длинная русская реплика.")]), encoding="utf-8")
+    with mock.patch.object(ru_samples, "run_worker", side_effect=RuntimeError("made")):
+        try:
+            ru_samples.make_samples(refs, only=["P004"], season_dir=season)
+        except RuntimeError as error:
+            assert str(error) == "made"
+        else:
+            raise AssertionError("--only P004 did not pick the clip")

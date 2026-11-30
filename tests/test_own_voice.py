@@ -220,3 +220,52 @@ def test_no_russian_text_or_a_missing_xvoice_means_no_sample_with_a_reason(tmp_p
     assert own_voice.russian_sample(folder, "S1", prompt, takes=1, recognizer=None, embedder=_Embedder(),
                                     run_worker=missing, reasons=reasons) is None
     assert "X-Voice failed" in reasons["S1"] and not (folder / "own_voice" / "S1.ru.wav").exists()
+
+
+def test_a_cached_prompt_is_reused_only_for_the_same_person(tmp_path: Path) -> None:
+    import json
+
+    folder = _episode(tmp_path)
+    cards = [{"id": "S1", "name": None, "person_id": "P003", "identity": "V01"}]
+    (folder / "speakers.json").write_text(json.dumps(cards), encoding="utf-8")
+    person = own_voice.speaker_person(folder, "S1")
+    assert person == {"person_id": "P003", "identity": "V01"}
+    wav, meta = folder / "own_voice" / "S1.wav", folder / "own_voice" / "S1.json"
+    ranges = [(101.0, 104.0)]
+    meta.write_text(json.dumps({"version": own_voice.FILE_VERSION, "ranges": ranges, "person": person}),
+                    encoding="utf-8")
+    assert own_voice._reusable(meta, wav, ranges, person)
+    # after a renumbering S1 is another person: the same local id no longer reuses the prompt
+    assert not own_voice._reusable(meta, wav, ranges, {"person_id": "P007", "name": "Bob Brown"})
+    assert not own_voice._reusable(meta, wav, ranges, {"name": "Bob Brown"})
+    assert own_voice._reusable(meta, wav, ranges, {**person, "name": "Danny Kilby"})  # V01 named: the same id
+    meta.write_text(json.dumps({"version": own_voice.FILE_VERSION, "ranges": ranges}), encoding="utf-8")
+    assert own_voice._reusable(meta, wav, ranges, {"name": "Bob Brown"})  # an older prompt: its source ranges decide
+    assert not own_voice._reusable(meta, wav, [(150.0, 153.0)], person)
+
+
+def test_the_russian_sample_follows_the_person_not_the_bare_speaker_id(tmp_path: Path, monkeypatch: Any) -> None:
+    import json
+
+    folder = _episode(tmp_path)
+    rows = json.loads((folder / "subs.ru.json").read_text(encoding="utf-8"))
+    for row in rows:  # S1's rows belong to Bob now, Amy's prompt lines are S2's
+        row.update(person_id="P001" if row["speaker"] == "S2" else "P002")
+    (folder / "subs.ru.json").write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    meta = folder / "own_voice" / "S1.json"
+    meta.write_text(json.dumps({"ranges": [[101.0, 104.0]], "person": {"person_id": "P001"}}), encoding="utf-8")
+    _fake_scoring(monkeypatch, {0: 0.01})
+    seen: list[str] = []
+
+    def worker(items: list[dict[str, Any]], tmp: Path) -> list[dict[str, Any]]:
+        import soundfile as sf
+
+        seen.extend(item["text"] for item in items)
+        for item in items:
+            sf.write(item["out_wav"], np.zeros(24000, dtype=np.float32), 24000)
+        return [{"out_wav": item["out_wav"]} for item in items]
+
+    own_voice.russian_sample(folder, "S1", folder / "own_voice" / "S1.wav", takes=1, recognizer=None,
+                             embedder=_Embedder(), run_worker=worker)
+    assert seen == ["Чужая реплика."]  # P001's row over the prompt, not the current S1's
+    assert json.loads(meta.read_text(encoding="utf-8"))["sample"]["person"] == {"person_id": "P001"}
