@@ -35,7 +35,7 @@ records the flags; ``"off"`` skips the check. The winner's flags are recorded as
 listening (TeraAnaly) hears the same post-processed take (``processed_take``), not the raw one: in M3-B1 the raw take
 let three borderline stresses pass that the cached audio did not have.
 
-``rescue`` in the job (off by default) adds a short ladder after the ordinary attempts when the best take still has a
+``rescue`` in the job (on by default via ``F5Engine`` / ``stt_config.json``; falsy if omitted in a raw worker job) adds a short ladder after the ordinary attempts when the best take still has a
 text or acoustic flag (``rescue_steps``: final punctuation and no dash for short lines, +0.45 s of length, a stronger
 guidance ``cfg_strength`` 2.5 with +0.30 s; another reference only with ``rescue_alt_ref`` and an ``alt_ref_wav`` /
 ``alt_ref_text`` on the item). The ladder stops at the first clean take; a winning rescue take is recorded as

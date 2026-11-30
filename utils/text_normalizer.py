@@ -208,8 +208,9 @@ def fill_dictionary_stress(text: str, accents: Dict[str, str], omographs: Dict[s
     on words said weakly: "это", "или", "сразу", "слишком"), so no TTS engine guesses them.
 
     Homographs stay unmarked, and so does a word after a stressed one-syllable word: the stress
-    moved there ("н+е было", "н+а пол"). The particle after a hyphen stays unmarked too ("вс+ё-таки",
-    not "вс+ё-так+и"): ``unstress_function_words`` took its stress off before this runs.
+    moved there ("н+е было", "н+а пол"). Unstressed function words ("обо") and hyphen particles
+    ("вс+ё-таки", "кое-чт+о") stay unmarked too: ``unstress_function_words`` took their stress off
+    before this runs.
     """
     out: List[str] = []
     last = 0
@@ -217,11 +218,15 @@ def fill_dictionary_stress(text: str, accents: Dict[str, str], omographs: Dict[s
     for match in _WORD_RE.finditer(text):
         word = match.group()
         out.append(text[last:match.start()])
-        particle = word.lower() in HYPHEN_SUFFIXES and text[last:match.start()].endswith("-")  # "всё-таки"
-        last = match.end()
         key = word.lower()
+        after_hyphen = text[last:match.start()].endswith("-")  # "всё-таки"
+        before_hyphen = text[match.end():match.end() + 1] == "-"  # "кое-что"
+        unstressed = (key in UNSTRESSED_WORDS
+                      or (after_hyphen and key in HYPHEN_SUFFIXES)
+                      or (before_hyphen and key in HYPHEN_PREFIXES))
+        last = match.end()
         form = accents.get(key) if sum(ch in _VOWELS for ch in word) >= 2 and "+" not in word \
-            and "ё" not in key and key not in omographs and not particle else None
+            and "ё" not in key and key not in omographs and not unstressed else None
         moved = "+" in previous and sum(ch in _VOWELS for ch in previous) == 1
         if form and form.count("+") == 1 and form.replace("+", "") == key and not moved:
             position = form.index("+")

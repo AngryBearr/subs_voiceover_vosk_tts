@@ -270,8 +270,8 @@ def test_standin_voice_for_the_three_spec_kinds(tmp_path: Path) -> None:
     assert refs == {"female": str(tmp_path / "fb" / "fallback_female_vosk49.wav")}
 
 
-def test_rescue_is_off_by_default_reaches_the_job_and_keeps_the_cache(tmp_path: Path,
-                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rescue_is_on_by_default_reaches_the_job_and_keeps_the_cache(tmp_path: Path,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
     import json
 
     from voiceover import engine_f5
@@ -279,9 +279,9 @@ def test_rescue_is_off_by_default_reaches_the_job_and_keeps_the_cache(tmp_path: 
     python = tmp_path / "python"
     python.write_text("")
     default = _ref(tmp_path, "default")
-    plain = F5Engine({"voice": default, "python": str(python)})
-    rescue = F5Engine({"voice": default, "python": str(python), "rescue": True})
-    assert plain.rescue is False and rescue.rescue is True
+    rescue = F5Engine({"voice": default, "python": str(python)})
+    plain = F5Engine({"voice": default, "python": str(python), "rescue": False})
+    assert rescue.rescue is True and plain.rescue is False
     assert plain.synth_identity() == rescue.synth_identity() and "rescue" not in plain.synth_identity()
     jobs: list[dict[str, Any]] = []
 

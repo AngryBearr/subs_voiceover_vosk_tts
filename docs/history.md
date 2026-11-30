@@ -82,16 +82,34 @@ ASR confuses names and TeraAnaly is unstable near its threshold; r3 is voice sim
   `ToneColorConverter(..., enable_watermark=False)` raises `TypeError` in the base constructor, and without the
   flag it needs the excluded `wavmark`; no hacks were applied, `teratts_vc` was not synthesised. The 20.11 listening
   had OpenVoice good on 2 of 12 and Seed-VC with a Russian sample good on 2 of 12 (bad 8).
-- **Blind pack built (awaiting the user's ear):** `/media/angrybear/new_large_storage/Survivor/STT_listen_2026-11-29_m3/`,
+- **Blind pack built and decoded (30.11, `results_decoded.md` in `/media/angrybear/new_large_storage/Survivor/STT_listen_2026-11-29_m3/`):**
   28 groups (`01_rescue_flagged` 18 × 5 variants, `02_stress_and_controls` 10 × 4), loudness -18.16..-17.88 LUFS,
   peaks ≤0.91, `--check-duplicates`: `ok: true`; Andreevai excluded as a Misha duplicate, Vosk only as a clean-text
-  diagnostic. One production take is pure digital silence (unit-297, 0.2 s) and was kept as is.
-- **M3-C — fixes taken into the code (29.11):**
+  diagnostic. One production take is pure digital silence (unit-297, 0.2 s) and was noted by the listener ("Вместо
+  фразы - тишина").
+  - `01_rescue_flagged` (18 groups): `misha_f5_ru` **86%** (mean 4.44, 13/18 first, 0 last), `espeech_rescue_smart`
+    **82%** (mean 4.28, 12/18 first, 0 last), `qwen3_ru_stress` **62%** (mean 3.50, 5/18 first, 2 last),
+    `prod_baseline` **47%** (mean 2.89, 3/18 first, 1 last), `vosk_clean` **0%** (18/18 last). Head-to-head:
+    `espeech_rescue_smart` beat `prod_baseline` **13W / 4T / 1L** and `qwen3_ru_stress` **10W / 7T / 1L**;
+    `misha_f5_ru` vs `espeech_rescue_smart` was **6W / 8T / 4L** (near tie).
+  - `02_stress_and_controls` (10 groups: 6 stress + 4 controls): `espeech_rescue_smart` **#1 at 90%** (mean 3.70,
+    9/10 first; stress subset 3.83, controls 3.50), `misha_f5_ru` **87%** (3.60, 8/10 first), `qwen3_ru_stress`
+    **83%** (3.50, 9/10 first, score 1 on `S51E04_unit-807`), `prod_baseline` **83%** (3.50, 7/10 first, 3 last;
+    listener caught swallowed `"к"` in `"+ящик"` and end-click in `g02`).
+  - **Decisions applied (30.11):** enabled `voiceover.engines.f5.rescue: true` by default in `stt_config.json` and
+    `F5Engine` (only triggers when all 3 ordinary attempts are flagged, leaving clean lines untouched); dropped
+    `siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf` (lost 1–10 by ear despite best automatic metrics); kept
+    `Misha24-10/F5-TTS_RUSSIAN` v2 only as a documented optional non-commercial fallback candidate (near tie on
+    flagged lines, behind on stress 87% vs 90%, CC-BY-NC-4.0). Also fixed a stress-pipeline bug surfaced by the
+    listener's note on `g04` (`"об+о мн+е"`): `fill_dictionary_stress` in `utils/text_normalizer.py` was
+    re-stressing two-vowel entries of `UNSTRESSED_WORDS` (`обо`) and `HYPHEN_PREFIXES` (`кое-`) right after
+    `unstress_function_words` stripped them.
+- **M3-C — fixes taken into the code (29.11, rescue default enabled 30.11):**
   - `voiceover/f5_worker.py`: every take is post-processed once (`processed_take`) and that audio goes both to
     TeraAnaly (`hear`) and to `check_audio_quality`, so the stress is judged on the take as it is cached (the raw
     take is used only if post-processing fails). No cache identity change.
-  - Optional rescue ladder `voiceover.engines.f5.rescue` (`false` by default until the M3 blind listening; not in
-    `synth_identity`): after the ordinary attempts, when the best take is still flagged, `rescue_steps` tries
+  - Optional rescue ladder `voiceover.engines.f5.rescue` (initially `false`, enabled by default on 30.11 after the
+    M3 blind listening; not in `synth_identity`): after the ordinary attempts, when the best take is still flagged, `rescue_steps` tries
     `text_soft` (skipped when the line already ends in `.?!…` and is ≥1.3 s), `dur_plus` (+0.45 s), `cfg_high_dur`
     (`cfg_strength` 2.5, +0.30 s) and, only with `rescue_alt_ref` and an alternative reference on the item,
     `alt_ref`; `cfg_low` is left out (0/46). It stops at the first clean take and records `rescue_step` in the

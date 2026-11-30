@@ -121,8 +121,9 @@ class F5Engine(VoskEngine):
         if self.audio_check not in ("retry", "report", "off"):
             raise ValueError(f"F5 audio_check must be retry, report or off, got {self.audio_check!r}")
         # rescue ladder in the worker for lines whose ordinary takes all have a flag (voiceover.f5_worker.rescue_steps).
-        # Off until the M3 blind listening; like audio_check not part of the cache identity (only which take is kept).
-        self.rescue = bool(config.get("rescue", False))
+        # On by default after M3 blind listening (30.11: 82% vs 47% on flagged lines, 90% on stress/controls). Like
+        # audio_check not part of the cache identity: clean takes never run it, cached takes stay valid.
+        self.rescue = bool(config.get("rescue", True))
         self.python = worker_python(ENV_WORKERS["f5"],
                                     Path(str(config.get("python", REPO_ROOT / "f5_env" / "bin" / "python"))))
         self.normalization = dict(config.get("normalization", {}))

@@ -11,20 +11,13 @@ soft retry guard, rejected U³-xi check), completed **M2** (smooth `reduce_silen
 `mix.match_dynamics`, calm non-Reunion + Selectel speech-manner reference ranking in `stt/ref_quality.py`,
 full-episode `torch.compile` + TensorRT-LLM evaluation, and the blind listening of 29.11: the new splice won
 12 of 12, dynamics tied 8 of 8 so `match_dynamics` stays `false`, compile vs eager tied so `compile` stays
-`false`), the **M3** benchmark and fixes (below), and completed **M4** (time-only `start`/`end` edits preserving
-verified WAVs with zero TTS calls, instant per-line playback and subprocess preview in `ui/line_preview.py`,
-and the 6-episode neighbor-pause scheduling audit keeping `voiceover/timeline.py` unchanged) are in
-`docs/history.md` and `docs/experiments.md`.
-
-### M3: rescue the roughly 3% of ESpeech lines still flagged — benchmark and fixes done, awaiting listening
-
-Done on 29.11: 46-line benchmark (ESpeech retries and rescue ladder 31/40 strict-clean vs 24/40 for production's
-3 attempts; Misha v2 29/40; Andreevai = a copy of Misha v2; Qwen3-TTS 34/40 with a weaker voice match and
-9.38 s/line; OpenVoiceV2 blocked), stress checked on the post-processed take, the optional F5 rescue ladder
-(`voiceover.engines.f5.rescue`, off) and the TeraTTS clipping guard. Open: the user's blind listening of
-`/media/angrybear/new_large_storage/Survivor/STT_listen_2026-11-29_m3/` (28 groups) decides whether to turn
-`rescue: true` on and whether Qwen3-TTS or Misha become an external fallback for lines ESpeech cannot pass;
-do not replace the main engine without listening evidence.
+`false`), completed **M3** (46-line flagged rescue benchmark, post-processed stress check, TeraTTS clipping
+guard, 30.11 blind listening: `espeech_rescue_smart` beat production 82% vs 47% (13W/4T/1L) on flagged lines
+and took #1 at 90% on stress/controls, `Qwen3-TTS` dropped at 62%, `voiceover.engines.f5.rescue: true` enabled
+by default, plus `обо`/`кое-` unstressed fix in `fill_dictionary_stress`), and completed **M4** (time-only
+`start`/`end` edits preserving verified WAVs with zero TTS calls, instant per-line playback and subprocess
+preview in `ui/line_preview.py`, and the 6-episode neighbor-pause scheduling audit keeping
+`voiceover/timeline.py` unchanged) are in `docs/history.md` and `docs/experiments.md`.
 
 ### M5: generic voices, permanent identities and multiple shows — next
 
@@ -51,10 +44,10 @@ unknown gender (S50 84: the tribe "Kalo" named as a person). Planned:
 
 ## Listening and reference follow-ups
 
-- M3 blind pack awaiting listening (`STT_listen_2026-11-29_m3/`: `01_rescue_flagged`, `02_stress_and_controls`)
-  before flipping `voiceover.engines.f5.rescue: true` or considering external rescue; optional ear check for M2C
-  reference candidates (`output/exp_m2_20261129/ref_selection/`: Russell, Parvati, Richard Hatch, Brady, Ana,
-  Alexis).
+- Optional follow-up after M3: `Misha24-10/F5-TTS_RUSSIAN` v2 (CC-BY-NC-4.0, 86% on flagged lines / 87% on
+  stress in the 30.11 blind pack) as an opt-in second-stage fallback only for the rare lines that stay flagged
+  after ESpeech's rescue ladder; optional ear check for M2C reference candidates
+  (`output/exp_m2_20261129/ref_selection/`: Russell, Parvati, Richard Hatch, Brady, Ana, Alexis).
 - Voiced seasons awaiting listening (see the run-state notes): S51 re-voiced 23.11, S48, S01E01, S20 rebuild.
 
 ## Other shows: The Amazing Race (M5)

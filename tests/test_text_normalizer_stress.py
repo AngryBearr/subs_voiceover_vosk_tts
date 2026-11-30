@@ -50,10 +50,15 @@ def test_fill_dictionary_stress() -> None:
 
 
 def test_fill_dictionary_stress_leaves_a_hyphen_particle_alone() -> None:
-    accents = {"таки": "так+и", "нибудь": "ниб+удь", "общаются": "общ+аются"}
+    accents = {"таки": "так+и", "нибудь": "ниб+удь", "общаются": "общ+аются", "обо": "об+о", "кое": "к+ое",
+               "помнит": "п+омнит"}
     assert fill_dictionary_stress("он+и вс+ё-таки общаются", accents, {}) == "он+и вс+ё-таки общ+аются"
     assert fill_dictionary_stress("кто-нибудь", {"кто": "кт+о", **accents}, {}) == "кто-нибудь"
     assert fill_dictionary_stress("таки пришёл", accents, {}) == "так+и пришёл"  # alone it is a word
+    # two-vowel unstressed preposition ("обо") and hyphen prefix ("кое-") stay unstressed after unstress_function_words
+    assert fill_dictionary_stress(unstress_function_words("он п+омнит об+о мн+е"), accents, {}) == "он п+омнит обо мн+е"
+    assert fill_dictionary_stress(unstress_function_words("К+ое-чт+о и к+ое-кто"), accents, {}) == "Кое-чт+о и кое-кто"
+    assert fill_dictionary_stress(unstress_function_words("он помнит к+ое-чт+о"), accents, {}) == "он п+омнит кое-чт+о"
 
 
 def test_user_stress_marks_win_and_leave_the_display() -> None:
