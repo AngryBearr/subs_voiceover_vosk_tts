@@ -18,11 +18,13 @@ no subprocess at all, and so is a preview made before (``output/line_previews/in
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import logging
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
 from pathlib import Path
@@ -60,9 +62,32 @@ def _line_records(records: list[dict[str, Any]], index: int) -> list[dict[str, A
 
 # ---------------------------------------------------------------- the take in the finished voice-over
 
+def _resolve_unit_clip(vo: Path, row0: dict[str, Any]) -> tuple[Path | None, dict[str, Any] | None]:
+    """(take wav path, schedule1 placement) for one durations0 row."""
+    chosen: Any = None
+    placement: dict[str, Any] | None = None
+    if (vo / "schedule1.json").exists():
+        schedule = _load(vo / "schedule1.json")
+        placement = next((p for p in schedule.get("placements", []) if p["unit_id"] == row0["unit_id"]), None)
+        if placement is not None and placement.get("text_changed"):
+            chosen = placement.get("chosen_rung")
+        if chosen is None:
+            choice = next((c for c in schedule.get("choices", []) if c["unit_id"] == row0["unit_id"]), None)
+            chosen = choice.get("chosen_rung") if choice else None
+    if chosen is not None and (vo / "durations1.json").exists():
+        row1 = next((r for r in _load(vo / "durations1.json")["rows"]
+                     if r["unit_id"] == row0["unit_id"] and r["rung"] == chosen), None)
+        if row1 and row1.get("path") and _resolve(row1["path"]).is_file():
+            return _resolve(row1["path"]), placement
+    if row0.get("path") and not row0.get("error") and _resolve(row0["path"]).is_file():
+        return _resolve(row0["path"]), placement
+    return None, placement
+
+
 def line_clip(folder: Path, index: int, engine: str) -> Path | None:
     """The WAV this line is voiced with in ``voiceover.<engine>`` (the shortened take if the solver chose one), or
-    ``None`` when the voice-over has no take of it on disk. A line merged with its neighbours gives their whole unit."""
+    ``None`` when the voice-over has no standalone take on disk (including merged multi-cue units, which must be cut
+    to the chosen line rather than played whole)."""
     vo = folder / f"voiceover.{engine}"
     try:
         lines = _line_records(_dub_records(folder, engine), index)
@@ -70,28 +95,56 @@ def line_clip(folder: Path, index: int, engine: str) -> Path | None:
             return None
         numbers = {int(r["index"]) for r in lines}
         cue_ids = {c["cue_id"] for c in _load(vo / "cues.json")["cues"] if int(c["index"]) in numbers}
-        rows0 = [r for r in _load(vo / "durations0.json")["rows"] if cue_ids & set(r.get("cue_ids") or [])]
+        rows0 = [r for r in _load(vo / "durations0.json")["rows"] if set(r.get("cue_ids") or []) == cue_ids]
         if not rows0:
             return None
-        row0 = rows0[0]
-        chosen: Any = None
-        if (vo / "schedule1.json").exists():
-            schedule = _load(vo / "schedule1.json")
-            placement = next((p for p in schedule.get("placements", []) if p["unit_id"] == row0["unit_id"]), None)
-            if placement is not None and placement.get("text_changed"):
-                chosen = placement.get("chosen_rung")
-            if chosen is None:
-                choice = next((c for c in schedule.get("choices", []) if c["unit_id"] == row0["unit_id"]), None)
-                chosen = choice.get("chosen_rung") if choice else None
-        if chosen is not None and (vo / "durations1.json").exists():
-            row1 = next((r for r in _load(vo / "durations1.json")["rows"]
-                         if r["unit_id"] == row0["unit_id"] and r["rung"] == chosen), None)
-            if row1 and row1.get("path") and _resolve(row1["path"]).is_file():
-                return _resolve(row1["path"])
-        if row0.get("path") and not row0.get("error") and _resolve(row0["path"]).is_file():
-            return _resolve(row0["path"])
+        path, _ = _resolve_unit_clip(vo, rows0[0])
+        return path
     except (OSError, ValueError, KeyError, TypeError) as error:
         log.warning("line %s: no take in %s (%s)", index, vo, error)
+    return None
+
+
+def merged_line_segment(folder: Path, index: int, engine: str) -> tuple[int, Any] | None:
+    """Fallback when a line was merged into a multi-cue unit and ``export/track.wav`` is missing: slice only this
+    line's member span out of the merged unit WAV using ``schedule1.json`` member timing."""
+    import soundfile as sf
+
+    vo = folder / f"voiceover.{engine}"
+    try:
+        lines = _line_records(_dub_records(folder, engine), index)
+        if not lines or not (vo / "cues.json").exists() or not (vo / "durations0.json").exists():
+            return None
+        numbers = {int(r["index"]) for r in lines}
+        cue_ids = {c["cue_id"] for c in _load(vo / "cues.json")["cues"] if int(c["index"]) in numbers}
+        rows0 = [r for r in _load(vo / "durations0.json")["rows"]
+                 if cue_ids & set(r.get("cue_ids") or []) and set(r.get("cue_ids") or []) != cue_ids]
+        if not rows0:
+            return None
+        path, placement = _resolve_unit_clip(vo, rows0[0])
+        if path is None or placement is None or not placement.get("members"):
+            return None
+        all_members = placement.get("members") or []
+        matched = [i for i, m in enumerate(all_members) if m.get("cue_id") in cue_ids]
+        spoken_ms = float(placement.get("spoken_sec") or 0.0) * 1000.0
+        if not matched or spoken_ms <= 0:
+            return None
+        unit_start = float(placement["start_ms"])
+        unit_end = unit_start + spoken_ms
+        seg_start = float(all_members[matched[0]]["est_start_ms"])
+        last = matched[-1]
+        seg_end = float(all_members[last + 1]["est_start_ms"]) if last + 1 < len(all_members) else unit_end
+        frac0 = max(0.0, min(1.0, (seg_start - unit_start) / spoken_ms))
+        frac1 = max(frac0, min(1.0, (seg_end - unit_start) / spoken_ms))
+        info = sf.info(str(path))
+        if info.frames <= 0:
+            return None
+        start_frame = min(info.frames - 1, int(round(frac0 * info.frames)))
+        stop_frame = min(info.frames, max(start_frame + 1, int(round(frac1 * info.frames))))
+        samples, sr = sf.read(str(path), dtype="float32", start=start_frame, stop=stop_frame)
+        return sr, samples
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        log.warning("line %s: no merged segment in %s (%s)", index, vo, error)
     return None
 
 
@@ -173,8 +226,41 @@ def episode_config(folder: Path, engine: str) -> tuple[dict[str, Any], str]:
 
 # ---------------------------------------------------------------- preview
 
-def _key(config: dict[str, Any], text: str, voice: Any) -> str:
-    payload = json.dumps([config.get("engine"), text, voice], ensure_ascii=False, sort_keys=True, default=str)
+def _file_digest(path: Path | None) -> str | None:
+    if path is None or not path.is_file():
+        return None
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _voice_fingerprint(voice: Any) -> list[Any]:
+    """Live content digest of a file-backed voice clip (+ its transcript) so edits to a clip invalidate cached previews."""
+    if not isinstance(voice, str) or voice.startswith("teratts:"):
+        return [voice]
+    clip = Path(voice.split("#", 1)[0])
+    resolved = _resolve(clip)
+    if not resolved.is_file():
+        return [voice]
+    return [voice, _file_digest(resolved), _file_digest(resolved.with_suffix(".txt"))]
+
+
+def _key(config: dict[str, Any], text: str, voice: Any, calibration: Path | None = None) -> str:
+    engine_cfg = config.get("engine") or {}
+    norm_cfg = engine_cfg.get("normalization") or {}
+    stress_raw = norm_cfg.get("stress_dict")
+    stress_path = _resolve(stress_raw) if stress_raw else None
+    payload = json.dumps([
+        engine_cfg,
+        _voice_fingerprint(engine_cfg.get("voice")),
+        (config.get("policy") or {}).get("base_syl_per_sec"),
+        text,
+        _voice_fingerprint(voice),
+        _file_digest(stress_path),
+        _file_digest(calibration),
+    ], ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
@@ -193,13 +279,18 @@ def _remembered(root: Path, key: str) -> dict[str, Any] | None:
 def _remember(root: Path, key: str, entry: dict[str, Any]) -> None:
     from utils.atomic_io import write_text_atomic
 
-    try:
-        index = _load(_index_path(root)) if _index_path(root).exists() else {}
-    except (OSError, ValueError):
-        index = {}
-    index[key] = entry
     root.mkdir(parents=True, exist_ok=True)
-    write_text_atomic(_index_path(root), json.dumps(index, ensure_ascii=False, indent=1) + "\n")
+    with (root / "index.lock").open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            try:
+                index = _load(_index_path(root)) if _index_path(root).exists() else {}
+            except (OSError, ValueError):
+                index = {}
+            index[key] = entry
+            write_text_atomic(_index_path(root), json.dumps(index, ensure_ascii=False, indent=1) + "\n")
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def _current_take(folder: Path, engine: str, index: int, text: str, voice: Any) -> Path | None:
@@ -267,31 +358,33 @@ def preview_line(folder: Path, index: int, text: str, speaker_id: str | None, ge
     if own is not None:
         return own, (f"{engine}: так реплика уже звучит в озвучке серии ({voice_note}). "
                      + (_fit_note(text, window, _speech_sec(own)) if window else ""))
-    key = _key(config, text, voice)
+    calibration = folder / f"voiceover.{engine}" / "calibration.json"
+    cal_path = calibration if calibration.exists() else None
+    key = _key(config, text, voice, cal_path)
     known = _remembered(root, key)
     if known is not None:
         return _resolve(known["path"]), (f"{engine}: из кэша ({voice_note}). "
                                          + (_fit_note(text, window, known.get("speech_sec")) if window else ""))
     work = root / "jobs"
     work.mkdir(parents=True, exist_ok=True)
-    job = work / f"{key}.json"
-    result = work / f"{key}.result.json"
-    result.unlink(missing_ok=True)
-    calibration = folder / f"voiceover.{engine}" / "calibration.json"
-    job.write_text(json.dumps({"config": config, "text": text, "voice": voice, "index": int(index),
-                               "calibration": str(calibration) if calibration.exists() else None,
-                               "result": str(result)}, ensure_ascii=False, indent=1), encoding="utf-8")
-    try:
-        done = runner(build_command(job), cwd=REPO_ROOT, capture_output=True, text=True, timeout=TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        return None, "Озвучка реплики не успела за отведённое время: попробуйте ещё раз."
-    if getattr(done, "returncode", 1) != 0 or not result.exists():
-        from ui.voice_preview import _reason
+    with tempfile.TemporaryDirectory(dir=work, prefix=f"{key}_") as run_dir:
+        run_path = Path(run_dir)
+        job = run_path / "job.json"
+        result = run_path / "result.json"
+        job.write_text(json.dumps({"config": config, "text": text, "voice": voice, "index": int(index),
+                                   "calibration": str(cal_path) if cal_path is not None else None,
+                                   "result": str(result)}, ensure_ascii=False, indent=1), encoding="utf-8")
+        try:
+            done = runner(build_command(job), cwd=REPO_ROOT, capture_output=True, text=True, timeout=TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            return None, "Озвучка реплики не успела за отведённое время: попробуйте ещё раз."
+        if getattr(done, "returncode", 1) != 0 or not result.exists():
+            from ui.voice_preview import _reason
 
-        output = (getattr(done, "stderr", "") or getattr(done, "stdout", "") or "")
-        log.warning("line preview %s/%s failed: %s", folder.name, index, output[-1500:])
-        return None, f"Не получилось озвучить реплику: {_reason(output)}"
-    answer = _load(result)
+            output = (getattr(done, "stderr", "") or getattr(done, "stdout", "") or "")
+            log.warning("line preview %s/%s failed: %s", folder.name, index, output[-1500:])
+            return None, f"Не получилось озвучить реплику: {_reason(output)}"
+        answer = _load(result)
     if answer.get("error") or not answer.get("path"):
         return None, f"Не получилось озвучить реплику: {answer.get('error') or 'движок не вернул файл'}"
     wav = _resolve(answer["path"])

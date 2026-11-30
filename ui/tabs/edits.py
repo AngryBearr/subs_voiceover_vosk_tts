@@ -82,7 +82,7 @@ def line_audio(out_root: str, episode: str, line: int, engines: list[str]) -> tu
     in the finished voice-over when one is on disk (``ui.line_preview.line_clip``), else cut from the track."""
     import soundfile as sf
 
-    from ui.line_preview import line_clip
+    from ui.line_preview import line_clip, merged_line_segment
 
     folder = _episode(out_root, episode)
     records = {r["index"]: r for r in json.loads((folder / "subs.ru.json").read_text(encoding="utf-8"))}
@@ -108,6 +108,11 @@ def line_audio(out_root: str, episode: str, line: int, engines: list[str]) -> tu
             samples, sr = sf.read(str(track), dtype="float32", start=int(max(0.0, start) * info.samplerate),
                                   stop=int((end + 0.5) * info.samplerate))
             dub = (sr, samples)
+            break
+    for engine in [] if dub is not None else engines or ["f5", "teratts", "vosk"]:
+        seg = merged_line_segment(folder, int(line), engine)
+        if seg is not None:
+            dub = seg
             break
     english = " ".join(record.get("text_en") or [])
     return original, dub, f"**{line}** · {record.get('speaker_name') or record.get('speaker')}\n\n" \

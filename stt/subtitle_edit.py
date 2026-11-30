@@ -75,6 +75,7 @@ class Edited:
     number: int | None = None
     marks_skip: bool = True  # the file can say "not voiced" (ASS style); SRT cannot: a line stays as it was
     explicit_number: bool = False  # the number is the line's id (ASS "Effect" #N), not a position renumbered
+    time_tolerance_ms: int = 0  # ASS rounds timestamps to centiseconds (10 ms); SRT and UI edits are exact ms
 
 
 @dataclass
@@ -258,7 +259,8 @@ def read_ass(text: str) -> list[Edited]:
         effect = re.search(r"#(\d+)", values.get("effect", ""))
         out.append(Edited(_parse_ass_time(values["start"]), _parse_ass_time(values["end"]), " ".join(body.split()),
                           values.get("name", "").strip() or None, STYLE_GENDER.get(style), style == STYLE_SKIP,
-                          int(effect.group(1)) if effect else None, explicit_number=effect is not None))
+                          int(effect.group(1)) if effect else None, explicit_number=effect is not None,
+                          time_tolerance_ms=TIME_TOLERANCE_MS))
     return out
 
 
@@ -374,16 +376,18 @@ def changes(folder: Path, edited: list[Edited]) -> tuple[list[Change], list[str]
                 fix["gender"] = item.gender
         # a style left at the old speaker's gender: the new speaker's own gender wins (popped above)
         # a time is an edit only on a line found by its own number; one found by a nearby start keeps its time
-        moved = item.number == line.index and (not _close(item.start, line.start) or not _close(item.end, line.end))
+        tol = int(item.time_tolerance_ms)
+        moved = item.number == line.index and (not _close(item.start, line.start, tol)
+                                               or not _close(item.end, line.end, tol))
         if moved and item.end <= item.start:
             warnings.append(f"реплика {line.index}: конец раньше начала, время не изменено")
         elif moved:
             for edge in ("start", "end"):
                 value = int(getattr(item, edge))
-                if _close(value, getattr(line, edge)):
+                if _close(value, getattr(line, edge), tol):
                     continue  # this edge did not move: its correction (if any) stays as it is
-                if _close(value, int(base[edge])):
-                    fix.pop(edge, None)  # back to the translation's time (within ASS rounding)
+                if _close(value, int(base[edge]), tol):
+                    fix.pop(edge, None)  # back to the translation's time (within format rounding)
                 else:
                     fix[edge] = value
             what.append(f"время: {_srt_time(line.start)}–{_srt_time(line.end)} → "
@@ -395,8 +399,8 @@ def changes(folder: Path, edited: list[Edited]) -> tuple[list[Change], list[str]
     return out, warnings
 
 
-def _close(a: int, b: int) -> bool:
-    return abs(int(a) - int(b)) <= TIME_TOLERANCE_MS
+def _close(a: int, b: int, tolerance_ms: int = 0) -> bool:
+    return abs(int(a) - int(b)) <= tolerance_ms
 
 
 def _moved_window(line: Line, start: int, end: int) -> int:

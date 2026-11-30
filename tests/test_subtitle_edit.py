@@ -113,12 +113,18 @@ def test_ass_line_moved_far_is_found_by_its_number_and_becomes_a_time_fix(tmp_pa
     assert (line.start, line.end, line.window_ms) == (61000, 63500, 3000)
     # exported again and read back: nothing changes (ASS keeps hundredths)
     assert se.changes(folder, se.read_edited(se.export_ass(folder, folder / "again.ass"))) == ([], [])
-    # moved back to the translation's time (within ASS rounding): the time fix goes
-    back = se.Edited(1004, 2996, "Привет всем.", None, None, False, 1, explicit_number=True)
+    # moved back to the translation's time (within ASS centisecond rounding): the time fix goes
+    back = se.Edited(1004, 2996, "Привет всем.", None, None, False, 1, explicit_number=True,
+                     time_tolerance_ms=se.TIME_TOLERANCE_MS)
     found, _ = se.changes(folder, [back])
     assert [(c.index, c.fix) for c in found] == [(1, {})]
     se.apply(folder, found)
     assert "1" not in json.loads((folder / "corrections.json").read_text())
+    # real ASS export of a non-centisecond timestamp (1004..2996) rounds to 1000..3000 and imports as unchanged
+    raw = json.loads((folder / "subs.ru.json").read_text(encoding="utf-8"))
+    raw[0]["start"], raw[0]["end"] = 1004, 2996
+    (folder / "subs.ru.json").write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    assert se.changes(folder, se.read_edited(se.export_ass(folder, folder / "round.ass"))) == ([], [])
 
 
 def test_srt_number_without_id_keeps_the_5_s_guard(tmp_path: Path) -> None:
@@ -129,7 +135,9 @@ def test_srt_number_without_id_keeps_the_5_s_guard(tmp_path: Path) -> None:
     near = se.read_srt("1\n00:00:01,300 --> 00:00:03,200\n[Джефф Пробст] Привет всем.\n")
     found, _ = se.changes(folder, near)
     assert [(c.index, c.fix) for c in found] == [(1, {"start": 1300, "end": 3200})]
-    assert se.changes(folder, se.read_srt("1\n00:00:01,005 --> 00:00:02,995\n[Джефф Пробст] Привет всем.\n"))[0] == []
+    # SRT is exact milliseconds: a small 5 ms shift is preserved, not swallowed by ASS centisecond rounding
+    small = se.read_srt("1\n00:00:01,005 --> 00:00:02,995\n[Джефф Пробст] Привет всем.\n")
+    assert [(c.index, c.fix) for c in se.changes(folder, small)[0]] == [(1, {"start": 1005, "end": 2995})]
 
 
 def test_set_line_with_time_and_validation(tmp_path: Path) -> None:
@@ -142,6 +150,14 @@ def test_set_line_with_time_and_validation(tmp_path: Path) -> None:
     se.set_line(folder, 2, text="Я тут.", end=5800)  # one edge kept, the other moved again; text too
     assert json.loads((folder / "corrections.json").read_text()) == {"2": {"text": "Я тут.", "start": 4200,
                                                                            "end": 5800}}
+    se.set_line(folder, 2, start=4000, end=5000)
+    assert json.loads((folder / "corrections.json").read_text()) == {"2": {"text": "Я тут."}}
+    # UI edits (0.01 s = 10 ms step or exact ms) are not dropped by ASS rounding tolerance
+    se.set_line(folder, 2, start=4010, end=5000)
+    assert json.loads((folder / "corrections.json").read_text()) == {"2": {"text": "Я тут.", "start": 4010}}
+    se.set_line(folder, 2, start=4005, end=4995)
+    assert json.loads((folder / "corrections.json").read_text()) == {"2": {"text": "Я тут.", "start": 4005,
+                                                                           "end": 4995}}
     se.set_line(folder, 2, start=4000, end=5000)
     assert json.loads((folder / "corrections.json").read_text()) == {"2": {"text": "Я тут."}}
     for start, end in ((5000, 5000), (-1, 900), (6000, 5000)):

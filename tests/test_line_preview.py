@@ -196,3 +196,159 @@ def test_edit_form_saves_time_and_previews(tmp_path: Path, monkeypatch: pytest.M
     assert audio[0] == RATE and "озвучено" in status and "не сохранена" in status
     assert asked == {"index": 1, "text": "Прив+ет!", "speaker": "S01", "gender": "female", "engine": "teratts",
                      "window_ms": 2750}
+
+
+def test_preview_cache_key_invalidates_on_live_inputs(tmp_path: Path) -> None:
+    folder = _episode(tmp_path)
+    clip = tmp_path / "clips" / "Jeff.wav"
+    _wav(clip, 0.5, 0.1)
+    clip.with_suffix(".txt").write_text("Привет мир.", encoding="utf-8")
+    voice_str = f"{clip}#static"
+    stress = folder / "stress.json"
+    _write(stress, {"dictionary": {"замок": "зам+ок"}})
+    cal = folder / "voiceover.f5" / "calibration.json"
+    _write(cal, {"rate": 1.0})
+    _write(folder / "speaker_voices.f5.json", {"S01": voice_str})
+    dub = json.loads((folder / "dub.ru.f5.json").read_text(encoding="utf-8"))
+    dub[0]["voice"] = voice_str
+    _write(folder / "dub.ru.f5.json", dub)
+    cfg = {"engine": {"name": "f5", "voice": voice_str, "normalization": {"stress_dict": str(stress)}},
+           "policy": {"base_syl_per_sec": 5.0}}
+    _write(folder / "voiceover.f5.config.json", cfg)
+
+    calls = 0
+
+    def runner(command: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        job = json.loads(Path(command[3]).read_text(encoding="utf-8"))
+        out = _wav(tmp_path / "tts" / f"take_{calls}.wav", 0.9)
+        Path(job["result"]).write_text(json.dumps({"path": out, "tts_text": "Н+овый текст.", "speech_sec": 0.9,
+                                                   "cached": False, "error": None}), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    root = tmp_path / "previews"
+    lp.preview_line(folder, 1, "Новый текст.", "S01", "male", "f5", root=root, runner=runner)
+    lp.preview_line(folder, 1, "Новый текст.", "S01", "male", "f5", root=root, runner=runner)
+    assert calls == 1  # cached while inputs are unchanged
+
+    _write(stress, {"dictionary": {"замок": "з+амок"}})
+    lp.preview_line(folder, 1, "Новый текст.", "S01", "male", "f5", root=root, runner=runner)
+    assert calls == 2
+
+    _write(cal, {"rate": 1.15})
+    lp.preview_line(folder, 1, "Новый текст.", "S01", "male", "f5", root=root, runner=runner)
+    assert calls == 3
+
+    cfg["policy"]["base_syl_per_sec"] = 5.4
+    _write(folder / "voiceover.f5.config.json", cfg)
+    lp.preview_line(folder, 1, "Новый текст.", "S01", "male", "f5", root=root, runner=runner)
+    assert calls == 4
+
+    _wav(clip, 0.5, 0.3)  # same saved voice string, different clip audio
+    lp.preview_line(folder, 1, "Новый текст.", "S01", "male", "f5", root=root, runner=runner)
+    assert calls == 5
+
+    clip.with_suffix(".txt").write_text("Другой текст образца.", encoding="utf-8")
+    lp.preview_line(folder, 1, "Новый текст.", "S01", "male", "f5", root=root, runner=runner)
+    assert calls == 6
+
+
+def test_preview_concurrent_runs_isolate_jobs_and_preserve_index(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    folder = _episode(tmp_path)
+    root = tmp_path / "previews"
+    barrier = threading.Barrier(2)
+    seen_jobs: list[tuple[str, str]] = []
+    lock = threading.Lock()
+
+    def runner(command: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        job_path = Path(command[3])
+        job = json.loads(job_path.read_text(encoding="utf-8"))
+        with lock:
+            seen_jobs.append((str(job_path), str(job["result"])))
+        barrier.wait(timeout=5.0)  # both calls are active at the same time
+        tag = "a" if "первый" in job["text"] else "b"
+        out = _wav(tmp_path / "tts" / f"conc_{tag}.wav", 0.8)
+        Path(job["result"]).write_text(json.dumps({"path": out, "tts_text": job["text"], "speech_sec": 0.8,
+                                                   "cached": False, "error": None}), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(lp.preview_line, folder, 1, "Вариант первый.", "S01", "male", "f5", root=root, runner=runner)
+        f2 = pool.submit(lp.preview_line, folder, 1, "Вариант второй.", "S01", "male", "f5", root=root, runner=runner)
+        wav1, _ = f1.result()
+        wav2, _ = f2.result()
+
+    assert wav1 is not None and wav2 is not None and wav1 != wav2
+    assert len(seen_jobs) == 2 and seen_jobs[0][0] != seen_jobs[1][0] and seen_jobs[0][1] != seen_jobs[1][1]
+    assert list((root / "jobs").iterdir()) == []  # temporary per-run dirs cleaned up
+    index = json.loads((root / "index.json").read_text(encoding="utf-8"))
+    assert len(index) == 2  # both concurrent writes survived under index.lock
+
+    # same-key concurrent calls also get isolated temp job/result dirs without clobbering each other
+    seen_jobs.clear()
+    barrier2 = threading.Barrier(2)
+
+    def same_key_runner(command: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        job_path = Path(command[3])
+        job = json.loads(job_path.read_text(encoding="utf-8"))
+        with lock:
+            seen_jobs.append((str(job_path), str(job["result"])))
+        barrier2.wait(timeout=5.0)
+        out = _wav(tmp_path / "tts" / "conc_same.wav", 0.7)
+        Path(job["result"]).write_text(json.dumps({"path": out, "tts_text": job["text"], "speech_sec": 0.7,
+                                                   "cached": False, "error": None}), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        s1 = pool.submit(lp.preview_line, folder, 1, "Общий текст.", "S01", "male", "f5", root=root,
+                         runner=same_key_runner)
+        s2 = pool.submit(lp.preview_line, folder, 1, "Общий текст.", "S01", "male", "f5", root=root,
+                         runner=same_key_runner)
+        swav1, _ = s1.result()
+        swav2, _ = s2.result()
+
+    assert swav1 is not None and swav2 is not None
+    assert len(seen_jobs) == 2 and seen_jobs[0][0] != seen_jobs[1][0] and seen_jobs[0][1] != seen_jobs[1][1]
+    assert list((root / "jobs").iterdir()) == []
+
+
+def test_merged_unit_does_not_play_whole_and_slices_member_without_track(tmp_path: Path) -> None:
+    folder = _episode(tmp_path, chosen_rung=None)
+    vo = folder / "voiceover.f5"
+    merged_wav = tmp_path / "tts" / "merged_01.wav"
+    merged_wav.parent.mkdir(parents=True, exist_ok=True)
+    first_half = np.full(RATE, 0.25, dtype=np.float32)
+    second_half = np.full(RATE, 0.75, dtype=np.float32)
+    sf.write(str(merged_wav), np.concatenate([first_half, second_half]), RATE)
+    _write(vo / "durations0.json", {"rows": [
+        {"unit_id": "unit-0", "cue_ids": ["cue-0", "cue-1"], "path": str(merged_wav), "error": None}]})
+    _write(vo / "schedule1.json", {
+        "placements": [{
+            "unit_id": "unit-0", "start_ms": 1000, "end_ms": 3000, "spoken_sec": 2.0,
+            "text_changed": False, "chosen_rung": None,
+            "members": [
+                {"cue_id": "cue-0", "start": 1000, "est_start_ms": 1000, "drift_ms": 0},
+                {"cue_id": "cue-1", "start": 7000, "est_start_ms": 2000, "drift_ms": -5000},
+            ],
+        }],
+        "choices": []})
+
+    # line_clip refuses merged multi-cue units so the caller never hears another line glued on
+    assert lp.line_clip(folder, 1, "f5") is None
+    assert lp.line_clip(folder, 3, "f5") is None
+
+    # without export/track.wav, edits.line_audio slices only the selected line's member span
+    _, dub1, _ = edits.line_audio(str(folder.parent), "ep", 1, ["f5"])
+    _, dub3, _ = edits.line_audio(str(folder.parent), "ep", 3, ["f5"])
+    assert dub1 is not None and dub3 is not None
+    assert len(dub1[1]) == RATE and float(np.mean(dub1[1])) == pytest.approx(0.25, abs=1e-3)
+    assert len(dub3[1]) == RATE and float(np.mean(dub3[1])) == pytest.approx(0.75, abs=1e-3)
+
+    # when export/track.wav exists, line_audio prefers cutting from the rendered track over the member estimate
+    _wav(vo / "export" / "track.wav", 12.0, -0.4)
+    _, dub_track, _ = edits.line_audio(str(folder.parent), "ep", 1, ["f5"])
+    assert dub_track is not None and float(np.mean(dub_track[1])) == pytest.approx(-0.4, abs=1e-3)
