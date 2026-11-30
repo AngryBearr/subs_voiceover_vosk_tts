@@ -154,6 +154,31 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
                 self._subtitles = found if found and found.get("kind") in ("labels", "turns") else None
         return self._subtitles if isinstance(self._subtitles, dict) else None
 
+    def _nonperson_key(self) -> str:
+        """Compact key of the non-person guard and season cast tribes for ``subtitle_key``."""
+        from stt.tribes import NonpersonGuard, cast_tribes
+
+        guard = NonpersonGuard.from_config(self.config)
+        if guard is None:
+            return ":np=off"
+        tribes: list[str] = []
+        cast_names: list[str] = []
+        if guard.tribes and self.cast.exists():
+            try:
+                cast_data = json.loads(self.cast.read_text(encoding="utf-8"))
+                if isinstance(cast_data, dict):
+                    tribes = sorted({t for names in cast_tribes(cast_data).values() for t in names})
+                    if tribes:
+                        cast_names = sorted(str(p.get("name") or "") for p in cast_data.get("cast") or []
+                                            if isinstance(p, dict) and p.get("name"))
+            except (OSError, ValueError):
+                pass
+        extra = sorted(guard.extra)
+        if guard.tribes and not extra and not tribes:
+            return ""  # default guard without cast tribes keeps the legacy stamp
+        payload = json.dumps([guard.tribes, extra, tribes, cast_names], ensure_ascii=False)
+        return ":np=" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+
     def subtitle_key(self) -> str:
         """What the speaker assignment of the transcript uses from existing subtitles; "none" without them."""
         found = self.subtitle_source()
@@ -162,7 +187,8 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
         cfg = self.config.get("subtitles") or {}
         bonus = cfg.get("turn_bonus", 0.3)
         repair = ":short" if cfg.get("short_hint_repair", False) else ""  # the repair changes the hints: assemble again
-        return f"{found['kind']}:{found.get('sha1', '')}:{bonus}{repair}"
+        guard = self._nonperson_key() if found.get("kind") == "labels" else ""
+        return f"{found['kind']}:{found.get('sha1', '')}:{bonus}{repair}{guard}"
 
     def nonperson_argv(self) -> list[str]:
         """``--nonpersons`` flags of ``stt.transcribe`` / ``stt.speakers`` from the config (``stt.tribes``)."""

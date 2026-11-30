@@ -477,3 +477,33 @@ def test_short_hint_repair_setting_reaches_the_transcript_and_its_cache_key(monk
     on.args.mode, on.args.start, on.args.duration = "m", 0.0, None
     on.transcribe()
     assert "--short-hint-repair" in argv and argv[argv.index("--nonpersons") + 1] == "cast"
+
+
+def test_nonperson_guard_and_cast_tribes_invalidate_subtitle_key(monkeypatch, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    import json
+    import stt.subtitles as subs
+
+    found = {"origin": "sidecar", "kind": "labels", "sha1": "abc", "labels": 80}
+    monkeypatch.setattr(subs, "find_subtitles", lambda media, out, cfg: found)
+    base = _episode_run(tmp_path, {"subtitles": {"enabled": True, "turn_bonus": 0.3}})
+    assert base.subtitle_key() == "labels:abc:0.3"  # default guard without cast tribes keeps legacy stamp
+
+    guard_off = _episode_run(tmp_path, {"subtitles": {"enabled": True, "turn_bonus": 0.3},
+                                        "nonpersons": {"enabled": False}})
+    assert guard_off.subtitle_key() == "labels:abc:0.3:np=off"
+
+    extra = _episode_run(tmp_path, {"subtitles": {"enabled": True, "turn_bonus": 0.3},
+                                    "nonpersons": {"enabled": True, "tribes": True, "extra": ["Pit Crew"]}})
+    assert ":np=" in extra.subtitle_key() and extra.subtitle_key() != guard_off.subtitle_key()
+
+    # adding season cast tribes changes subtitle_key and marks transcribe needed (when not yet translated)
+    base.subtitle_stamp.parent.mkdir(parents=True, exist_ok=True)
+    base.subtitle_stamp.write_text(base.subtitle_key() + "\n")
+    done = base.out / "subs.en.json"
+    done.write_text("[]")
+    assert not base.needed("transcribe", [done])
+    base.cast.parent.mkdir(parents=True, exist_ok=True)
+    base.cast.write_text(json.dumps({"cast": [{"name": "Alice Smith", "role": "Contestant; Kalo tribe"}]}),
+                         encoding="utf-8")
+    assert base.subtitle_key() != "labels:abc:0.3" and ":np=" in base.subtitle_key()
+    assert base.needed("transcribe", [done])

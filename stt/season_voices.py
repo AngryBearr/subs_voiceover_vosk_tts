@@ -116,7 +116,7 @@ class SeasonVoices:
     aliases: dict[str, str] = field(default_factory=dict)  # lower-case alias -> name (the season's cast list)
     cast: dict[str, Any] = field(default_factory=dict)  # the season's cast (``<season>.cast.json``): resolves subtitle labels
     nonpersons: frozenset[str] | None = None  # names that are nobody (``stt.tribes.nonperson_names``); None: no guard
-    manual: frozenset[str] = frozenset()  # names a person set in ``speakers.override.json``: never guarded
+    manual: frozenset[str] = frozenset()  # names preserved by a card-level manual override (never unlocks automatic cards)
     short_hint_repair: bool = False  # ``stt.subtitle_hints.repair_short_lines`` for the subtitle hints
 
     def __len__(self) -> int:
@@ -124,7 +124,7 @@ class SeasonVoices:
 
     def nobody(self, name: str | None) -> bool:
         """Whether a name or label is a tribe or a group under the guard (``stt.tribes.is_nonperson_name``)."""
-        if self.nonpersons is None or not name or clean_name(name) in self.manual:
+        if self.nonpersons is None or not name:
             return False
         from stt.tribes import is_nonperson_name
 
@@ -424,28 +424,44 @@ def episode_hints(data: EpisodeData, voices: SeasonVoices) -> Any:
     return hints
 
 
+def episode_manual_cards(folder: Path) -> dict[str, str]:
+    """Speaker id -> manually overridden clean name from one episode's ``speakers.override.json``."""
+    path = folder / "speakers.override.json"
+    try:
+        overrides = load_json(path) if path.exists() else {}
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(overrides, dict):
+        return {}
+    return {str(sid): clean_name(str(override["name"])) for sid, override in overrides.items()
+            if isinstance(override, dict) and override.get("name")}
+
+
+def _is_manual_card(card: dict[str, Any], manual_cards: dict[str, str]) -> bool:
+    """Whether this specific speaker card was explicitly named by a human override in its own episode."""
+    name = card.get("name")
+    if not name:
+        return False
+    if card.get("name_source") == "manual":
+        return True
+    sid = str(card.get("id") or "")
+    return bool(sid and manual_cards.get(sid) == clean_name(str(name)))
+
+
 def manual_names(folders: Collection[Path]) -> frozenset[str]:
-    """Names a person set in the episodes' ``speakers.override.json``: the non-person guard never takes them."""
-    out: set[str] = set()
-    for folder in folders:
-        path = folder / "speakers.override.json"
-        try:
-            overrides = load_json(path) if path.exists() else {}
-        except (OSError, ValueError):
-            continue
-        for override in overrides.values() if isinstance(overrides, dict) else ():
-            if isinstance(override, dict) and override.get("name"):
-                out.add(clean_name(str(override["name"])))
-    return frozenset(out)
+    """All manually overridden names across ``folders`` (used to keep manually authorized prototypes in states)."""
+    return frozenset(name for folder in folders for name in episode_manual_cards(folder).values())
 
 
 def guard_cards(episode: EpisodeData, voices: SeasonVoices) -> list[str]:
     """Cards of ``episode`` named after a tribe or a group (``SeasonVoices.nobody``) count as unnamed from here on (in
-    memory; the first-pass files stay): their words give no season voice and their cards no person state. The name is
-    kept as ``rejected_name``. Returns the names taken."""
+    memory; the first-pass files stay): their words give no season voice and their cards no person state. Only the
+    specific card explicitly named by ``speakers.override.json`` (or ``name_source == "manual"``) in this episode is
+    kept; automatic cards with the same name in this or other episodes are still rejected. Returns the names taken."""
     taken = []
+    manual_cards = episode_manual_cards(episode.folder) if voices.nonpersons is not None else {}
     for card in episode.cards:
-        if card.get("name") and voices.nobody(card["name"]):
+        if card.get("name") and voices.nobody(card["name"]) and not _is_manual_card(card, manual_cards):
             taken.append(str(card["name"]))
             card.update(name=None, name_source=None, rejected_name=card["name"])
             spelling = russian_names(episode.folder).get(str(card["rejected_name"]).lower())
@@ -468,7 +484,8 @@ def fingerprint(folders: list[Path], model: str, min_words: int, cast: dict[str,
     digest.update(json.dumps(cast or {}, sort_keys=True, ensure_ascii=False).encode())
     if nonpersons is not None:
         digest.update(("|nonpersons:" + json.dumps(sorted(nonpersons), ensure_ascii=False)).encode())
-        digest.update(("|manual:" + json.dumps(sorted(manual_names(folders)), ensure_ascii=False)).encode())
+        per_ep_manual = [[folder.name, sorted(episode_manual_cards(folder).items())] for folder in sorted(folders)]
+        digest.update(("|manual:" + json.dumps(per_ep_manual, ensure_ascii=False)).encode())
     if short_repair:
         digest.update(b"|short_hint_repair")
     for folder in sorted(folders):
@@ -594,7 +611,8 @@ def build_voices(folders: list[Path], model: str = "resnet293", min_words: int =
             sums[key] = card_sums.get(key, 0.0) + label_sums.get(key, 0.0)
             counts[key] = card_counts[key] + label_counts[key]
             log.info("season voices: %s from name cards and named lines only (%d words)", key, counts[key])
-    kept = sorted((k for k in counts if counts[k] >= min_words and not keys.nobody(k)), key=lambda k: (-counts[k], k))
+    kept = sorted((k for k in counts if counts[k] >= min_words and (not keys.nobody(k) or k in manual)),
+                  key=lambda k: (-counts[k], k))
     vectors = np.stack([sums[k] / (np.linalg.norm(sums[k]) + 1e-9) for k in kept]) if kept else np.zeros((0, 0))
     log.info("season voices: %d people from %d episodes (%d with fewer than %d words left out)", len(kept), len(episodes),
              len(counts) - len(kept), min_words)
@@ -860,7 +878,7 @@ def apply_episode(folder: Path, voices: SeasonVoices, *, model: str = "resnet293
     own = [w.speaker for w in assign_speakers(old.words, diarization, options)]
     clusters = _centroids(old.words, own, old.emb, RelabelParams())
     states: dict[str, np.ndarray] = {STATE_PREFIX + name: voices.vectors[j] for j, name in enumerate(voices.names)
-                                     if not voices.nobody(name)}  # voices built without the guard may hold a tribe
+                                     if not voices.nobody(name) or name in voices.manual}  # voices built without the guard may hold a tribe
     from stt.speakers import _is_mixed
 
     gone = {str(c["diarizer_label"]) for c in old.cards if not card_person[c["id"]]

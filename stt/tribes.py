@@ -61,12 +61,21 @@ GROUP_WORDS = frozenset({
     "members", "team", "teams", "both", "together", "others", "audience", "castaways", "contestants", "tribal council",
 })
 _GROUP_EDGES = frozenset({"the", "singing", "tribe", "tribes", "chorus", "choir", "members", "singers", "crowd", "group"})
-_SPLIT = re.compile(r"\s*(?:,|&|\band\b|\+)\s*")
+_SPLIT = re.compile(r"\s*(?:,|&|\+|/|\band\b)\s*")
 
 
 def _norm(text: str) -> str:
     """Lower case words and single spaces: "KALO  Tribe." -> "kalo tribe"."""
-    return " ".join(re.findall(r"[a-z0-9']+|&", text.lower().replace("’", "'")))
+    return " ".join(re.findall(r"[a-z0-9']+", text.lower().replace("’", "'")))
+
+
+def _strip_group_edges(text: str) -> str:
+    words = _norm(text).split()
+    while words and words[0] in _GROUP_EDGES:
+        words.pop(0)
+    while words and words[-1] in _GROUP_EDGES:
+        words.pop()
+    return " ".join(words)
 
 
 def _key(text: str) -> str:
@@ -126,14 +135,23 @@ def is_nonperson_name(name: str | None, *, cast: dict[str, Any] | None = None,
     words = text.split()
     if len(words) > 1 and words[-1] in ("tribe", "tribes"):  # "<any tribe> TRIBE": a group, with or without a cast
         return True
-    while words and words[0] in _GROUP_EDGES:
-        words.pop(0)
-    while words and words[-1] in _GROUP_EDGES:
-        words.pop()
-    if not words:  # only group words: "singing chorus", "the tribe"
+    if not _strip_group_edges(text):  # only group words: "singing chorus", "the tribe"
         return True
-    parts = [p for p in _SPLIT.split(" ".join(words)) if p]
-    return bool(parts) and all(p in vocab for p in parts)
+    # split raw text before normalizing so composite group separators ("+", "/", ",", "&", "and") are preserved
+    parts = [p for p in _SPLIT.split(name.lower().replace("’", "'")) if _norm(p)]
+    if not parts:
+        return False
+    for part in parts:
+        norm_part = _norm(part)
+        if norm_part in vocab:
+            continue
+        part_words = norm_part.split()
+        if len(part_words) > 1 and part_words[-1] in ("tribe", "tribes"):
+            continue
+        core = _strip_group_edges(part)
+        if core and core not in vocab:
+            return False
+    return True
 
 
 @dataclass(frozen=True)

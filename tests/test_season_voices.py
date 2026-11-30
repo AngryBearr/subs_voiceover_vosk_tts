@@ -853,9 +853,19 @@ def test_manual_override_keeps_a_tribe_name(kalo_season: list[Path], monkeypatch
     from stt.tribes import nonperson_names
 
     _kalo_hints(monkeypatch)
-    save(kalo_season[2] / "speakers.override.json", {"S02": {"name": "Kalo"}})  # a person says Kalo is a person
-    voices = sv.build_voices(kalo_season, MODEL, 20, cast=TRIBE_CAST, nonpersons=nonperson_names(TRIBE_CAST))
+    save(kalo_season[2] / "speakers.override.json", {"S02": {"name": "Kalo"}})  # a person says e4's S02 is Kalo
+    # add an automatic "Kalo" card in e1 (no manual override in e1): e4's override must NOT unlock e1's automatic card
+    e1_cards = load_json(kalo_season[0] / "speakers.json")
+    next(c for c in e1_cards if c["diarizer_label"] == "Z").update(name="Kalo", name_source="subtitles")
+    save(kalo_season[0] / "speakers.json", e1_cards)
+    names = nonperson_names(TRIBE_CAST)
+    voices = sv.build_voices(kalo_season, MODEL, 20, cast=TRIBE_CAST, nonpersons=names)
     assert "Kalo" in voices.names
+    # only e4's overridden 25 words count; e1's 15 automatic words were still rejected by guard_cards
+    assert voices.counts[voices.names.index("Kalo")] == 25
+    result_e1 = sv.apply_episode(kalo_season[0], voices, model=MODEL, guests="home")
+    assert result_e1.report["not_persons"] == ["Kalo"]
+    assert not any(c.get("name") == "Kalo" for c in load_json(kalo_season[0] / "speakers.json"))
 
 
 def test_real_guest_outside_the_cast_stays_a_person(kalo_season: list[Path], monkeypatch: pytest.MonkeyPatch) -> None:

@@ -77,9 +77,12 @@ S50 = {"cast": [
 def test_season_tribes_and_group_words_are_nobody() -> None:
     names = nonperson_names(S50)
     assert {"kalo", "kalo tribe", "cila", "vatu", "manulevu", "chorus", "all", "crowd"} <= names
-    for label in ("KALO", "Kalo", "KALO TRIBE", "Kalo tribe members", "KALO & VATU", "Kalo and Cila", "SINGING CHORUS",
-                  "ALL", "EVERYONE", "CROWD", "TRIBE", "Tribal Council", "MAN ON TV"):
+    for label in ("KALO", "Kalo", "KALO TRIBE", "Kalo tribe members", "KALO & VATU", "Kalo and Cila", "Kalo + Vatu",
+                  "Kalo / Vatu", "Kalo, Vatu", "The Kalo + Vatu Tribes", "SINGING CHORUS", "ALL", "EVERYONE", "CROWD",
+                  "TRIBE", "Tribal Council", "MAN ON TV"):
         assert is_nonperson_name(label, cast=S50, nonpersons=names), label
+    for mixed in ("Kalo + Smith", "Jeff & Kalo", "Rory / Amy"):
+        assert not is_nonperson_name(mixed, cast=S50, nonpersons=names), mixed
 
 
 def test_real_people_are_never_nobody() -> None:
