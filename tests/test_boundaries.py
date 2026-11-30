@@ -160,3 +160,18 @@ def test_turn_bonus_per_word() -> None:
     own: list[str | None] = [None] * 6
     assert _viterbi(words, own, emb, {"A": a, "B": b}, params) == ["A"] * 6  # a switch costs more than it gains
     assert _viterbi(words, own, emb, {"A": a, "B": b}, params, turns={3: 0.5}) == ["A"] * 3 + ["B"] * 3
+
+
+def test_restore_fixed_keeps_a_short_named_word_inside_a_shared_cluster() -> None:
+    from stt.assemble import CueOptions, smooth_speakers
+    from stt.boundaries import WordHints, plan_states, restore_fixed
+
+    # one sentence of Anna (cluster A); word 5 is Carl's short line ("Hey!", cluster C) found by the subtitle repair
+    own = ["A"] * 5 + ["C"] + ["A"] * 4
+    words = [Word(i * PERIOD, i * PERIOD + 0.3, f"w{i}" + ("." if i == 9 else ""), speaker=own[i]) for i in range(10)]
+    hints = WordHints(persons={"ANNA": [0, 1, 2, 3, 4, 6, 7, 8, 9], "CARL": [5]})
+    plan_states(words, own, hints, {"A", "C"})
+    assert hints.fixed[5] == "C"
+    smoothed = smooth_speakers(words, CueOptions())
+    assert smoothed[5].speaker == "A"  # the sentence vote takes the short word away
+    assert restore_fixed(smoothed, hints.fixed)[5].speaker == "C"  # the named line wins again

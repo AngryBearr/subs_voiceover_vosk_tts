@@ -279,15 +279,20 @@ class VoiceBank:
         self.data["next_identity"] = number + 1
         return f"V{number:02d}"
 
-    def add_episode(self, episode: str, speakers: list[dict[str, Any]], records: list[dict[str, Any]]) -> int:
+    def add_episode(self, episode: str, speakers: list[dict[str, Any]], records: list[dict[str, Any]], *,
+                    nonpersons: Collection[str] | None = None, cast: dict[str, Any] | None = None,
+                    keep: Collection[str] = ()) -> int:
         """Replace this episode's prints by its named or identified, well-heard speakers; returns their number.
 
         A speaker needs a name (or an identity), an embedding and ``MIN_SPEECH_S`` of speech (the card's, else the length
         of its cues). A name counts as sure when the subtitles, the voice bank or a person gave it, when the speaker is
         a person of the season voices, or when the LLM was at least ``MIN_CONFIDENCE`` sure; an identity needs no
         confidence. The ids are the ones in ``speakers`` (the current numbering), so run it with the final cards of
-        the episode.
+        the episode. With ``nonpersons`` (``stt.tribes.nonperson_names``) a name of a tribe or a group ("Kalo") gets no
+        print, except on the cards a person named (``keep``: ids of ``speakers.override.json``).
         """
+        from stt.tribes import is_nonperson_name
+
         self.data["prints"] = [p for p in self.prints if p["episode"] != episode]
         self.data["conflicts"] = [c for c in self.data.get("conflicts", []) if c["episode"] != episode]
         added = 0
@@ -300,6 +305,10 @@ class VoiceBank:
                 if not is_identity(identity):
                     continue
             elif not s.get("name") or not sure_name(s):
+                continue
+            elif (nonpersons is not None and s["id"] not in keep
+                  and is_nonperson_name(s["name"], cast=cast, nonpersons=nonpersons)):
+                log.info("voice bank: no print of %s %s: a tribe or a group, not a person", s["id"], s["name"])
                 continue
             self.prints.append({
                 "episode": episode, "speaker": s["id"], "name": s.get("name") if not identity else None,

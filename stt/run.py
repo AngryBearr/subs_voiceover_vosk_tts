@@ -159,8 +159,17 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
         found = self.subtitle_source()
         if not found:
             return "none"
-        bonus = (self.config.get("subtitles") or {}).get("turn_bonus", 0.3)
-        return f"{found['kind']}:{found.get('sha1', '')}:{bonus}"
+        cfg = self.config.get("subtitles") or {}
+        bonus = cfg.get("turn_bonus", 0.3)
+        repair = ":short" if cfg.get("short_hint_repair", False) else ""  # the repair changes the hints: assemble again
+        return f"{found['kind']}:{found.get('sha1', '')}:{bonus}{repair}"
+
+    def nonperson_argv(self) -> list[str]:
+        """``--nonpersons`` flags of ``stt.transcribe`` / ``stt.speakers`` from the config (``stt.tribes``)."""
+        from stt.tribes import NonpersonGuard
+
+        guard = NonpersonGuard.from_config(self.config)
+        return guard.argv() if guard is not None else ["--nonpersons", "off"]
 
     @property
     def subtitle_stamp(self) -> Path:
@@ -372,7 +381,11 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
         subtitles = self.subtitle_source()
         if subtitles:
             argv += ["--subtitles", str(self.out / "subs.source.en.srt"), "--subtitle-turn-bonus",
-                     str((self.config.get("subtitles") or {}).get("turn_bonus", 0.3))]
+                     str((self.config.get("subtitles") or {}).get("turn_bonus", 0.3)), *self.nonperson_argv()]
+            if self.cast.exists():  # the season's tribes are no persons in subtitle labels (no lookup here)
+                argv += ["--cast", str(self.cast)]
+            if (self.config.get("subtitles") or {}).get("short_hint_repair", False):
+                argv.append("--short-hint-repair")
         if self.args.start:
             argv += ["--start", str(self.args.start)]
         if self.args.duration:
@@ -486,7 +499,7 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
             argv.append("--no-identities")
         if self._find_cast():
             argv += ["--cast", str(self.cast)]
-        speakers.main(argv)
+        speakers.main(argv + self.nonperson_argv())
         gender = self.config.get("line_gender", True)  # a bool or {"enabled", "override", "voice_override"}
         gender = gender if isinstance(gender, dict) else {"enabled": bool(gender)}
         if gender.get("enabled", True):  # unknown speakers: their lines' own voices; known: sure-of-other-gender lines
@@ -557,6 +570,7 @@ def run_season_voices(files: list[Path], out_root: Path, args: argparse.Namespac
     ``speakers`` mark, so the stages after it run again and the earlier ones do not. With ``first_pass=False`` no episode
     is processed: only those that already have a transcript get their voices counted again."""
     from stt import season_voices
+    from stt.tribes import NonpersonGuard
 
     if STAGES.index(args.until) < STAGES.index("speakers"):
         return
@@ -573,6 +587,7 @@ def run_season_voices(files: list[Path], out_root: Path, args: argparse.Namespac
     if forced:
         args.force = None  # done above; the marks make the later stages follow
     cfg = config.get("season_voices") or {}
+    subtitles = config.get("subtitles") or {}
     model = season_voices_model(config)
     seasons: dict[Path, list[Path]] = {}
     for media in files:
@@ -596,7 +611,9 @@ def run_season_voices(files: list[Path], out_root: Path, args: argparse.Namespac
                                              tribe_prior=float(cfg.get("tribe_prior", 0.0)),
                                              dissolve=str(cfg.get("dissolve", "none")),
                                              voice_source=str(cfg.get("voice_source", "all")),
-                                             guests=str(cfg.get("guests", "everywhere")))
+                                             guests=str(cfg.get("guests", "everywhere")),
+                                             nonperson_guard=NonpersonGuard.from_config(config),
+                                             short_hint_repair=bool(subtitles.get("short_hint_repair", False)))
         for media in fresh:
             episode = episodes[media]
             result = results[episode.out.name]

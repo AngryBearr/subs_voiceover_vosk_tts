@@ -1207,3 +1207,15 @@ So that a new user only clones the branch, runs one script and then works in the
   (9.6% vs 9.1% WER on three 10-min clips of S10E01), not better, so it cannot replace them
   either. Its speaker separation was better than pyannote on one clip and worse on two.
 - **Nemotron-3-Diarization**: at most 8 speakers; episodes have 16-21.
+
+## 30.11 M5A/M5B: tribes are nobody; short named lines found again (opt-in)
+
+- `stt.tribes.is_nonperson_name` / `nonperson_names`: the season's tribes (cast role text) and group words never become
+  a subtitle person hint, a speaker name (subtitles, LLM, voice bank), a voice-bank print, a season voice or a Viterbi
+  state; cast members, other real names and `speakers.override.json` names stay; line text is untouched. Config
+  `nonpersons` (on; The Amazing Race: no tribes). CPU replay on copies (`output/exp_m5_20261130/verify_m5a.py`): S50
+  E04 `P:KALO` 20 words -> 0, season person Kalo 1 -> 0; all 87 former Kalo lines now go to named people (Zac Brown 24,
+  the guest who sang); S51E01-E05 760/905 and S48 2067/2417 unchanged by the guard.
+- `subtitles.short_hint_repair` (off): a short named line gets its unique exact words between two agreeing long
+  neighbours. S51E01-E05 760 -> 763/905, held-out S48 2067 -> 2069/2417, 0 losses; S20 `>>` F1 unchanged on
+  E01/E05/E10/E14. Kept off until listening.

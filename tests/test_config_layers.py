@@ -203,3 +203,15 @@ def test_dump_exits_before_models_media_validation_or_secrets(
     assert json.loads(capsys.readouterr().out)["sources"]["mix.duck_db"] == "show:race"
     with pytest.raises(SystemExit):
         run.main(["--config", str(path)])
+
+
+def test_nonperson_guard_is_on_for_survivor_and_short_repair_off() -> None:
+    from stt.tribes import NonpersonGuard
+
+    base = json.loads((ROOT / "stt_config.json").read_text(encoding="utf-8"))
+    resolved, _ = config.resolve_config_layers([("base", base)])
+    assert resolved["subtitles"]["short_hint_repair"] is False  # opt-in until a held-out check promotes it
+    assert NonpersonGuard.from_config(resolved) == NonpersonGuard(tribes=True, extra=())
+    race = config.apply_show(resolved, "amazing race")
+    assert NonpersonGuard.from_config(race) == NonpersonGuard(tribes=False)  # no season tribes outside Survivor
+    assert NonpersonGuard.from_config(resolved) == NonpersonGuard()  # the overlay does not touch the base

@@ -481,6 +481,23 @@ The person goes to the naming step as evidence ("caption label: SANDRA x7", the 
 when the LLM leaves the name open, `speakers.json` gets the name from the subtitles. No extra LLM call.
 `subtitle_hints.json` reports what was used (lines pinned and not confirmed, fixed words, persons).
 
+Tribes and groups are nobody (`nonpersons`, on by default; `stt.tribes.is_nonperson_name`): a label or a name made
+only of the season's tribe names (from the cast's role text: "Contestant; Kalo and Manulevu tribes") and group words
+("KALO:", "KALO TRIBE", "SINGING CHORUS", "ALL", "CROWD") never becomes a subtitle person hint, a speaker name (from the
+subtitles, the LLM or the voice bank), a voice-bank print, a season voice or a Viterbi state; the card stays an unnamed
+voice with `rejected_name`. A cast member of that spelling, any name with another word ("Dr. Joe", "Barry", "Kalo
+Smith") and a name set in `speakers.override.json` are kept, and the words of the lines ("Hello, Kalo", the lyrics) stay
+subtitle text. S50E04: a chorus labelled "KALO:" had become a person "Kalo" with a season voice spread over 87 lines of
+13 episodes. `nonpersons.tribes: false` (The Amazing Race profile) keeps the group words only, `nonpersons.extra` adds a
+show's own words, `nonpersons.enabled: false` switches the guard off; the season voices are built again when it changes.
+
+Short named lines found again (`subtitles.short_hint_repair`, off by default until a held-out check): a named line
+shorter than 1.5 s whose words the ordinary pinning missed or took from a neighbour gets its words when the nearest
+pinned lines of 5+ words before and after it (within 30 s) agree on the shift of the subtitles within 0.35 s and the
+line's exact words occur exactly once within 0.35 s of the shifted cue. A repeated word ("yes, yes"), a jump of the
+shift, words another label already gives to someone else, a voice opening inside the words and on-screen captions all
+leave it as it was. The option is part of the subtitle key: switching it assembles the transcript again.
+
 Names in any case: a label is "NAME:" at the line start, also after "-" or ">>". ALL-CAPS names count as always;
 "Jeff:", ">> jeff:" or "Jeff Probst:" count when the same file uses that name as a label at least 3 times (so
 "Their destination: Tarutao Island," is a sentence) and it is not a generic word. Seasons 21-39 have broadcast

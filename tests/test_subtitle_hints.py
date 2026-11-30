@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -296,3 +297,183 @@ def test_subtitle_name_takes_the_russian_spelling_of_the_glossary(tmp_path: Path
     apply_subtitle_names(speakers, None, names)
     assert [s["label_ru"] for s in speakers] == ["Шон Кеннифф", None, "Ричард Хэтч"]  # no glossary spelling: the name shows
     assert russian_names(tmp_path / "missing") == {}
+
+
+# ---------------------------------------------------------------- tribes and groups give no person (M5A)
+KALO_CAST = {"cast": [{"name": "Coach Wade", "aliases": ["Coach"], "role": "Contestant; Kalo tribe"},
+                      {"name": "Anna Lee", "aliases": ["Anna"], "role": "Contestant; Vatu tribe"},
+                      {"name": "Ben Ray", "aliases": ["Ben"], "role": "Contestant; Vatu tribe"}]}
+
+
+def _script(segments: list[tuple[str, list[str], str]], start: float = 10.0) -> tuple[list[Word], list[tuple[float, float, str]]]:
+    """Words and subtitle lines of (label, spoken tokens, cue text) segments; a segment with label None has words but no
+    line (someone else talking); "-" marks a line without a label. Words 0.4 s apart, lines 1 s apart."""
+    words: list[Word] = []
+    lines: list[tuple[float, float, str]] = []
+    t = start
+    for label, tokens, text in segments:
+        first = len(words)
+        for tok in tokens:
+            words.append(Word(t, t + 0.3, tok))
+            t += 0.4
+        if label is not None:
+            prefix = "" if label == "-" else f"{label}: "
+            lines.append((words[first].start - 0.05, words[-1].end + 0.05, prefix + text))
+        t += 1.0
+    return words, lines
+
+
+def _long(k: int, person: str) -> tuple[str, list[str], str]:
+    tokens = [f"t{k}w{j}" for j in range(6)]
+    return person, tokens, " ".join(tokens)
+
+
+def test_tribe_chorus_gives_no_person_but_dialogue_keeps_its_words(tmp_path: Path) -> None:
+    from stt.tribes import nonperson_names
+
+    segments = [_long(k, "ANNA" if k % 2 else "BEN") for k in range(24)]
+    segments.insert(10, ("KALO", ["ain't", "worried", "about", "it"], "♪ I ain't worried about it ♪"))
+    segments.insert(14, ("KALO", ["don't", "you", "worry", "about", "it"], "♪ Don't you worry about it ♪"))
+    segments.insert(20, ("BEN", ["hello", "kalo", "nice", "to", "meet", "you"], "Hello, Kalo, nice to meet you"))
+    words, lines = _script(segments)
+    path = _srt(tmp_path / "ep.srt", lines)
+    legacy, _ = build_hints(path, words)
+    assert "KALO" in legacy.persons  # the old way: a person "KALO"
+    hints, info = build_hints(path, words, nonpersons=nonperson_names(KALO_CAST), cast=KALO_CAST)
+    assert set(hints.persons) == {"ANNA", "BEN"} and info.blocked == ["KALO"]
+    kalo = {i for i, w in enumerate(words) if w.text == "kalo"}
+    assert kalo <= set(hints.persons["BEN"])  # "Hello, Kalo" is Ben's line, untouched
+    sung = {i for i, w in enumerate(words) if w.text in ("ain't", "worried", "worry")}
+    assert not sung & {i for idx in hints.persons.values() for i in idx}
+    assert info.pinned_lines == 25 and info.line_persons.count("KALO") == 0  # 24 long lines + Ben's greeting
+    assert report(hints, info, words, [None] * len(words))["blocked_labels"] == ["KALO"]
+    assert "blocked_labels" not in report(legacy, build_hints(path, words)[1], words, [None] * len(words))
+
+
+# ---------------------------------------------------------------- short named lines found again (M5B, opt-in)
+def _short_scene(extra: list[tuple[str, list[str], str]] | None = None) -> tuple[list[Word], list[tuple[float, float, str]]]:
+    """24 long named lines; in the middle someone (no line) says "hey", then Carl's short line "hey" one second later:
+    the ordinary pinning (1.5 s margin) takes the first "hey"."""
+    segments = [_long(k, "ANNA" if k % 2 else "BEN") for k in range(24)]
+    segments[12:12] = extra if extra is not None else [(None, ["hey"], ""), ("CARL", ["hey"], "Hey!")]
+    return _script(segments)
+
+
+def _index_of(words: list[Word], text: str) -> list[int]:
+    return [i for i, w in enumerate(words) if w.text == text]
+
+
+def test_short_line_repair_takes_the_unique_exact_word_between_consistent_neighbours(tmp_path: Path) -> None:
+    words, lines = _short_scene()
+    path = _srt(tmp_path / "ep.srt", lines)
+    first, second = _index_of(words, "hey")
+    plain, plain_info = build_hints(path, words)
+    assert plain.persons["CARL"] == [first] and plain_info.repaired is None  # the wrong "hey"
+    off, _ = build_hints(path, words, short_repair=False)
+    assert off.persons == plain.persons  # the default changes nothing
+    hints, info = build_hints(path, words, short_repair=True)
+    assert hints.persons["CARL"] == [first, second]  # the right word added; the old one stays as before
+    assert info.repaired and info.repaired[0]["label"] == "CARL" and info.repaired[0]["words"] == [second, second]
+    assert {k: v for k, v in hints.persons.items() if k != "CARL"} == {k: v for k, v in plain.persons.items() if k != "CARL"}
+    assert report(hints, info, words, [None] * len(words))["short_repaired"] == info.repaired
+    assert "short_repaired" not in report(plain, plain_info, words, [None] * len(words))
+
+
+def test_short_line_repair_abstains_on_a_repeated_word(tmp_path: Path) -> None:
+    words, lines = _short_scene([("CARL", ["yes", "yes"], "Yes!")])  # Carl says "yes, yes", the line has one
+    path = _srt(tmp_path / "ep.srt", lines)
+    hints, info = build_hints(path, words, short_repair=True)
+    assert info.repaired == []  # "yes" twice inside the window: nobody can tell which
+
+
+def _pinned(piece: Any, first: int, last: int, offset: float) -> Any:
+    from stt.subtitles import PinnedPiece
+
+    return PinnedPiece(piece, first, last, 0.0, 0.0, 1.0, [], offset)
+
+
+def _unit_scene() -> tuple[list[Word], list[Any], list[Any]]:
+    """Pieces long-short-long by hand (for shifts and owners the file pinning would not produce)."""
+    from stt.subtitles import Piece
+
+    words = [Word(10 + 0.4 * i, 10.3 + 0.4 * i, f"a{i}") for i in range(6)]
+    words += [Word(14.0, 14.3, "hey"), Word(14.4, 14.7, "you")]
+    words += [Word(16 + 0.4 * i, 16.3 + 0.4 * i, f"b{i}") for i in range(6)]
+    left = Piece("ANNA", " ".join(f"a{i}" for i in range(6)), 9.95, 12.35, [f"a{i}" for i in range(6)], opens_turn=True)
+    short = Piece("CARL", "hey you", 13.95, 14.75, ["hey", "you"], opens_turn=True)
+    right = Piece("BEN", " ".join(f"b{i}" for i in range(6)), 15.95, 18.35, [f"b{i}" for i in range(6)], opens_turn=True)
+    pinned = [_pinned(left, 0, 5, 0.0), _pinned(right, 8, 13, 0.0)]
+    return words, [left, short, right], pinned
+
+
+def test_short_line_repair_unit_rules() -> None:
+    from stt.subtitle_hints import repair_short_lines
+
+    words, pieces, pinned = _unit_scene()
+    hints = WordHints(persons={"ANNA": list(range(6)), "BEN": list(range(8, 14))})
+    assert len(repair_short_lines(pieces, pinned, words, hints)) == 1 and hints.persons["CARL"] == [6, 7]
+    # the neighbours disagree on the shift: the subtitles jump here, nothing is done
+    words, pieces, pinned = _unit_scene()
+    pinned[1].offset = 0.5
+    hints = WordHints(persons={"ANNA": list(range(6)), "BEN": list(range(8, 14))})
+    assert repair_short_lines(pieces, pinned, words, hints) == [] and "CARL" not in hints.persons
+    # another label already gives one of the words to someone else: never taken
+    words, pieces, pinned = _unit_scene()
+    hints = WordHints(persons={"ANNA": list(range(6)), "BEN": [7, *range(8, 14)]})
+    assert repair_short_lines(pieces, pinned, words, hints) == [] and hints.persons["BEN"][0] == 7
+    # another voice opens inside the words (a dash line pinned at "you"): never taken
+    from stt.subtitles import Piece
+
+    words, pieces, pinned = _unit_scene()
+    pinned.append(_pinned(Piece("", "you", 14.3, 14.8, ["you"], opens_turn=True), 7, 7, 0.0))
+    hints = WordHints(persons={"ANNA": list(range(6)), "BEN": list(range(8, 14))})
+    assert repair_short_lines(pieces, pinned, words, hints) == []
+    # on-screen caption words are no candidates
+    words, pieces, pinned = _unit_scene()
+    words[6] = Word(14.0, 14.3, "hey", source="ocr")
+    hints = WordHints(persons={"ANNA": list(range(6)), "BEN": list(range(8, 14))})
+    assert repair_short_lines(pieces, pinned, words, hints) == []
+    # a neighbour too far away, or none: nothing
+    words, pieces, pinned = _unit_scene()
+    assert repair_short_lines(pieces, pinned[:1], words, WordHints()) == []
+    # a long line is not "short"; a tribe label is not a person under the guard
+    words, pieces, pinned = _unit_scene()
+    pieces[1].person = "KALO"
+    assert repair_short_lines(pieces, pinned, words, WordHints(), nonpersons=frozenset({"kalo"})) == []
+
+
+def test_repaired_words_survive_smoothing(tmp_path: Path) -> None:
+    words, lines = _short_scene()
+    path = _srt(tmp_path / "ep.srt", lines)
+    hints, _ = build_hints(path, words, short_repair=True)
+    second = _index_of(words, "hey")[1]
+    own = ["A"] * len(words)
+    plan_states(words, own, hints, {"A"})
+    assert second in hints.fixed
+    smoothed = smooth_speakers([Word(w.start, w.end, w.text, speaker="A") for w in words], CueOptions())
+    assert restore_fixed(smoothed, hints.fixed)[second].speaker == hints.fixed[second]
+
+
+def test_short_hint_repair_setting_reaches_the_transcript_and_its_cache_key(monkeypatch, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    import stt.subtitles as subs
+
+    found = {"origin": "sidecar", "kind": "labels", "sha1": "abc", "labels": 80}
+    monkeypatch.setattr(subs, "find_subtitles", lambda media, out, cfg: found)
+    off = _episode_run(tmp_path, {"subtitles": {"enabled": True, "turn_bonus": 0.3}})
+    assert off.subtitle_key() == "labels:abc:0.3"  # unchanged without the option: no transcript is made again
+    on = _episode_run(tmp_path, {"subtitles": {"enabled": True, "turn_bonus": 0.3, "short_hint_repair": True}})
+    assert on.subtitle_key() == "labels:abc:0.3:short"
+    off.subtitle_stamp.parent.mkdir(parents=True, exist_ok=True)
+    off.subtitle_stamp.write_text(off.subtitle_key() + "\n")
+    done = off.out / "subs.en.json"
+    done.write_text("[]")
+    assert not off.needed("transcribe", [done]) and on.needed("transcribe", [done])  # toggling it assembles again
+    argv: list[str] = []
+    import stt.transcribe as transcribe
+
+    monkeypatch.setattr(transcribe, "main", lambda a: argv.extend(a))
+    monkeypatch.setattr(type(on), "_try_other_cuts", lambda self, assemble: None)
+    on.config.update({"modes": {"m": {"asr": "x"}}, "diarizer": "pyannote-community-1"})
+    on.args.mode, on.args.start, on.args.duration = "m", 0.0, None
+    on.transcribe()
+    assert "--short-hint-repair" in argv and argv[argv.index("--nonpersons") + 1] == "cast"

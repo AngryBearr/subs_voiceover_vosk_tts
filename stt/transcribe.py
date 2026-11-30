@@ -437,8 +437,12 @@ def _transcribe_steps(args: argparse.Namespace, media: Path, out: Path, logs: Pa
     hints_path = out / "subtitle_hints.json"
     if args.subtitles:
         from stt.subtitle_hints import build_hints
+        from stt.tribes import guard_names
 
-        word_hints, sub_info = build_hints(Path(args.subtitles), words, args.start)
+        cast = load_json(Path(args.cast)) if args.cast and Path(args.cast).exists() else None
+        word_hints, sub_info = build_hints(Path(args.subtitles), words, args.start,
+                                           nonpersons=guard_names(args.nonpersons, args.nonperson_extra, cast), cast=cast,
+                                           short_repair=args.short_hint_repair)
     elif hints_path.exists():
         hints_path.unlink()  # left over from a run with subtitles
     if args.word_speakers == "viterbi":
@@ -593,6 +597,10 @@ def main(argv: list[str] | None = None) -> None:
                              "(\"NAME:\") fix who speaks, \">>\" marks reward a speaker change there")
     parser.add_argument("--subtitle-turn-bonus", type=float, default=0.3,
                         help="Bonus for a speaker change where the subtitles open another voice (>> marks)")
+    parser.add_argument("--short-hint-repair", action="store_true",
+                        help="Find the words of short named subtitle lines again (stt.subtitle_hints.repair_short_lines)")
+    parser.add_argument("--cast", default=None,
+                        help="Season cast (stt.cast): its tribes are no persons in subtitle labels (--nonpersons)")
     parser.add_argument("--hotwords-file", default=None,
                         help="Names/terms for ASR biasing (e.g. hotwords.txt from stt.glossary)")
     parser.add_argument("--fuse", default=None,
@@ -630,6 +638,9 @@ def main(argv: list[str] | None = None) -> None:
         choices=["all", "audio", "diarize", "asr", "fuse", "align", "ocr", "voice", "fill"],
         help="Recompute these cached stages (bare --force: all)",
     )
+    from stt.tribes import add_guard_args
+
+    add_guard_args(parser)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
     transcribe(args)

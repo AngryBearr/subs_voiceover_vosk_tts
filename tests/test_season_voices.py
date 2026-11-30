@@ -786,3 +786,98 @@ def test_guests_default_is_everywhere_and_reaches_the_cli(season: list[Path], mo
     sv.main([str(root)])
     sv.main([str(root), "--guests", "home"])
     assert seen == ["everywhere", "home"]
+
+
+# ---------------------------------------------------------------- tribes and groups are nobody (M5A, S50 "Kalo")
+TRIBE_CAST = {"cast": [
+    {"name": "Alice Smith", "aliases": ["Ali"], "gender": "female", "role": "Contestant; Kalo tribe"},
+    {"name": "Bob Jones", "aliases": [], "gender": "male", "role": "Contestant; Vatu tribe"},
+    {"name": "Jeff Probst", "aliases": ["Jeff"], "gender": "male", "role": "Host"},
+]}
+
+
+@pytest.fixture()
+def kalo_season(tmp_path: Path) -> list[Path]:
+    """The season fixture plus e4, where a chorus (true voice C, 25 words) was named "Kalo" from its "KALO:" label."""
+    root = tmp_path / "work"
+    e1 = make_episode(root, "e1", [("X", "A", 12), ("X", "B", 8), ("X", "A", 10), ("Y", "B", 12), ("Z", "C", 15)],
+                      {"X": "Alice Smith", "Y": "Bob Jones", "Z": None}, seed=1)
+    e2 = make_episode(root, "e2", [("P", "A", 40), ("Q", "B", 40), ("P", "A", 20)], {"P": "Alice Smith", "Q": "Bob Jones"}, seed=2)
+    e4 = make_episode(root, "e4", [("P", "A", 30), ("K", "C", 25), ("Q", "B", 30)],
+                      {"P": "Alice Smith", "K": "Kalo", "Q": "Bob Jones"}, seed=4)
+    return [e1, e2, e4]
+
+
+def _kalo_hints(monkeypatch: pytest.MonkeyPatch) -> None:
+    hints = WordHints(persons={"KALO": list(range(30, 55)), "ALI": [0, 1, 2]})
+    monkeypatch.setattr(sv, "subtitle_hints",
+                        lambda episode, **options: copy_hints(hints) if episode.folder.name == "e4" else None)
+
+
+def copy_hints(hints: WordHints) -> WordHints:
+    return WordHints(persons={k: list(v) for k, v in hints.persons.items()}, turns=set(hints.turns))
+
+
+def test_tribe_gets_a_season_voice_only_without_the_guard(kalo_season: list[Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt.tribes import nonperson_names
+
+    _kalo_hints(monkeypatch)
+    legacy = sv.build_voices(kalo_season, MODEL, 20, cast=TRIBE_CAST)
+    assert "Kalo" in legacy.names  # the S50 bug: a tribe's chorus became a person of the season
+    guarded = sv.build_voices(kalo_season, MODEL, 20, cast=TRIBE_CAST, nonpersons=nonperson_names(TRIBE_CAST))
+    assert "Kalo" not in guarded.names and set(guarded.names) == {"Alice Smith", "Bob Jones"}
+    assert guarded.fingerprint != legacy.fingerprint  # the saved voices are built again with the guard
+    assert sv.fingerprint(kalo_season, MODEL, 20, TRIBE_CAST) == legacy.fingerprint  # no guard: the old fingerprint
+
+
+def test_tribe_gets_no_state_and_its_card_no_name(kalo_season: list[Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt.tribes import nonperson_names
+
+    _kalo_hints(monkeypatch)
+    names = nonperson_names(TRIBE_CAST)
+    legacy = sv.build_voices(kalo_season, MODEL, 20, cast=TRIBE_CAST)
+    legacy.nonpersons = frozenset(names)  # voices made before the guard still hold Kalo: no state of it either
+    result = sv.apply_episode(kalo_season[2], legacy, model=MODEL)
+    cards = load_json(kalo_season[2] / "speakers.json")
+    assert not any(c.get("name") == "Kalo" or "Kalo" in str(c.get("diarizer_label")) for c in cards)
+    chorus = next(c for c in cards if c.get("rejected_name") == "Kalo")
+    assert chorus["name"] is None and chorus["diarizer_label"] == "K"  # an unnamed voice, as the diarizer had it
+    assert result.report["not_persons"] == ["Kalo"]
+    assert all(w["text"] for w in load_json(kalo_season[2] / "words.json"))  # the words (text) are all still there
+    first = load_json(kalo_season[2] / "speakers.before_voices.json")
+    assert any(c.get("name") == "Kalo" for c in first)  # the saved first pass is not rewritten
+
+
+def test_manual_override_keeps_a_tribe_name(kalo_season: list[Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt.runner import save_json as save
+    from stt.tribes import nonperson_names
+
+    _kalo_hints(monkeypatch)
+    save(kalo_season[2] / "speakers.override.json", {"S02": {"name": "Kalo"}})  # a person says Kalo is a person
+    voices = sv.build_voices(kalo_season, MODEL, 20, cast=TRIBE_CAST, nonpersons=nonperson_names(TRIBE_CAST))
+    assert "Kalo" in voices.names
+
+
+def test_real_guest_outside_the_cast_stays_a_person(kalo_season: list[Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt.tribes import nonperson_names
+
+    cards = load_json(kalo_season[2] / "speakers.json")
+    next(c for c in cards if c["name"] == "Kalo")["name"] = "Dr. Joe"
+    save_json(kalo_season[2] / "speakers.json", cards)
+    voices = sv.build_voices(kalo_season, MODEL, 20, cast=TRIBE_CAST, nonpersons=nonperson_names(TRIBE_CAST))
+    assert "Dr. Joe" in voices.names
+
+
+def test_apply_season_passes_the_guard_and_the_repair_option(kalo_season: list[Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt.tribes import NonpersonGuard
+
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(sv, "subtitle_hints", lambda episode, **options: seen.append(options))
+    path = kalo_season[0].parent / "work.season_voices.npz"
+    save_json(path.with_name("work.cast.json"), TRIBE_CAST)
+    monkeypatch.setattr(sv, "prepare_embeddings", lambda folders, model: None)
+    results = sv.apply_season(kalo_season, [kalo_season[2]], path, model=MODEL, min_words=20,
+                              nonperson_guard=NonpersonGuard(), short_hint_repair=True)
+    assert results["e4"].status == "applied"
+    assert seen and all(o.get("short_repair") and "kalo" in o.get("nonpersons", ()) for o in seen)
+    assert "Kalo" not in sv.SeasonVoices.load(path).names

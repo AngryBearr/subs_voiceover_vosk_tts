@@ -553,3 +553,15 @@ def test_only_folder_keeps_the_labels_next_to_the_video_out(tmp_path: Path, monk
     assert found is not None and found["kind"] == "labels"  # the sidecar's labels win over the folder's marks
     found = subs.find_subtitles(media, out / "only", {"folder": str(folder), "only_folder": True})
     assert found is not None and (found["kind"], found["origin"]) == ("turns", "season folder")
+
+
+def test_tribe_labels_name_nobody_only_with_the_guard() -> None:
+    from stt.subtitles import names_person
+    from stt.tribes import nonperson_names
+
+    cast = {"cast": [{"name": "Coach Wade", "role": "Contestant; Kalo tribe"}]}
+    names = nonperson_names(cast)
+    assert names_person("KALO") and names_person("KALO TRIBE")  # default: as before
+    assert not names_person("KALO", names, cast) and not names_person("KALO TRIBE", names, cast)
+    assert names_person("COACH", names, cast) and names_person("DR. JOE", names, cast) and names_person("BARRY", names, cast)
+    assert not names_person("ALL", names, cast)

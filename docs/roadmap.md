@@ -23,8 +23,9 @@ preview in `ui/line_preview.py`, and the 6-episode neighbor-pause scheduling aud
 
 - Use permanent `person_id`, not string names, as identity; reduce the remaining generic voices
   with Survivor `voice_bank.identities` / `stitch` (the user's existing priority, detailed below).
-- Never accept tribe names such as Kalo as people; use subtitle hints and context for emotional
-  speaker flips on lines shorter than 1.5 s.
+- Done 30.11 (M5A): tribe and group names such as Kalo are never people (`nonpersons`, on). Open (M5B):
+  the short-line subtitle repair (`subtitles.short_hint_repair`) is opt-in; S51 +3/905 and held-out S48
+  +2/2417 with no losses, S20 `>>` F1 unchanged; promote after a listening check.
 - Isolate Survivor assumptions into show profiles: subtitles-first, `source_lang`,
   `cast_scope: "show"`; no automatic identity merging for anime; preserve laughter/applause,
   support OP/ED skipping, and carry the work through to The Amazing Race.
@@ -39,7 +40,7 @@ unknown gender (S50 84: the tribe "Kalo" named as a person). Planned:
 - (a) voice identities across episodes for Survivor (`voice_bank.identities` / `stitch`, today on only for
   The Amazing Race), so a small unnamed voice gathers speech from several episodes and a mixed cluster splits
   into its voices; measured on S51 (SDH labels) before any default;
-- (b) a tribe name is never a speaker name ("Kalo");
+- (b) a tribe name is never a speaker name ("Kalo") — done 30.11 (`nonpersons`);
 - (c) subtitle labels as hints where they exist.
 
 ## Listening and reference follow-ups

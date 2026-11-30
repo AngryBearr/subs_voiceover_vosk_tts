@@ -17,6 +17,7 @@ import time
 import zipfile
 from bisect import bisect_right
 from collections import Counter
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -87,9 +88,17 @@ def clean_person(raw: str) -> str:
     return HOST if name in HOST_LABELS else name
 
 
-def names_person(person: str) -> bool:
-    """Whether a cleaned label names one person (not "MAN", "ALL", "WOMAN 2", ...)."""
-    return bool(person) and person not in GENERIC_LABELS and not _NOT_PERSON.search(person)
+def names_person(person: str, nonpersons: Collection[str] | None = None, cast: dict[str, Any] | None = None) -> bool:
+    """Whether a cleaned label names one person (not "MAN", "ALL", "WOMAN 2", ...). With ``nonpersons``
+    (``stt.tribes.nonperson_names``) a tribe or group label of the season ("KALO", "KALO TRIBE") names nobody either,
+    unless ``cast`` lists a person of that name (``stt.tribes.is_nonperson_name``)."""
+    if not person or person in GENERIC_LABELS or _NOT_PERSON.search(person):
+        return False
+    if nonpersons is None:
+        return True
+    from stt.tribes import is_nonperson_name
+
+    return not is_nonperson_name(person, cast=cast, nonpersons=nonpersons)
 
 
 def parse_cues(path: Path) -> list[tuple[float, float, list[str]]]:
@@ -306,8 +315,10 @@ def pin_pieces(pieces: Sequence[Piece], words: Sequence[Any]) -> tuple[list[Pinn
     return pinned, middle[len(middle) // 2] if middle else 0.0
 
 
-def labelled(pinned: Sequence[PinnedPiece]) -> list[PinnedPiece]:
-    return [p for p in pinned if names_person(p.piece.person)]
+def labelled(pinned: Sequence[PinnedPiece], nonpersons: Collection[str] | None = None,
+             cast: dict[str, Any] | None = None) -> list[PinnedPiece]:
+    """The pinned pieces whose label names a person (``names_person``)."""
+    return [p for p in pinned if names_person(p.piece.person, nonpersons, cast)]
 
 
 def turn_starts(pinned: Sequence[PinnedPiece]) -> list[int]:

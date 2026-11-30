@@ -432,3 +432,16 @@ def test_reason_text_mentions_a_failed_stitch() -> None:
     text = voice_bank.reason_text({"episodes": 2, "stretches": 3, "other_voices": 3, "stitched_failed": 1})
     assert "склейка коротких кусков тоже не прошла" in text
     assert "склейка" not in voice_bank.reason_text({"episodes": 2, "stretches": 3, "other_voices": 3})
+
+
+def test_no_print_of_a_tribe_name_unless_a_person_named_it(tmp_path: Path) -> None:
+    from stt.tribes import nonperson_names
+
+    cast = {"cast": [{"name": "Coach Wade", "role": "Contestant; Kalo tribe"}]}
+    card = {"id": "S18", "name": "Kalo", "name_source": "subtitles", "embedding": [1.0, 0.0], "speech_s": 30.0, "cues": 37}
+    guest = {"id": "S04", "name": "Barry", "name_source": "subtitles", "embedding": [0.0, 1.0], "speech_s": 30.0, "cues": 5}
+    bank = VoiceBank(tmp_path / "v.json")
+    assert bank.add_episode("E04", [card, guest], []) == 2  # no guard: as before
+    assert bank.add_episode("E04", [card, guest], [], nonpersons=nonperson_names(cast), cast=cast) == 1
+    assert [p["name"] for p in bank.prints] == ["Barry"]
+    assert bank.add_episode("E04", [card], [], nonpersons=nonperson_names(cast), cast=cast, keep={"S18"}) == 1

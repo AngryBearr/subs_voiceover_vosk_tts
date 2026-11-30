@@ -11,6 +11,10 @@ the results back into `speakers.json` and `subs.en.json` (`gender`, `speaker_nam
 With ``--voice-bank`` the season voice bank (``stt.voice_bank``) adds voice matches with the
 other episodes as evidence, names clusters the LLM left unnamed when the match is strong, and
 takes this episode's named clusters as new prints.
+
+A name that is nobody (a tribe or a group: "Kalo", "Singing chorus"; ``stt.tribes.is_nonperson_name``, ``--nonpersons``)
+is taken off the card whoever gave it (subtitles, the LLM, the voice bank); only a name set in ``speakers.override.json``
+stays.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import json
 import logging
 import re
 import sys
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -144,16 +149,21 @@ def russian_names(folder: Path) -> dict[str, str]:
 
 
 def apply_subtitle_names(speakers: list[dict[str, Any]], cast: dict[str, Any] | None = None,
-                         ru_names: dict[str, str] | None = None) -> None:
+                         ru_names: dict[str, str] | None = None, nonpersons: Collection[str] | None = None) -> None:
     """A speaker whose lines the subtitles mostly name ("SANDRA:", ``subtitle_person`` from stt.transcribe) gets that name
     when the LLM left it open; with the season ``cast`` a first name, nickname or initials ("B.B") become the cast
     member's name. No LLM call: the card's own name, a voice-bank name or an override win. The Russian label becomes
     the name's glossary spelling (``ru_names``, see ``russian_names``); without one it is dropped, so the English name
-    shows instead of the LLM's description of an unnamed voice (S01E01: Sean Kenniff shown as «Мастер костра»)."""
+    shows instead of the LLM's description of an unnamed voice (S01E01: Sean Kenniff shown as «Мастер костра»).
+    With ``nonpersons`` a label of a tribe or a group ("KALO", ``stt.tribes``) names nobody."""
     from stt.cast import member_for_label
+    from stt.tribes import is_nonperson_name
 
     for speaker in speakers:
         person = speaker.get("subtitle_person")
+        if person and nonpersons is not None and is_nonperson_name(person, cast=cast, nonpersons=nonpersons):
+            log.info("subtitles: %s is labelled %s, a tribe or group: no name", speaker["id"], person)
+            continue
         if person and not speaker.get("name"):
             member = member_for_label(person, cast) if cast else None
             name = member["name"] if member else person.title()
@@ -161,6 +171,35 @@ def apply_subtitle_names(speakers: list[dict[str, Any]], cast: dict[str, Any] | 
             label_ru = known.get(name.lower()) or known.get(person.lower()) or known.get(name.split()[0].lower())
             speaker.update({"name": name, "name_source": "subtitles", "label_ru": label_ru,
                             "name_evidence": f"the subtitles name this voice: {person}"})
+
+
+def reject_nonperson_names(speakers: list[dict[str, Any]], cast: dict[str, Any] | None,
+                           nonpersons: Collection[str] | None, protected: frozenset[str] = frozenset()) -> list[str]:
+    """Take a name that is nobody ("Kalo", a tribe of the season; "Singing chorus") off every card but those a person
+    named (``protected``: ``speakers.override.json``): the card stays as an unnamed voice and keeps the name as
+    ``rejected_name``; no voice-bank print or season voice is made of it. Voice-bank matches of such names are dropped.
+    Returns notes for the log."""
+    from stt.tribes import is_nonperson_name
+
+    if nonpersons is None:
+        return []
+    notes = []
+    for speaker in speakers:
+        if speaker.get("voice_bank"):
+            speaker["voice_bank"] = [m for m in speaker["voice_bank"]
+                                     if not is_nonperson_name(m.get("name"), cast=cast, nonpersons=nonpersons)]
+            if not speaker["voice_bank"]:
+                speaker.pop("voice_bank")
+        name = speaker.get("name")
+        if not name or speaker["id"] in protected or not is_nonperson_name(name, cast=cast, nonpersons=nonpersons):
+            continue
+        source = speaker.get("name_source")
+        speaker.update(name=None, name_source=None, rejected_name=name,
+                       name_evidence=f"'{name}' ({source or 'llm'}) names a tribe or a group, not a person")
+        if source in ("subtitles", "voice_bank", "same_as"):  # the Russian label was that name's spelling
+            speaker["label_ru"] = None
+        notes.append(f"{speaker['id']} {name}: a tribe or a group, not a person; left unnamed")
+    return notes
 
 
 HOST_ROLE = re.compile(r"\b(host|narrator)\b", re.I)
@@ -258,14 +297,18 @@ def update_records(records: list[dict[str, Any]], speakers: list[dict[str, Any]]
 def name_speakers(
     folder: Path, model: str, *, use_llm: bool = True, reasoning: str | None = None, glossary: str = "",
     bank_path: Path | None = None, cast_path: Path | None = None, saved_llm: bool = False,
-    identities: bool = True,
+    identities: bool = True, nonperson_guard: Any = None,
 ) -> list[dict[str, Any]]:
+    """Name the speakers of ``folder`` (see the module doc). ``nonperson_guard``: ``stt.tribes.NonpersonGuard`` (None: no
+    guard, names are taken as given)."""
     speakers_path, subs_path = folder / "speakers.json", folder / "subs.en.json"
     speakers, records = load_json(speakers_path), load_json(subs_path)
     bank = voice_bank.VoiceBank.load(bank_path) if bank_path else None
+    cast = load_json(cast_path) if cast_path and cast_path.exists() else None
+    nonpersons = nonperson_guard.names(cast) if nonperson_guard is not None else None
     if bank is not None:
         voice_bank.attach_matches(speakers, bank, folder.name)
-    cast = load_json(cast_path) if cast_path and cast_path.exists() else None
+        reject_nonperson_names(speakers, cast, nonpersons)  # the LLM is not shown a tribe as a voice match
     saved_path = folder / "speakers.llm.json"
     if saved_llm and saved_path.exists():  # apply the earlier answer again, no request
         apply_cards(speakers, load_json(saved_path).get("cards", []))
@@ -286,7 +329,9 @@ def name_speakers(
     override_path = folder / "speakers.override.json"
     overrides = load_json(override_path) if override_path.exists() else {}
     protected = frozenset(i for i, o in overrides.items() if "name" in o)  # a person's name is never replaced
-    apply_subtitle_names(speakers, cast, russian_names(folder))
+    for note in reject_nonperson_names(speakers, cast, nonpersons, protected):  # the LLM's names and bank matches
+        log.info("names: %s", note)
+    apply_subtitle_names(speakers, cast, russian_names(folder), nonpersons)
     if bank is not None:
         for note in voice_bank.resolve(speakers):
             log.info("voice bank: %s", note)
@@ -299,11 +344,13 @@ def name_speakers(
         for note in check_speakers(speakers, cast):
             log.info("cast: %s", note)
     apply_overrides(speakers, overrides)
+    for note in reject_nonperson_names(speakers, cast, nonpersons, protected):  # e.g. copied along ``same_as``
+        log.info("names: %s", note)
     if bank is not None and identities:  # voices without a name: season identities (V01, ...)
         for note in voice_bank.resolve_identities(speakers, bank, folder.name, records):
             log.info("voice bank: %s", note)
     if bank is not None:
-        added = bank.add_episode(folder.name, speakers, records)
+        added = bank.add_episode(folder.name, speakers, records, nonpersons=nonpersons, cast=cast, keep=protected)
         bank.save()
         log.info("voice bank: %d prints from this episode, %d in %s", added, len(bank.prints), bank.path)
     update_records(records, speakers)
@@ -336,13 +383,17 @@ def main(argv: list[str] | None = None) -> None:
         choices=["default", "off", "minimal", "low", "medium", "high"],
         help="Reasoning effort; 'off' disables it (some providers ignore effort and think until the token limit)",
     )
+    from stt.tribes import NonpersonGuard, add_guard_args
+
+    add_guard_args(parser)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
     reasoning = None if args.reasoning == "default" else args.reasoning
     glossary = Path(args.glossary).read_text(encoding="utf-8") if args.glossary else ""
     name_speakers(Path(args.folder), args.model, use_llm=not args.no_llm, reasoning=reasoning, glossary=glossary,
                   bank_path=args.voice_bank, cast_path=args.cast, saved_llm=args.saved_llm,
-                  identities=not args.no_identities)
+                  identities=not args.no_identities,
+                  nonperson_guard=NonpersonGuard.from_args(args.nonpersons, args.nonperson_extra))
 
 
 if __name__ == "__main__":

@@ -61,3 +61,59 @@ def test_bias_moves_a_close_call() -> None:
     params = RelabelParams(switch_penalty=0.3)
     assert _viterbi(words, [None] * 4, emb, {"A": a, "B": b}, params) == ["A"] * 4
     assert _viterbi(words, [None] * 4, emb, {"A": a, "B": b}, params, bias={"A": np.full(4, -0.1)}) == ["B"] * 4
+
+
+# ---------------------------------------------------------------- non-person guard (M5A: "KALO:" chorus in S50E04)
+from stt.tribes import NonpersonGuard, cast_person, guard_names, is_nonperson_name, nonperson_names  # noqa: E402
+
+S50 = {"cast": [
+    {"name": "Jeff Probst", "aliases": ["Jeff"], "role": "Host"},
+    {"name": "Jenna Lewis-Dougherty", "aliases": ["Jenna"], "role": "Contestant; Cila tribe; voted out in episode 1"},
+    {"name": "Coach Wade", "aliases": ["Coach"], "role": "Contestant; Kalo and Manulevu tribes"},
+    {"name": "Kyle Fraser", "aliases": ["Kyle"], "role": "Contestant; Vatu tribe"},
+]}
+
+
+def test_season_tribes_and_group_words_are_nobody() -> None:
+    names = nonperson_names(S50)
+    assert {"kalo", "kalo tribe", "cila", "vatu", "manulevu", "chorus", "all", "crowd"} <= names
+    for label in ("KALO", "Kalo", "KALO TRIBE", "Kalo tribe members", "KALO & VATU", "Kalo and Cila", "SINGING CHORUS",
+                  "ALL", "EVERYONE", "CROWD", "TRIBE", "Tribal Council", "MAN ON TV"):
+        assert is_nonperson_name(label, cast=S50, nonpersons=names), label
+
+
+def test_real_people_are_never_nobody() -> None:
+    names = nonperson_names(S50)
+    # out-of-cast real people (the show doctor, guests, archival speakers), cast members and the host label
+    for name in ("Dr. Joe", "Barry", "Claudia", "Jim Kenniff", "Kalo Smith", "Jenna", "Coach", "Jeff Probst", "_HOST"):
+        assert not is_nonperson_name(name, cast=S50, nonpersons=names), name
+    assert not is_nonperson_name("Hello, Kalo", cast=S50, nonpersons=names)  # dialogue is no label of a group
+    assert not is_nonperson_name("", cast=S50) and not is_nonperson_name(None, cast=S50)
+
+
+def test_a_cast_member_wins_over_a_tribe_of_the_same_spelling() -> None:
+    cast = {"cast": [*S50["cast"], {"name": "Kalo Brown", "aliases": [], "role": "Contestant; Vatu tribe"}]}
+    assert cast_person("KALO", cast)["name"] == "Kalo Brown"
+    assert not is_nonperson_name("KALO", cast=cast)  # a person in the cast, not the tribe
+    assert is_nonperson_name("KALO TRIBE", cast=cast)  # the tribe card still names nobody
+    assert cast_person("Kalo Tribe", cast) is None  # only one-word names match a word of a cast name
+
+
+def test_bare_tribe_needs_the_cast_but_a_tribe_card_does_not() -> None:
+    assert not is_nonperson_name("KALO")  # without a cast nobody knows Kalo is a tribe
+    assert is_nonperson_name("KALO TRIBE") and is_nonperson_name("SINGING CHORUS")
+    assert not is_nonperson_name("KALO", cast=S50, nonpersons=nonperson_names(S50, tribes=False))  # other shows
+    assert is_nonperson_name("Pit Crew", nonpersons=nonperson_names(None, ["pit crew"]))  # a show's own words
+
+
+def test_guard_settings_from_config_and_command_line() -> None:
+    assert NonpersonGuard.from_config({}) == NonpersonGuard()  # on by default
+    assert NonpersonGuard.from_config({"nonpersons": {"enabled": False}}) is None
+    guard = NonpersonGuard.from_config({"nonpersons": {"tribes": False, "extra": ["Pit Crew"]}})
+    assert guard == NonpersonGuard(tribes=False, extra=("Pit Crew",))
+    assert guard.argv() == ["--nonpersons", "generic", "--nonperson-extra", "Pit Crew"]
+    assert NonpersonGuard.from_args("generic", "Pit Crew") == guard
+    assert NonpersonGuard.from_args("off", None) is None
+    assert NonpersonGuard().argv() == ["--nonpersons", "cast"]
+    assert "kalo" in (guard_names("cast", None, S50) or set()) and "kalo" not in (guard_names("generic", None, S50) or {"kalo"})
+    assert guard_names("off", None, S50) is None

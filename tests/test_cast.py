@@ -193,3 +193,79 @@ def test_first_name_and_initial_find_one_of_two_namesakes() -> None:
     assert member_for_label("JEFF V.", cast)["name"] == "Jeff Varner"  # S02 subtitles tell the two Jeffs apart so
     assert member_for_label("JEFF P", cast)["name"] == "Jeff Probst"
     assert member_for_label("JEFF", cast) is None and member_for_label("KEL G.", cast)["name"] == "Kel Gleason"
+
+
+# ---------------------------------------------------------------- tribes and groups are no speaker names (M5A)
+TRIBAL: dict[str, Any] = {"cast": [
+    {"name": "Jeff Probst", "aliases": ["Jeff"], "gender": "male", "role": "Host"},
+    {"name": "Coach Wade", "aliases": ["Coach"], "gender": "male", "role": "Contestant; Kalo tribe"},
+    {"name": "Kyle Fraser", "aliases": ["Kyle"], "gender": "male", "role": "Contestant; Vatu tribe"},
+]}
+
+
+def test_subtitle_label_of_a_tribe_names_nobody() -> None:
+    from stt.speakers import apply_subtitle_names
+    from stt.tribes import nonperson_names
+
+    speakers = [{"id": "S28", "name": None, "subtitle_person": "KALO", "cues": 4},
+                {"id": "S03", "name": None, "subtitle_person": "COACH", "cues": 9},
+                {"id": "S07", "name": None, "subtitle_person": "BARRY", "cues": 3}]
+    apply_subtitle_names(speakers, TRIBAL, {}, nonperson_names(TRIBAL))
+    assert [s["name"] for s in speakers] == [None, "Coach Wade", "Barry"]  # a real guest outside the cast stays
+    legacy = [{"id": "S28", "name": None, "subtitle_person": "KALO", "cues": 4}]
+    apply_subtitle_names(legacy, TRIBAL, {})
+    assert legacy[0]["name"] == "Kalo"  # without the guard: as before
+
+
+def test_llm_and_bank_names_of_a_tribe_are_taken_but_a_manual_name_stays() -> None:
+    from stt.speakers import reject_nonperson_names
+    from stt.tribes import nonperson_names
+
+    speakers = [
+        {"id": "S28", "name": "Kalo", "name_source": "llm", "label_ru": "Кало", "role": "contestant group / singing chorus",
+         "cues": 4, "voice_bank": [{"name": "Kalo", "score": 0.8}, {"name": "Coach Wade", "score": 0.7}]},
+        {"id": "S09", "name": "Singing chorus", "name_source": "llm", "cues": 2},
+        {"id": "S04", "name": "Dr. Joe", "name_source": "llm", "cues": 6},
+        {"id": "S05", "name": "Kalo", "name_source": "manual", "cues": 6},
+    ]
+    notes = reject_nonperson_names(speakers, TRIBAL, nonperson_names(TRIBAL), protected=frozenset({"S05"}))
+    assert [s["name"] for s in speakers] == [None, None, "Dr. Joe", "Kalo"]
+    assert speakers[0]["rejected_name"] == "Kalo" and speakers[0]["label_ru"] == "Кало"  # the LLM's own label stays
+    assert speakers[0]["voice_bank"] == [{"name": "Coach Wade", "score": 0.7}]
+    assert len(notes) == 2
+    assert reject_nonperson_names(speakers, TRIBAL, None) == []  # no guard: nothing happens
+
+
+def test_naming_with_the_guard_leaves_a_tribe_chorus_unnamed_and_out_of_the_bank(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    import json
+
+    from stt.speakers import name_speakers
+    from stt.tribes import NonpersonGuard
+    from stt.voice_bank import VoiceBank
+
+    folder = tmp_path / "S50E04"
+    folder.mkdir()
+    cards = [{"id": "S01", "diarizer_label": "A", "name": None, "gender": "male", "cues": 2, "speech_s": 30.0,
+              "embedding": [1.0, 0.0], "subtitle_person": "COACH"},
+             {"id": "S02", "diarizer_label": "B", "name": None, "gender": "unknown", "cues": 2, "speech_s": 30.0,
+              "embedding": [0.0, 1.0], "subtitle_person": "KALO"}]
+    records = [{"index": 1, "start": 0, "end": 2000, "duration": 2000, "speaker": "S01", "text": ["Hello, Kalo."]},
+               {"index": 2, "start": 3000, "end": 5000, "duration": 2000, "speaker": "S02", "text": ["I ain't worried about it"]}]
+    (folder / "speakers.json").write_text(json.dumps(cards), encoding="utf-8")
+    (folder / "subs.en.json").write_text(json.dumps(records), encoding="utf-8")
+    cast_path = tmp_path / "Season_50.cast.json"
+    cast_path.write_text(json.dumps(TRIBAL), encoding="utf-8")
+    bank_path = tmp_path / "Season_50.voices.json"
+    out = name_speakers(folder, "none", use_llm=False, cast_path=cast_path, bank_path=bank_path,
+                        nonperson_guard=NonpersonGuard())
+    assert [s["name"] for s in out] == ["Coach Wade", None]
+    prints = VoiceBank.load(bank_path).prints
+    assert [p["name"] for p in prints if p.get("name")] == ["Coach Wade"]  # no print of Kalo
+    assert out[1].get("identity") in (None, *(p.get("identity") for p in prints))  # at most an anonymous voice
+    saved = json.loads((folder / "subs.en.json").read_text(encoding="utf-8"))
+    assert saved[0]["text"] == ["Hello, Kalo."] and saved[1]["text"] == ["I ain't worried about it"]  # text untouched
+    # a person says it is a person: the manual override wins
+    (folder / "speakers.override.json").write_text(json.dumps({"S02": {"name": "Kalo"}}), encoding="utf-8")
+    out = name_speakers(folder, "none", use_llm=False, cast_path=cast_path, bank_path=bank_path,
+                        nonperson_guard=NonpersonGuard())
+    assert out[1]["name"] == "Kalo"
