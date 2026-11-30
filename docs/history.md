@@ -1219,3 +1219,34 @@ So that a new user only clones the branch, runs one script and then works in the
 - `subtitles.short_hint_repair` (off): a short named line gets its unique exact words between two agreeing long
   neighbours. S51E01-E05 760 -> 763/905, held-out S48 2067 -> 2069/2417, 0 losses; S20 `>>` F1 unchanged on
   E01/E05/E10/E14. Kept off until listening.
+
+## 1.12 Milestone 5: tribes are nobody, permanent person ids, show profiles
+
+Branch `feat/m5-identities-and-shows`. The audit of 30.11 (`output/exp_m5_20261130/m5_audit.md`) proposed four waves;
+its "M5C" (identity layer) was built as M5B and its "M5D" (show capability plumbing) as M5C below.
+
+- **M5A** (30.11, above): `nonpersons` guard and the opt-in `subtitles.short_hint_repair`. Replay on copies: S50
+  person Kalo 1 -> 0, E04 `P:KALO` 20 words -> 0, all 87 former Kalo lines go to named people; S51E01-E05 760 -> 763/905
+  and held-out S48 2067 -> 2069/2417 with the repair, 0 losses; S20 `>>` F1 unchanged on E01/E05/E10/E14.
+- **M5B** (30.11-1.12): the voice bank keeps a permanent `person_id` table (P001, ...) beside its prints; a v1 bank is
+  read as it is and gets the table in memory only. Naming V01 later, renames and cast aliases keep the id; two people of
+  one name stay apart; `merge_identities: false` never merges by spelling or voice. References, manual clips,
+  stand-ins, Russian samples and own-voice reuse look up `person_id`, then identity, then the name. CPU check on a copy
+  of the S51 bank (`output/exp_m5_20261130/verify_m5b.json`): 23 people, 193 prints, 22 of 22 references resolve to
+  the same clip as by name, the manual clip too; a second save is identical; the source files unchanged.
+- **M5C** (1.12): declarative show profiles in the existing `shows` overlay (`stt/shows.py`, `settings.show`):
+  `subtitles_first`, `source_lang`, `cast_scope`, `merge_identities`, `preserve_non_speech`, `skip_op_ed`, `cast_kind`,
+  `card_kind`, `core_roles` (`docs/stt_local.md`, Season voice bank). Missing keys keep Survivor's behaviour; the base
+  config and `--show none` are unchanged (the full test suite and the Survivor stamps stay as they were). New: The
+  Amazing Race team cards ("Rob & Brennan" -> two candidate members, by voice gender when the cast genders differ, never
+  one person), cast prompts for teams / anime / generic shows and for the whole show, the on-screen prompt without
+  Survivor phrasing, source-language plumbing (Whisper language, subtitle search and its cache, subtitle base `--lang`,
+  translation / proofreading / glossary prompts, an early stop for `cohere-transcribe` / fusion with `ja`), subtitles
+  as the transcript with an ASR fallback, non-speech events kept as original sound, OP/ED skipping on the absolute
+  timeline, show-prefixed folders and season files for videos that do not name their show, the unknown-show guard for
+  the Survivor archive, `core_roles` in the season voices, and own-voice samples before the stand-in pool for named
+  people, identities and person ids. An `anime` profile ships (Japanese, Whisper without fusion). 40 new tests
+  (`tests/test_multishow_profiles.py`), the whole suite passes on CPU.
+- **Not measured yet:** the folder `/media/angrybear/new_large_storage/The Amazing Race` is empty and `output/` has only
+  the 8.11 trial logs, so no real TAR replay (team cards, a whole season, the self-clone fallback) was possible; the
+  anime profile has no real episode either. Both wait for media.

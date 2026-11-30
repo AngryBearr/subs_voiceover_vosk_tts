@@ -26,9 +26,11 @@ preview in `ui/line_preview.py`, and the 6-episode neighbor-pause scheduling aud
 - Done 30.11 (M5A): tribe and group names such as Kalo are never people (`nonpersons`, on). Open (M5B):
   the short-line subtitle repair (`subtitles.short_hint_repair`) is opt-in; S51 +3/905 and held-out S48
   +2/2417 with no losses, S20 `>>` F1 unchanged; promote after a listening check.
-- Isolate Survivor assumptions into show profiles: subtitles-first, `source_lang`,
-  `cast_scope: "show"`; no automatic identity merging for anime; preserve laughter/applause,
-  support OP/ED skipping, and carry the work through to The Amazing Race.
+- Done 1.12 (M5B): permanent `person_id` in the voice bank (v1 read as is; S51 copy: 22/22 references resolve as
+  before). Done 1.12 (M5C): show profiles (`stt/shows.py`, `shows.<key>.settings.show`: subtitles-first,
+  `source_lang`, `cast_scope`, `merge_identities`, non-speech kept, OP/ED skipped, cast / card kind, core roles), the
+  `anime` profile, TAR team cards and cast prompt, own voices before stand-ins. Open: a real TAR replay (the TAR folder
+  is empty) and a first anime episode; then promote identities / stitch for Survivor after the S51 hidden-label check.
 
 ## Remaining generic voices (the user's existing priority; M5)
 
@@ -53,8 +55,10 @@ unknown gender (S50 84: the tribe "Kalo" named as a person). Planned:
 
 ## Other shows: The Amazing Race (M5)
 
-Not done (`docs/history.md`, proposal of 10.11 and trial of 8.11): the card parser for team cards, the generic
-cast prompt (step 4), the self-clone fallback, a whole season.
+Code done 1.12 (M5C, `docs/history.md`): the team-card parser, the generic cast prompt (`cast_kind: teams`), the
+own-voice fallback before stand-ins. Not done: a real replay and a whole season — `/media/angrybear/new_large_storage/
+The Amazing Race` is empty; copy the episodes there, run `stt.run --prepare` on S01, check the team-card hints in
+`speakers.json` and the own-voice share, then listen.
 
 ## Smaller open items
 

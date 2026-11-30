@@ -873,6 +873,35 @@ video's path contains the key's words (the same matching as `subtitles.imdb`; `-
 stand-in pool. A profile may also carry `paths` (e.g. `paths.finished` for the show): put it in
 `stt_config.local.json` under `shows.<key>.settings`.
 
+A profile's `settings.show` block (read by `stt/shows.py`, `ShowProfile`; checked at the start of `stt.run`, a wrong
+key stops the run with its name) says what the show needs beyond Survivor. Every key is optional and a config without
+`show` (Survivor, `--show none`) behaves exactly as before:
+
+| key | default | what it does |
+| --- | --- | --- |
+| `subtitles_first` | `false` | verified subtitles give the transcript's text and timing (`stt/subtitles_first.py`): the ASR still runs (speakers, genders), then `subs.en.json` is rebuilt from the subtitle cues, each with the speaker of the most overlapping ASR line; the ASR version stays in `subs.en.asr.json`. With fewer than 10 cues, times going backwards, or under 30% of the recognized speech covered, the ASR transcript stays (`subtitles_first.json` says why). |
+| `source_lang` | `"en"` | language of the speech: Whisper gets it (`stt.transcribe --language`, cache `asr.<model>.<lang>.json`), the subtitle search looks for that language (season folder, the video, next to it, a base built with `stt.subtitle_base --lang`; the archive and the online sources are English-only) and keeps it in its cache key, the glossary, translation and proofreading prompts name it (the payload field stays `en`). The fill pass is off for other languages (its checks are English). `cohere-transcribe`, `qwen3-asr-1.7b` and ASR fusion (`fuse`, English CTC aligner) stop the run at its start for a non-English language. |
+| `cast_scope` | `"season"` | `"show"`: one `<show>.cast.json` for every season (anime) instead of `<season>.cast.json`. |
+| `merge_identities` | `true` | the same switch as `voice_bank.merge_identities` (either may be set; they must agree). |
+| `preserve_non_speech` | `false` | "[laughter]", "(applause)", "♪ ... ♪" and lines marked `non_speech` are not voiced (`stt.dub --preserve-non-speech`, `skip_reason: "non_speech"`) and never become crowd shouts (`stt.crowd`); the original sound stays. |
+| `skip_op_ed` | `false` | `true` or `{"intervals": [[s, e], ...], "chapters": true, "markers": true}`: lines mostly inside the opening / ending (explicit intervals, chapters titled OP/ED/Opening/Ending from `source.json` or ffprobe, "[OP]"-style subtitle marks) are not voiced (`stt.dub --op-ed`, `skip_reason: "op_ed"`). No time moves: every line keeps its absolute time on the video and in the subtitles. |
+| `cast_kind` | `"survivor"` | `teams` / `anime` / `generic`: the cast prompt (`stt.cast --cast-kind`: racing teams of two, characters not voice actors, main cast) and the on-screen prompt lose the Survivor phrasing; Survivor keeps its exact prompts. |
+| `card_kind` | `"single"` | `"team"`: a name card "Rob & Brennan" is two candidate members, never one person (`stt.onscreen.parse_team_card`); the speaker under it gets the member of its voice gender when the cast gives them different genders, else both as candidates (`stt.transcribe` / `stt.speakers --team-cards`). |
+| `core_roles` | `["contestant", "host"]` | role words of the cast members who are candidates in every episode (`season_voices.guests: home`). |
+
+The transcript's stamp carries `subtitles_first` / `source_lang` and the dubbing script's stamp
+(`.stages/dub.<engine>.policy`) the non-speech and OP/ED policies, so changing them redoes those stages; the defaults
+leave old stamps valid. Two shows whose videos share a name ("S01E01.mkv") never share a folder: a profile whose key
+is not in the video's file or folder name prefixes it (`anime.S01E01`, `anime.Season 1.glossary.json`), and the
+subtitle search keeps the show in its cache key. An unknown show (a `subtitles.imdb` map that names none in the path)
+never gets the Survivor archive. Profiles in `stt_config.json`: `amazing race` (`cast_kind: teams`, `card_kind: team`,
+`core_roles` with racers) and `anime` (Japanese, subtitles first, `cast_scope: show`, `merge_identities: false`,
+non-speech kept, OP/ED skipped, Whisper without fusion in both modes).
+
+Own voices (`voiceover.engines.f5.own_voice`) also serve people the season stand-in pool would voice: a named person,
+an identity (`V01`) or a `person_id` without a 5 s bank clip first gets an own-voice sample of their speech in the
+episode; the stand-in is the fallback when no sample can be made (The Amazing Race racers).
+
 `speakers.llm.json` and the naming are not touched. The stage touches the `speakers` mark of an episode it changed, so the
 stages after it (translation, dubbing, ...) run again and the earlier ones do not. If `corrections.json` or
 `speakers.override.json` exists, the stage warns: line numbers and speaker ids of the first pass no longer apply.
