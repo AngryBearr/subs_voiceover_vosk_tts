@@ -94,3 +94,56 @@ def test_set_line_and_reset(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="нет в серии"):
         se.set_line(folder, 2, speaker="Никто")
+
+
+def test_ass_line_moved_far_is_found_by_its_number_and_becomes_a_time_fix(tmp_path: Path) -> None:
+    folder = _episode(tmp_path)
+    path = se.export_ass(folder, folder / "ep.ass")
+    text = path.read_text(encoding="utf-8-sig")
+    assert "Время реплики можно сдвигать" in text and "Время и поле" not in text
+    # line 1 moved by 60 s (far beyond the 5 s guard of numbers without ids)
+    path.write_text(text.replace("0:00:01.00,0:00:03.00,Мужской,Джефф Пробст,0,0,0,#1,",
+                                 "0:01:01.00,0:01:03.50,Мужской,Джефф Пробст,0,0,0,#1,"), encoding="utf-8-sig")
+    found, warnings = se.changes(folder, se.read_edited(path))
+    assert warnings == [] and [(c.index, c.fix) for c in found] == [(1, {"start": 61000, "end": 63500})]
+    assert "время: 00:00:01,000–00:00:03,000 → 00:01:01,000–00:01:03,500" in found[0].what[0]
+    assert found[0].fit is not None and found[0].fit.seconds == 3.0  # 2.5 s line + its 0.5 s extension
+    se.apply(folder, found)
+    line = next(ln for ln in se.current_lines(folder) if ln.index == 1)
+    assert (line.start, line.end, line.window_ms) == (61000, 63500, 3000)
+    # exported again and read back: nothing changes (ASS keeps hundredths)
+    assert se.changes(folder, se.read_edited(se.export_ass(folder, folder / "again.ass"))) == ([], [])
+    # moved back to the translation's time (within ASS rounding): the time fix goes
+    back = se.Edited(1004, 2996, "Привет всем.", None, None, False, 1, explicit_number=True)
+    found, _ = se.changes(folder, [back])
+    assert [(c.index, c.fix) for c in found] == [(1, {})]
+    se.apply(folder, found)
+    assert "1" not in json.loads((folder / "corrections.json").read_text())
+
+
+def test_srt_number_without_id_keeps_the_5_s_guard(tmp_path: Path) -> None:
+    folder = _episode(tmp_path)
+    far = se.read_srt("1\n00:01:01,000 --> 00:01:03,000\n[Джефф Пробст] Привет всем.\n")
+    assert far[0].explicit_number is False
+    assert se.changes(folder, far)[0] == []  # number 1, but 60 s away: not line 1
+    near = se.read_srt("1\n00:00:01,300 --> 00:00:03,200\n[Джефф Пробст] Привет всем.\n")
+    found, _ = se.changes(folder, near)
+    assert [(c.index, c.fix) for c in found] == [(1, {"start": 1300, "end": 3200})]
+    assert se.changes(folder, se.read_srt("1\n00:00:01,005 --> 00:00:02,995\n[Джефф Пробст] Привет всем.\n"))[0] == []
+
+
+def test_set_line_with_time_and_validation(tmp_path: Path) -> None:
+    import pytest
+
+    folder = _episode(tmp_path)
+    found = se.set_line(folder, 2, start=4200, end=5600)
+    assert json.loads((folder / "corrections.json").read_text()) == {"2": {"start": 4200, "end": 5600}}
+    assert "время" in found[0].what[0] and found[0].fit is not None and found[0].fit.seconds == 1.6
+    se.set_line(folder, 2, text="Я тут.", end=5800)  # one edge kept, the other moved again; text too
+    assert json.loads((folder / "corrections.json").read_text()) == {"2": {"text": "Я тут.", "start": 4200,
+                                                                           "end": 5800}}
+    se.set_line(folder, 2, start=4000, end=5000)
+    assert json.loads((folder / "corrections.json").read_text()) == {"2": {"text": "Я тут."}}
+    for start, end in ((5000, 5000), (-1, 900), (6000, 5000)):
+        with pytest.raises(ValueError, match="начало < конец"):
+            se.set_line(folder, 2, start=start, end=end)

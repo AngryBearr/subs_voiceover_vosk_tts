@@ -67,3 +67,29 @@ def test_no_gender_flag_when_the_line_sounds_like_its_speaker() -> None:
     items = suspects(records, SPEAKERS, audio, rate, lambda seg: (0.99, 0.01),
                      lambda seg, r: np.array([1.0, 0.0, 0.0]))
     assert items == []  # the host's shout "heard female" while it clearly is his voice
+
+
+def test_corrections_move_a_line_in_time() -> None:
+    records = [{**_rec(1, 1, 3, "S01", "male"), "duration": 2000, "window_ms": 2500},
+               {**_rec(2, 4, 5, "S01", "male"), "duration": 1000}]
+    records, _ = apply_corrections(records, {"1": {"start": 61000, "end": 64000}, "2": {"end": 5600}}, SPEAKERS)
+    second, first = records  # line 1 now starts after line 2
+    # duration follows in ms; the window keeps its 500 ms extension past the end
+    assert (first["start"], first["end"], first["duration"], first["window_ms"]) == (61000, 64000, 3000, 3500)
+    assert (second["start"], second["end"], second["duration"]) == (4000, 5600, 1600) and "window_ms" not in second
+
+
+@pytest.mark.parametrize("fix", [{"start": 3000, "end": 3000}, {"start": -5, "end": 900}, {"end": 500},
+                                 {"start": 1000.5}, {"start": "1000"}])
+def test_corrections_reject_bad_times(fix: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="line 1"):
+        apply_corrections([_rec(1, 1, 3, "S01", "male")], {"1": fix}, SPEAKERS)
+
+
+def test_a_line_moved_past_its_neighbour_takes_its_place() -> None:
+    records = [_rec(1, 1, 2, "S01", "male"), _rec(2, 3, 4, "S01", "male"), _rec(3, 5, 6, "S01", "male")]
+    records, _ = apply_corrections(records, {"1": {"start": 4500, "end": 4900}}, SPEAKERS)
+    assert [r["index"] for r in records] == [2, 1, 3]
+    unmoved, _ = apply_corrections([_rec(2, 3, 4, "S01", "male"), _rec(1, 1, 2, "S01", "male")],
+                                   {"1": {"text": "Да."}}, SPEAKERS)
+    assert [r["index"] for r in unmoved] == [2, 1]  # no time fix: the order stays as it was

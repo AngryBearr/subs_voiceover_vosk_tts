@@ -22,8 +22,8 @@ fix. Writes:
   the original video.
 
 ``corrections.json`` (``{"123": {"gender": "female"}, "130": {"speaker": "Julie McGee"},
-"140": {"text": "..."}, "141": {"skip": true}}``) is applied by ``stt.dub``; ``stt.run`` redoes the
-dubbing script and the voice-over when the file is newer than the last dub.
+"140": {"text": "..."}, "141": {"skip": true}, "142": {"start": 61000, "end": 63500}}``, times in ms) is
+applied by ``stt.dub``; ``stt.run`` redoes the dubbing script and the voice-over when the file is newer than the last dub.
 
     subs_env/bin/python -m stt.review output/stt/<episode>
 """
@@ -182,11 +182,13 @@ def review(folder: Path, device: str = "cuda") -> list[dict[str, Any]]:
 
 def apply_corrections(records: list[dict[str, Any]], corrections: dict[str, dict[str, Any]],
                       speakers: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], set[int]]:
-    """Apply ``corrections.json`` to translated lines: (corrected records, line numbers to skip)."""
+    """Apply ``corrections.json`` to translated lines: (corrected records, line numbers to skip). Lines given a new
+    time (``start`` / ``end`` in ms) are put in order of their start."""
     from stt.voice_bank import same_person
 
     by_index = {r["index"]: r for r in records}
     skip: set[int] = set()
+    moved = False
     for key, fix in corrections.items():
         index = int(key)
         record = by_index.get(index)
@@ -214,7 +216,36 @@ def apply_corrections(records: list[dict[str, Any]], corrections: dict[str, dict
             record["gender_changed"] = card.get("gender") in ("male", "female") and record["gender"] != card["gender"]
         if "text" in fix:
             record["text"] = fix["text"] if isinstance(fix["text"], list) else [str(fix["text"])]
+        if "start" in fix or "end" in fix:
+            retime(record, fix.get("start"), fix.get("end"), key)
+            moved = True
+    if moved:  # a line moved past its neighbour takes its place in time (the voice-over expects lines in order)
+        records = sorted(records, key=lambda r: (r["start"], r["index"]))
     return records, skip
+
+
+def _ms(value: Any, what: str, key: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != int(value):
+        raise ValueError(f"corrections.json line {key}: {what} must be whole milliseconds, got {value!r}")
+    return int(value)
+
+
+def retime(record: dict[str, Any], start: Any = None, end: Any = None, key: str = "?") -> None:
+    """Move a line to ``start`` / ``end`` (ms; ``None`` keeps that edge): ``duration`` (ms) follows, and
+    ``window_ms`` (the time the voice may take, past the end up to the next line) keeps its extension past the end,
+    never shorter than the line itself."""
+    new_start = record["start"] if start is None else _ms(start, "start", key)
+    new_end = record["end"] if end is None else _ms(end, "end", key)
+    if new_start < 0 or new_end <= new_start:
+        raise ValueError(f"corrections.json line {key}: time must be 0 <= start < end, got {new_start}-{new_end}")
+    old_span = int(record["end"]) - int(record["start"])
+    new_span = new_end - new_start
+    if "window_ms" in record:
+        extension = max(0, int(record.get("window_ms") or old_span) - old_span)
+        record["window_ms"] = new_span + extension
+    record.update(start=new_start, end=new_end)
+    if "duration" in record:
+        record["duration"] = new_span
 
 
 def main(argv: list[str] | None = None) -> int:

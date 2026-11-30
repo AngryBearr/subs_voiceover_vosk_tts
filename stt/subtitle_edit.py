@@ -1,4 +1,4 @@
-"""Edit an episode's Russian lines (text, speaker, gender, not voiced) outside or inside the UI.
+"""Edit an episode's Russian lines (text, speaker, gender, not voiced, time) outside or inside the UI.
 
 The lines are ``subs.ru.json`` with ``corrections.json`` applied (``stt.review.apply_corrections``).
 An edit is saved as a correction (``corrections.json``, keyed by the line numbers of
@@ -11,7 +11,9 @@ as the style "Мужской" / "Женский", "Не озвучивать" fo
 "Effect"; ``--review``: only the lines of ``review.json`` with what was heard as a hidden
 ``{...}`` note) or as SRT ("[Speaker] text"); ``import`` reads the edited file back, matches its
 lines by number or start time, and turns the differences into corrections. A stress mark typed
-as ``+`` before the vowel ("зам+ок") is kept by the engines.
+as ``+`` before the vowel ("зам+ок") is kept by the engines. A line's start and end may be moved
+(``{"start": ms, "end": ms}``): an ASS line keeps its number in "Effect", so it is found however far
+it moved; a pure time shift is voiced again without any synthesis (the earlier takes are reused).
 
     subs_env/bin/python -m stt.subtitle_edit export output/stt/<episode> [--review] [--srt]
     subs_env/bin/python -m stt.subtitle_edit import output/stt/<episode> edited.ass [--dry-run]
@@ -37,6 +39,8 @@ log = logging.getLogger("stt.subtitle_edit")
 STYLE_MALE, STYLE_FEMALE, STYLE_SKIP = "Мужской", "Женский", "Не озвучивать"
 STYLE_GENDER = {STYLE_MALE: "male", STYLE_FEMALE: "female"}
 MATCH_MS = 500  # an edited line belongs to the line starting this close
+NUMBER_MS = 5000  # a line number of a file without explicit ids (SRT) counts only this close to the line's start
+TIME_TOLERANCE_MS = 10  # ASS keeps hundredths of a second: a difference this small is rounding, not an edit
 _NOTE_RE = re.compile(r"\{[^}]*\}")
 _SPEAKER_RE = re.compile(r"^\s*\[([^\]]+)\]\s*")
 _SRT_TIME = re.compile(r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)")
@@ -70,6 +74,7 @@ class Edited:
     skip: bool = False
     number: int | None = None
     marks_skip: bool = True  # the file can say "not voiced" (ASS style); SRT cannot: a line stays as it was
+    explicit_number: bool = False  # the number is the line's id (ASS "Effect" #N), not a position renumbered
 
 
 @dataclass
@@ -195,7 +200,8 @@ def export_ass(folder: Path, path: Path, *, review: bool = False) -> Path:
         "[Script Info]",
         f"; {folder.name}: русские реплики для правки (stt.subtitle_edit)",
         "; Говорящий - поле «Актёр» (Actor); пол - стиль «Мужской» / «Женский»; «Не озвучивать» - реплику не озвучивать.",
-        "; Ударение: + перед ударной гласной (зам+ок). Время и поле «Эффект» не меняйте: по ним реплики сверяются.",
+        "; Ударение: + перед ударной гласной (зам+ок). Поле «Эффект» (#N) не меняйте: по нему реплики сверяются.",
+        "; Время реплики можно сдвигать: если поменять только время, озвучка переставится без новой озвучки.",
         f"; Говорящие этой серии: {names}",
         "ScriptType: v4.00+", "PlayResX: 1920", "PlayResY: 1080", "WrapStyle: 0", "ScaledBorderAndShadow: yes", "",
         "[V4+ Styles]",
@@ -252,7 +258,7 @@ def read_ass(text: str) -> list[Edited]:
         effect = re.search(r"#(\d+)", values.get("effect", ""))
         out.append(Edited(_parse_ass_time(values["start"]), _parse_ass_time(values["end"]), " ".join(body.split()),
                           values.get("name", "").strip() or None, STYLE_GENDER.get(style), style == STYLE_SKIP,
-                          int(effect.group(1)) if effect else None))
+                          int(effect.group(1)) if effect else None, explicit_number=effect is not None))
     return out
 
 
@@ -301,7 +307,7 @@ def match(lines: list[Line], edited: list[Edited]) -> tuple[list[tuple[Line, Edi
     unmatched: list[Edited] = []
     for item in edited:
         line = by_index.get(item.number) if item.number is not None else None
-        if line is not None and abs(line.start - item.start) > 5000:
+        if line is not None and not item.explicit_number and abs(line.start - item.start) > NUMBER_MS:
             line = None  # an SRT number renumbered by the editor
         if line is None or line.index in used:
             near = [ln for ln in lines if ln.index not in used and abs(ln.start - item.start) <= MATCH_MS]
@@ -367,9 +373,35 @@ def changes(folder: Path, edited: list[Edited]) -> tuple[list[Change], list[str]
             else:
                 fix["gender"] = item.gender
         # a style left at the old speaker's gender: the new speaker's own gender wins (popped above)
+        # a time is an edit only on a line found by its own number; one found by a nearby start keeps its time
+        moved = item.number == line.index and (not _close(item.start, line.start) or not _close(item.end, line.end))
+        if moved and item.end <= item.start:
+            warnings.append(f"реплика {line.index}: конец раньше начала, время не изменено")
+        elif moved:
+            for edge in ("start", "end"):
+                value = int(getattr(item, edge))
+                if _close(value, getattr(line, edge)):
+                    continue  # this edge did not move: its correction (if any) stays as it is
+                if _close(value, int(base[edge])):
+                    fix.pop(edge, None)  # back to the translation's time (within ASS rounding)
+                else:
+                    fix[edge] = value
+            what.append(f"время: {_srt_time(line.start)}–{_srt_time(line.end)} → "
+                        f"{_srt_time(item.start)}–{_srt_time(item.end)}")
+            if not skip:
+                text_fit = fit(item.text or line.text, _moved_window(line, item.start, item.end), policy)
         if what:
             out.append(Change(line.index, _srt_time(line.start)[:8], what, fix, text_fit))
     return out, warnings
+
+
+def _close(a: int, b: int) -> bool:
+    return abs(int(a) - int(b)) <= TIME_TOLERANCE_MS
+
+
+def _moved_window(line: Line, start: int, end: int) -> int:
+    """The line's time for its voice after a move: the new span plus the extension it had past its end."""
+    return (end - start) + max(0, line.window_ms - (line.end - line.start))
 
 
 def apply(folder: Path, found: list[Change]) -> dict[str, Any]:
@@ -386,11 +418,16 @@ def apply(folder: Path, found: list[Change]) -> dict[str, Any]:
 
 
 def set_line(folder: Path, index: int, *, text: str | None = None, speaker: str | None = None,
-             gender: str | None = None, skip: bool | None = None) -> list[Change]:
-    """One line edited in the UI: the same rules as an imported file."""
+             gender: str | None = None, skip: bool | None = None, start: int | None = None,
+             end: int | None = None) -> list[Change]:
+    """One line edited in the UI: the same rules as an imported file. ``start`` / ``end``: new time in ms."""
     line = next(ln for ln in current_lines(folder) if ln.index == index)
-    edited = Edited(line.start, line.end, line.text if text is None else " ".join(text.split()),
-                    speaker, gender, line.skip if skip is None else skip, index)
+    new_start = line.start if start is None else int(start)
+    new_end = line.end if end is None else int(end)
+    if new_start < 0 or new_end <= new_start:
+        raise ValueError(f"время должно быть 0 <= начало < конец, а не {_srt_time(new_start)}–{_srt_time(new_end)}")
+    edited = Edited(new_start, new_end, line.text if text is None else " ".join(text.split()),
+                    speaker, gender, line.skip if skip is None else skip, index, explicit_number=True)
     found, warnings = changes(folder, [edited])
     if warnings:
         raise ValueError("; ".join(warnings))

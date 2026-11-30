@@ -303,17 +303,21 @@ class VoiceoverMixin:
             "run", str((self.out / f"dub.ru.{self.engine}.json").resolve()), "--out", str(self.vo_dir.resolve()),
             "--config", str(config_path.resolve())])
 
+    # Kept when the voice-over folder starts afresh: manual overrides, and the first measurement of every line
+    # (``voiceover.pipeline.stage_synth0`` takes over its rows for unchanged texts, so a time shift needs no synthesis).
+    KEPT_ON_RESET = ("overrides.json", "durations0.json")
+
     def _reset_voiceover_dir(self) -> None:
-        """A new dubbing script needs a fresh voice-over folder; manual overrides are kept."""
+        """A new dubbing script needs a fresh voice-over folder; manual overrides and ``durations0.json`` are kept."""
         cues = self.vo_dir / "cues.json"
         if not cues.exists() or _load_json(cues).get("source_sha256") == _sha256(self.out / f"dub.ru.{self.engine}.json"):
             return
-        overrides = self.vo_dir / "overrides.json"
-        kept = overrides.read_bytes() if overrides.exists() else None
+        kept = {name: (self.vo_dir / name).read_bytes() for name in self.KEPT_ON_RESET if (self.vo_dir / name).exists()}
         shutil.rmtree(self.vo_dir)
-        if kept is not None:
+        if kept:
             self.vo_dir.mkdir(parents=True)
-            overrides.write_bytes(kept)
+            for name, data in kept.items():
+                (self.vo_dir / name).write_bytes(data)
         log.info("[%s] voiceover: dubbing script changed, started a fresh %s", self.media.stem, self.vo_dir.name)
 
     def check(self) -> None:

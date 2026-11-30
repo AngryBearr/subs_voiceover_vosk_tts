@@ -28,7 +28,7 @@ from voiceover.calibrate import (CALIBRATION_VERSION, Calibration, calibrate, de
 from voiceover.compress import (Annotation, CompressionPolicy, annotate_scenes, build_jobs, run_compression,
                                 shortening_jobs, summarize)
 from voiceover.export import export_final
-from voiceover.engine import Engine, PreparedText, SynthResult, build_engine, result_dict
+from voiceover.engine import Engine, PreparedText, SynthResult, _sha256_file, build_engine, result_dict
 from voiceover.llm import LLMClient, LLMConfig
 from voiceover.measure import MANUAL_RUNG, candidate_items, manual_items, measure_row, row_key, split_key
 from voiceover.oracle import Oracle, fit_oracle
@@ -187,7 +187,7 @@ def stage_calibrate(engine_config: dict[str, Any], policy_config: dict[str, Any]
 def _duration_row(unit: dict[str, Any], text: PreparedText, result: SynthResult) -> dict[str, Any]:
     row = {"unit_id": unit["unit_id"], "cue_ids": list(unit["cue_ids"]), "position": unit["position"],
            "index": unit["index"], "start": unit["start"], "end": unit["end"], "merged": unit["merged"],
-           "scene_id": unit["scene_id"], "display_text": text.display_text,
+           "scene_id": unit["scene_id"], "source_text": unit["text"], "display_text": text.display_text,
            "tts_text": text.tts_text, "normalization": text.normalization,
            "normalization_error": text.error, "notes": list(text.notes),
            **{k: v for k, v in result_dict(result).items() if k != "cue_id"}}
@@ -202,9 +202,53 @@ def _engine_items(units: list[dict[str, Any]]) -> list[dict[str, Any]]:
             for unit in units]
 
 
+# Fields of a duration row that follow the unit's place in the episode; every other field follows its text and voice.
+_POSITION_FIELDS = ("unit_id", "cue_ids", "position", "index", "start", "end", "merged", "scene_id")
+
+
+def _reuse_key(text: Any, voice: Any) -> str:
+    return json.dumps([join_lines(text), voice], ensure_ascii=False)
+
+
+def _reusable_rows(existing: dict[str, Any], inputs: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Rows of an earlier ``durations0.json`` made by the same engine and synthesis settings whose WAV is still on
+    disk unchanged, keyed by (source text, voice). Rows written before ``source_text`` existed use ``display_text``
+    (the same text without the stress marks a person typed, so such a line is simply prepared again)."""
+    old = existing.get("inputs") or {}
+    if (old.get("engine_identity_sha256") != inputs["engine_identity_sha256"]
+            or old.get("synth_identity_sha256") != inputs["synth_identity_sha256"]):
+        return {}
+    found: dict[str, dict[str, Any]] = {}
+    checked: dict[str, bool] = {}  # one hash per WAV, even when several lines share it
+    for row in existing.get("rows") or []:
+        text = row.get("source_text", row.get("display_text"))
+        path = str(row.get("path") or "")
+        if text is None or row.get("error") or not float(row.get("speech_sec") or 0) > 0 or not path:
+            continue
+        if path not in checked:
+            try:
+                checked[path] = Path(path).is_file() and _sha256_file(Path(path)) == row.get("sha256")
+            except OSError:
+                checked[path] = False
+        if checked[path]:
+            found.setdefault(_reuse_key(text, row.get("voice")), row)
+    return found
+
+
+def _moved_row(row: dict[str, Any], unit: dict[str, Any]) -> dict[str, Any]:
+    """An earlier row of the same text and voice, at the place of ``unit`` (its timing and ids)."""
+    moved = {**row, **{name: unit[name] for name in _POSITION_FIELDS}, "source_text": unit["text"]}
+    moved["cue_ids"] = list(unit["cue_ids"])
+    return moved
+
+
 def stage_synth0(units_artifact: dict[str, Any], engine: Engine, out: Path, workers: int,
                  cache_dir: Path) -> dict[str, Any]:
-    """Prepare and measure every unit once; distinct engine texts are cached across runs."""
+    """Prepare and measure every unit once; distinct engine texts are cached across runs.
+
+    When the units changed but the engine did not (a line moved in time, one text edited), the rows of the earlier
+    ``durations0.json`` are taken over for every unit with the same text and voice whose WAV is intact: only the new
+    or changed texts are prepared and synthesised; a pure time shift prepares and synthesises nothing."""
     path = out / "durations0.json"
     inputs = {"units_sha256": json_sha256(units_artifact["units"]), "engine_identity_sha256": engine.identity_sha(),
               "synth_identity_sha256": engine.synth_identity_sha()}
@@ -227,18 +271,33 @@ def stage_synth0(units_artifact: dict[str, Any], engine: Engine, out: Path, work
             write_json(path, existing)
             return existing
         log.info("synth0: inputs changed (text or engine); rebuilding, cached texts are reused")
-    started = time.time()
-    log.info("synth0: preparing %d units (expansion + stress)", len(units))
-    prepared = engine.prepare(_engine_items(units))
-    prepare_sec = time.time() - started
-    log.info("synth0: synthesizing with %d worker(s)", workers)
-    started = time.time()
-    results = engine.synthesize_many(prepared, cache_dir, workers)
-    synth_sec = time.time() - started
-    by_result = {row.cue_id: row for row in results}
-    rows = [_duration_row(unit, text, by_result[unit["unit_id"]]) for unit, text in zip(units, prepared)]
+        reusable = _reusable_rows(existing, inputs)
+    else:
+        reusable = {}
+    kept = {unit["unit_id"]: _moved_row(reusable[key], unit) for unit in units
+            if (key := _reuse_key(unit["text"], unit.get("voice"))) in reusable}
+    todo = [unit for unit in units if unit["unit_id"] not in kept]
+    prepare_sec = synth_sec = 0.0
+    by_unit: dict[str, dict[str, Any]] = dict(kept)
+    if todo:
+        started = time.time()
+        log.info("synth0: preparing %d units (expansion + stress)", len(todo))
+        prepared = engine.prepare(_engine_items(todo))
+        prepare_sec = time.time() - started
+        log.info("synth0: synthesizing with %d worker(s)", workers)
+        started = time.time()
+        results = engine.synthesize_many(prepared, cache_dir, workers)
+        synth_sec = time.time() - started
+        by_result = {row.cue_id: row for row in results}
+        by_unit.update({unit["unit_id"]: _duration_row(unit, text, by_result[unit["unit_id"]])
+                        for unit, text in zip(todo, prepared)})
+    if kept:
+        log.info("synth0: %d unit(s) reused from the earlier durations0.json (same text, voice and engine), "
+                 "%d prepared and synthesised", len(kept), len(todo))
+    rows = [by_unit[unit["unit_id"]] for unit in units]
     artifact = {"schema": "voiceover-durations-v3", "inputs": inputs, "engine_identity": engine.identity(),
-                "timing": {"prepare_sec": prepare_sec, "synth_sec": synth_sec, "workers": workers}, "rows": rows}
+                "timing": {"prepare_sec": prepare_sec, "synth_sec": synth_sec, "workers": workers,
+                           "reused_units": len(kept)}, "rows": rows}
     write_json(path, artifact)
     return artifact
 
