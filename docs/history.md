@@ -49,8 +49,9 @@ The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `mod
 Benchmark folder: `output/exp_m3_20261129/` (`report_b1.md`, `m3_rescue_report.md`). 46 real lines: 40 flagged
 ESpeech targets (16 pronunciation, 10 `truncated_end`, 5 drawn-out, 6 acoustic flags, 6 checked stresses,
 10 timing) + 6 clean controls, all re-measured by one script (`eval_m3.py`: GigaAM, TeraAnaly, `check_audio_quality`,
-resnet293-ft r3). **Automatic metrics only, no listening yet**; 46 lines is a small sample (2-3 lines can be noise),
-ASR confuses names and TeraAnaly is unstable near its threshold; r3 is voice similarity, not naturalness.
+resnet293-ft r3). Initial 29.11 numbers below were automatic metrics before the 30.11 blind listening verdict at
+the end of this section; 46 lines is a small sample (2-3 lines can be noise), ASR confuses names and TeraAnaly is
+unstable near its threshold; r3 is voice similarity, not naturalness.
 
 - **M3-A/B1 — ESpeech retries and the rescue ladder:** strict-clean targets out of 40 (no-hard-flag in brackets):
   production 6 (6); ESpeech first take 21 (27); 3 attempts as in production after M2 24 (29, 1.78 s/line);
