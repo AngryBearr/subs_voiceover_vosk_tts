@@ -527,3 +527,91 @@ def test_cli_without_reject_and_person_keeps_the_default_depth(tmp_path: Path, m
     assert voice_bank.main([str(tmp_path / "S.voices.json"), *argv, "--device", "cpu"]) == 0
     assert calls["export"][1]["search_top"] == voice_bank.SEPARATE_TOP
     assert "reject" not in calls
+
+
+def test_same_name_people_get_distinct_automatic_and_manual_wavs(tmp_path: Path, fake_models: None) -> None:
+    root = tmp_path / "season"
+    ep = root / "ep1"
+    ep.mkdir(parents=True)
+    sf.write(str(ep / "audio.wav"), np.concatenate([_tone(8.0, 0.5, 16_000), _tone(22.0, 0.05, 16_000)]), 16_000)
+    (ep / "subs.en.json").write_text(json.dumps([
+        {"start": 0, "end": 6_000, "speaker": "S1", "text": ["first alex talking"]},
+        {"start": 10_000, "end": 16_000, "speaker": "S2", "text": ["second alex talking"]},
+    ]), encoding="utf-8")
+    (ep / "source.json").write_text(json.dumps({"media": str(_video(tmp_path))}), encoding="utf-8")
+    bank = VoiceBank(root / "S.voices.json")
+    p1 = bank.register_person("Alex Smith", gender="male")
+    p2 = bank.register_person("Alex Smith", gender="female", distinct=True)
+    bank.add_episode("ep1", [
+        {"id": "S1", "name": "Alex Smith", "person_id": p1, "gender": "male", "speech_s": 30.0,
+         "llm_confidence": 0.9, "embedding": list(_dim(0))},
+        {"id": "S2", "name": "Alex Smith", "person_id": p2, "gender": "female", "speech_s": 30.0,
+         "llm_confidence": 0.9, "embedding": list(_dim(1))},
+    ], [])
+    refs = root / "S.references"
+    index = voice_bank.export_references(bank, refs, "cpu")
+    assert len(index) == 2
+    by_pid = {r["person_id"]: r for r in index}
+    assert set(by_pid) == {p1, p2} and by_pid[p1]["wav"] != by_pid[p2]["wav"]
+    assert (refs / by_pid[p1]["wav"]).is_file() and (refs / by_pid[p2]["wav"]).is_file()
+
+    # manual clips for both same-name people keep distinct WAVs without overwriting the first
+    w1, w2 = tmp_path / "m1.wav", tmp_path / "m2.wav"
+    sf.write(str(w1), np.concatenate([_tone(4.0, 0.2, 24_000), np.zeros(24_000, np.float32)]), 24_000)
+    sf.write(str(w2), np.concatenate([_tone(4.0, 0.7, 24_000), np.zeros(24_000, np.float32)]), 24_000)
+    e1 = manual_clip.save_manual_clip(refs, p1, w1, text="first manual", episode="ep1", bank=bank)
+    p1_bytes = (refs / e1["wav"]).read_bytes()
+    e2 = manual_clip.save_manual_clip(refs, p2, w2, text="second manual", episode="ep1", bank=bank)
+    assert e1["wav"] != e2["wav"] and (refs / e1["wav"]).read_bytes() == p1_bytes
+    assert (refs / e2["wav"]).read_bytes() != p1_bytes
+    # removing the second person's manual clip leaves the first person's manual clip intact
+    assert manual_clip.remove_manual_clip(refs, p2, bank=bank) is True
+    assert (refs / e1["wav"]).is_file() and not (refs / e2["wav"]).exists()
+
+
+def test_missing_export_checks_person_id_after_rename_and_for_same_name_people(
+    tmp_path: Path, fake_models: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "season"
+    ep = root / "ep1"
+    ep.mkdir(parents=True)
+    sf.write(str(ep / "audio.wav"), np.concatenate([_tone(8.0, 0.5, 16_000), _tone(22.0, 0.05, 16_000)]), 16_000)
+    (ep / "subs.en.json").write_text(json.dumps([
+        {"start": 0, "end": 6_000, "speaker": "S1", "text": ["first voice speaking"]},
+        {"start": 10_000, "end": 16_000, "speaker": "S2", "text": ["second voice speaking"]},
+    ]), encoding="utf-8")
+    (ep / "source.json").write_text(json.dumps({"media": str(_video(tmp_path))}), encoding="utf-8")
+    bank = VoiceBank(root / "S.voices.json")
+    s1 = {"id": "S1", "name": None, "identity": "V01", "gender": "male", "speech_s": 30.0, "embedding": list(_dim(0))}
+    bank.add_episode("ep1", [s1], [])
+    pid = s1["person_id"]
+    refs = root / "S.references"
+    first = voice_bank.export_references(bank, refs, "cpu")
+    assert len(first) == 1 and first[0]["wav"] == "V01.wav" and first[0]["person_id"] == pid
+
+    # promote V01 -> Danny Kilby (same person_id): --missing must keep V01.wav without re-searching
+    bank.add_episode("ep1", [{"id": "S1", "name": "Danny Kilby", "gender": "male", "speech_s": 30.0,
+                              "llm_confidence": 0.9, "embedding": list(_dim(0))}], [])
+    assert bank.prints[0]["person_id"] == pid
+    searched: list[str] = []
+    real_samples = voice_bank.reference_samples
+
+    def spy_samples(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        searched.append("called")
+        return real_samples(*args, **kwargs)
+
+    monkeypatch.setattr(voice_bank, "reference_samples", spy_samples)
+    kept = voice_bank.export_references(bank, refs, "cpu", missing=True)
+    assert searched == [] and len(kept) == 1 and kept[0]["wav"] == "V01.wav"
+
+    # add a second distinct Danny Kilby (new person_id): --missing must export the second person into a distinct WAV
+    p2 = bank.register_person("Danny Kilby", gender="male", distinct=True)
+    bank.add_episode("ep1", [
+        {"id": "S1", "name": "Danny Kilby", "person_id": pid, "gender": "male", "speech_s": 30.0,
+         "llm_confidence": 0.9, "embedding": list(_dim(0))},
+        {"id": "S2", "name": "Danny Kilby", "person_id": p2, "gender": "male", "speech_s": 30.0,
+         "llm_confidence": 0.9, "embedding": list(_dim(1))},
+    ], [])
+    both = voice_bank.export_references(bank, refs, "cpu", missing=True)
+    assert len(both) == 2 and {r["person_id"] for r in both} == {pid, p2}
+    assert len({r["wav"] for r in both}) == 2

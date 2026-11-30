@@ -1103,18 +1103,51 @@ def has_manual(manual: list[dict[str, Any]], key: str, person_id: str | None = N
     return find_entry(manual, wanted, bank) is not None
 
 
-def write_index(out_dir: Path, auto: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def write_index(out_dir: Path, auto: list[dict[str, Any]], bank: "VoiceBank | None" = None) -> list[dict[str, Any]]:
     """Write ``references.json``: the automatic entries plus the manual ones, which win for their person.
 
     Always the last file a clip change writes: stt.run compares its time to decide which episodes to voice again.
     """
     manual = load_manual(out_dir)
     index = [r for r in auto if r.get("source") != "manual"
-             and not has_manual(manual, person_key(r) or "", r.get("person_id"))]
+             and not has_manual(manual, person_key(r) or "", r.get("person_id"), bank)]
     index += [{k: v for k, v in m.items() if k != "replaced"} for m in manual]
-    index.sort(key=lambda r: person_key(r) or "")
+    index.sort(key=lambda r: (person_key(r) or "", r.get("person_id") or ""))
     write_if_changed(out_dir / "references.json", json.dumps(index, ensure_ascii=False, indent=1) + "\n")
     return index
+
+
+def clip_stem(key: str, person_id: str | None, existing: list[dict[str, Any]], *,
+              suffix: str = "", bank: "VoiceBank | None" = None) -> str:
+    """Filename stem for a person's reference clip: ``<safe_name><suffix>`` normally, or
+    ``<safe_name>_<person_id><suffix>`` when another person (different ``person_id``) already owns that filename."""
+    base = f"{_safe_name(key)}{suffix}"
+    if not is_person_id(person_id):
+        return base
+    canon = bank.canonical(person_id) if bank is not None else person_id
+
+    def _entry_pid(entry: dict[str, Any]) -> str | None:
+        raw = entry.get("person_id")
+        if not is_person_id(raw):
+            return None
+        return bank.canonical(raw) if bank is not None else raw
+
+    own = find_entry(existing, {"person_id": canon, "name": key}, bank)
+    if own is not None and own.get("wav"):
+        own_wav = str(own["wav"])
+        own_stem = Path(own_wav).stem
+        if (not suffix or own_stem.endswith(suffix)) and not any(
+                e is not own and e.get("wav") == own_wav and _entry_pid(e) not in (None, canon) for e in existing):
+            return own_stem
+    default_wav = f"{base}.wav"
+    taken = any(
+        e.get("wav") == default_wav and (
+            (_entry_pid(e) is not None and _entry_pid(e) != canon)
+            or (_entry_pid(e) is None and not same_key(person_key(e) or "", key))
+        )
+        for e in existing
+    )
+    return f"{_safe_name(key)}_{canon}{suffix}" if taken else base
 
 
 def load_missing(out_dir: Path) -> dict[str, dict[str, int]]:
@@ -1340,15 +1373,15 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
             else:
                 log.warning("%s: old automatic reference rejected (%s); searching again", person_key(ref), reason)
         index = kept
-    have = {person_key(r) for r in index} if missing else set()
     manual = load_manual(out_dir)
     why_missing = load_missing(out_dir) if (only or missing) else {}
     rejected = {(r["episode"], round(r["start"], 2)) for r in load_rejected(out_dir)}
     for person in bank.people():
         key = person_key(person) or ""
         pid = person.get("person_id")
-        if (only and key != only and pid != only) or key in have:
-            if key in have:
+        existing_ref = find_entry(index, person, bank) if missing else None
+        if (only and key != only and pid != only) or existing_ref is not None:
+            if existing_ref is not None:
                 why_missing.pop(key, None)
             continue
         if has_manual(manual, key, pid, bank):
@@ -1473,14 +1506,15 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
             if best is None and why["stretches"] == 0:
                 why["quiet"] += stitched_counts.get("quiet", 0)
                 why["broken"] += stitched_counts.get("broken", 0)
+        stem = clip_stem(key, pid, index, bank=bank)
         if best is None:
             why_missing[key] = why
             log.info("%s: no clean reference among %d candidates (%s)", key, len(candidates), reason_text(why))
-            (out_dir / f"{_safe_name(key)}.wav").unlink(missing_ok=True)
+            if not any(r.get("wav") == f"{stem}.wav" for r in index):
+                (out_dir / f"{stem}.wav").unlink(missing_ok=True)
             continue
         why_missing.pop(key, None)
         voice = _finish_voice(soxr.resample(best.pop("_vocals").mean(0), separate.rate, CLONE_RATE))
-        stem = _safe_name(key)
         sf.write(str(out_dir / f"{stem}.wav"), voice, CLONE_RATE, subtype="PCM_16")
         if transcriber is None:  # what is actually said in the clip: its edges may cut a word of the cue
             transcriber = load_transcriber(device)
@@ -1502,7 +1536,7 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
                  best["min_window"], best["music_db"], best["calmness"], best["rank"], len(candidates))
     write_text_atomic(out_dir / "missing.json", json.dumps(dict(sorted(why_missing.items())), ensure_ascii=False,
                                                            indent=1) + "\n")
-    return write_index(out_dir, index)
+    return write_index(out_dir, index, bank=bank)
 
 
 def _finish_voice(voice: np.ndarray) -> np.ndarray:

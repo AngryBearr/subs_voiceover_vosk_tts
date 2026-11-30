@@ -98,7 +98,8 @@ def person_rows(rows: list[dict[str, Any]], ref: dict[str, Any]) -> list[dict[st
     speaker = ref.get("speaker")
     if pid and (found := [r for r in rows if r.get("person_id") == pid]):
         return found
-    if names and (found := [r for r in rows if r.get("speaker_name") in names]):
+    if names and (found := [r for r in rows if r.get("speaker_name") in names
+                            and not (pid and r.get("person_id") and r["person_id"] != pid)]):
         return found
     if speaker:
         found = [r for r in rows if r.get("speaker") == speaker

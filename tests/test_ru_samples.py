@@ -323,6 +323,11 @@ def test_renumbered_speaker_is_found_by_person_id_or_name_never_by_everyone() ->
     assert ru_samples.russian_text(rows, gone) == ""  # nobody matches: no other person's rows
     stale = {"start": 1.0, "end": 3.0, "speaker": "S1", "name": "Cy Dunn", "label_ru": "Сай"}
     assert ru_samples.russian_text(rows, stale) == ""  # the old S id is someone else now
+    # same display name, different person_id: must never borrow the other person's rows
+    same_name_rows = [_named(1, 3, "Реплика второго Алекса.", "S2", "Alex Smith", "P002")]
+    first_alex = {"start": 1.0, "end": 3.0, "speaker": "S1", "name": "Alex Smith", "person_id": "P001"}
+    assert ru_samples.person_rows(same_name_rows, first_alex) == []
+    assert ru_samples.russian_text(same_name_rows, first_alex) == ""
     assert ru_samples.person_rows([_row(1, 3, "Старый файл без имён.")], {"start": 1, "end": 3, "name": "Amy"})
 
 

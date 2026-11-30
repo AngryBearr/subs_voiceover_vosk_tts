@@ -324,8 +324,8 @@ def save_manual_clip(refs_dir: Path, name: str, clip: ManualClip | Path, *, text
         raise ValueError("Нужен текст клипа: впишите, что в нём говорят.")
     person = voice_bank.find_entry(bank.people(), name, bank) if bank else None
     refs_dir.mkdir(parents=True, exist_ok=True)
-    existing = next((r for r in voice_bank.load_json_list(refs_dir / "references.json")
-                     if same_key(person_key(r) or "", name)), None)
+    refs_list = voice_bank.load_json_list(refs_dir / "references.json")
+    existing = voice_bank.find_entry(refs_list, person or name, bank)
     gender = gender or (person or {}).get("gender") or _known_gender(bank, name) or (existing or {}).get("gender")
     if gender not in ("male", "female"):
         raise ValueError("Не знаю пол этого человека: укажите male или female (мужской или женский).")
@@ -335,7 +335,7 @@ def save_manual_clip(refs_dir: Path, name: str, clip: ManualClip | Path, *, text
     previous = voice_bank.find_entry(manual, person or name, bank)
     replaced = previous["replaced"] if previous else (existing if existing and existing.get("source") != "manual"
                                                       else None)
-    stem = f"{_safe_name(full)}.manual"
+    stem = voice_bank.clip_stem(full, pid, manual, suffix=".manual", bank=bank)
     ranges = [(float(a), float(b)) for a, b in ranges or []]
     speech = clip.duration if isinstance(clip, ManualClip) else max(0.0, sf.info(str(wav)).duration - 1.0)
     score = clip.similarity if isinstance(clip, ManualClip) and clip.similarity is not None else 0.0
@@ -356,15 +356,15 @@ def save_manual_clip(refs_dir: Path, name: str, clip: ManualClip | Path, *, text
     if any(same_key(k, name) for k in missing):  # the reasons no longer apply
         write_text_atomic(refs_dir / "missing.json", json.dumps(
             {k: v for k, v in missing.items() if not same_key(k, name)}, ensure_ascii=False, indent=1) + "\n")
-    write_index(refs_dir, voice_bank.load_json_list(refs_dir / "references.json"))
+    write_index(refs_dir, refs_list, bank=bank)
     return {k: v for k, v in entry.items() if k != "replaced"}
 
 
-def remove_manual_clip(refs_dir: Path, name: str) -> bool:
+def remove_manual_clip(refs_dir: Path, name: str, bank: VoiceBank | None = None) -> bool:
     """Delete a person's hand-made clip; the automatic clip it replaced comes back when its file is still
     there, else the next ``--missing`` export looks for one. False when the person had no manual clip."""
     manual = load_manual(refs_dir)
-    entry = next((m for m in manual if same_key(person_key(m) or "", name)), None)
+    entry = voice_bank.find_entry(manual, name, bank)
     if entry is None:
         return False
     write_text_atomic(refs_dir / "manual.json", json.dumps([m for m in manual if m is not entry],
@@ -373,11 +373,14 @@ def remove_manual_clip(refs_dir: Path, name: str) -> bool:
     (refs_dir / f"{stem}.wav").unlink(missing_ok=True)
     (refs_dir / f"{stem}.txt").unlink(missing_ok=True)
     auto = voice_bank.load_json_list(refs_dir / "references.json")
-    auto = [r for r in auto if not same_key(person_key(r) or "", name)]
+    pid = entry.get("person_id")
+    auto = [r for r in auto if r.get("wav") != entry.get("wav") and not (
+        (pid and r.get("person_id") == pid)
+        or (not pid and same_key(person_key(r) or "", person_key(entry) or name)))]
     old = entry.get("replaced")
     if old and (refs_dir / old["wav"]).exists():
         auto.append(old)
-    write_index(refs_dir, auto)
+    write_index(refs_dir, auto, bank=bank)
     return True
 
 
