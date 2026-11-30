@@ -88,17 +88,39 @@ def cut_sentences(text: str, limit: int = MAX_SYLLABLES) -> str:
     return " ".join(kept)
 
 
+def person_rows(rows: list[dict[str, Any]], ref: dict[str, Any]) -> list[dict[str, Any]]:
+    """The rows of the clip's person: by ``person_id`` first, then by ``speaker_name`` (the clip's ``name`` or
+    ``label_ru``), then by the local ``speaker`` id when those rows do not name another person. The local id is
+    renumbered by every season voices run, so a clip whose person matches no row gets no rows at all (never every
+    person's rows); only when the rows carry none of the clip's keys (old files) every row is kept, as before."""
+    pid = ref.get("person_id")
+    names = {str(n) for n in (ref.get("name"), ref.get("label_ru")) if n}
+    speaker = ref.get("speaker")
+    if pid and (found := [r for r in rows if r.get("person_id") == pid]):
+        return found
+    if names and (found := [r for r in rows if r.get("speaker_name") in names]):
+        return found
+    if speaker:
+        found = [r for r in rows if r.get("speaker") == speaker
+                 and not (pid and r.get("person_id") and r["person_id"] != pid)
+                 and not (names and r.get("speaker_name") and r["speaker_name"] not in names)]
+        if found:
+            return found
+    comparable = any((pid and r.get("person_id")) or (names and r.get("speaker_name")) or (speaker and r.get("speaker"))
+                     for r in rows)  # the clip names its person in a way these rows could have matched
+    return [] if comparable else rows
+
+
 def russian_text(rows: list[dict[str, Any]], ref: dict[str, Any]) -> str:
     """Russian text of a reference clip: the translated rows over its span, without stress marks.
 
-    ``rows`` are ``subs.ru.json`` rows (``start`` / ``end`` in ms, ``text`` a list of strings, ``speaker``), the clip's
-    ``start`` / ``end`` / ``pieces`` are seconds. Only the clip person's rows count (``ref["speaker"]``, when rows carry
-    it). Over ``MAX_SYLLABLES`` the text is cut to whole sentences; under ``MIN_SYLLABLES`` it is extended with the
-    person's nearest other rows (by time) until ``EXTEND_SYLLABLES``. Empty when the episode has no such rows."""
+    ``rows`` are ``subs.ru.json`` rows (``start`` / ``end`` in ms, ``text`` a list of strings, ``speaker``,
+    ``speaker_name``, ``person_id``), the clip's ``start`` / ``end`` / ``pieces`` are seconds. Only the clip
+    person's rows count (``person_rows``). Over ``MAX_SYLLABLES`` the text is cut to whole sentences; under
+    ``MIN_SYLLABLES`` it is extended with the person's nearest other rows (by time) until ``EXTEND_SYLLABLES``. Empty
+    when the episode has no such rows."""
     spans = _spans(ref)
-    speaker = ref.get("speaker")
-    own = [r for r in rows if r.get("speaker") == speaker] if speaker and any(r.get("speaker") == speaker for r in rows) \
-        else rows
+    own = person_rows(rows, ref)
     chosen = _overlapping(own, spans)
     if syllables(_clean(chosen)) < MIN_SYLLABLES and own:
         middle = 1000 * sum(a + b for a, b in spans) / (2 * len(spans))
@@ -247,14 +269,19 @@ def make_samples(references: Path, takes: int = 6, only: list[str] | None = None
 
     def fail(stem: str, clip: dict[str, Any], reason: str) -> None:
         nonlocal changed
-        index[stem] = {"failed": reason, "clip": clip, "tried_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        index[stem] = {"failed": reason, "clip": clip, "tried_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                       **({"person_id": person[stem]} if person.get(stem) else {})}
         changed = True
         log.warning("%s: %s, remembered (--force or --only tries again)", stem, reason)
 
     todo: list[tuple[dict[str, Any], str, str, dict[str, Any]]] = []  # (reference, stem, text, clip id)
+    person: dict[str, str] = {}  # stem -> the clip's permanent person id (stt.voice_bank), when it has one
     for ref in refs:
         stem = Path(ref["wav"]).stem
-        if wanted and str(ref.get("name", "")).lower() not in wanted and stem.lower() not in wanted:
+        if ref.get("person_id"):
+            person[stem] = str(ref["person_id"])
+        if wanted and not wanted & {str(ref.get("name") or "").lower(), stem.lower(),
+                                    str(ref.get("person_id") or "").lower(), str(ref.get("identity") or "").lower()}:
             continue
         clip = clip_id(references / ref["wav"], ref)
         entry = index.get(stem) or {}
@@ -321,6 +348,7 @@ def make_samples(references: Path, takes: int = 6, only: list[str] | None = None
             write_text_atomic(references / f"{stem}.ru.txt", text + "\n")
             index[stem] = {"text": text, "take": best["take"], "cer": best["cer"], "similarity": best["similarity"],
                            "speech_s": best["speech_s"], "episode": ref.get("episode"), "clip": clip,
+                           **({"person_id": ref["person_id"]} if ref.get("person_id") else {}),
                            "made_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                            **({"manner_similarity": best["manner_similarity"]}
                               if best.get("manner_similarity") is not None else {}),
@@ -338,7 +366,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("references", type=Path, help="the season's <Season>.references folder")
     parser.add_argument("--takes", type=int, default=6, help="takes per person (seeds 0..n-1)")
-    parser.add_argument("--only", nargs="+", help="make only these people (name or file stem); remakes existing ones")
+    parser.add_argument("--only", nargs="+",
+                        help="make only these people (name, person id, identity or file stem); remakes existing ones")
     parser.add_argument("--force", action="store_true", help="make samples that exist again")
     parser.add_argument("--season-dir", type=Path, help="folder of the episode folders with subs.ru.json "
                         "(default: the parent of the references folder)")

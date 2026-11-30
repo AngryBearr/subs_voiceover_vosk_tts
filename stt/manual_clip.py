@@ -322,7 +322,7 @@ def save_manual_clip(refs_dir: Path, name: str, clip: ManualClip | Path, *, text
     text = (text if text is not None else clip.text if isinstance(clip, ManualClip) else "") or ""
     if not text.strip():
         raise ValueError("Нужен текст клипа: впишите, что в нём говорят.")
-    person = next((p for p in bank.people() if same_key(person_key(p) or "", name)), None) if bank else None
+    person = voice_bank.find_entry(bank.people(), name, bank) if bank else None
     refs_dir.mkdir(parents=True, exist_ok=True)
     existing = next((r for r in voice_bank.load_json_list(refs_dir / "references.json")
                      if same_key(person_key(r) or "", name)), None)
@@ -331,7 +331,8 @@ def save_manual_clip(refs_dir: Path, name: str, clip: ManualClip | Path, *, text
         raise ValueError("Не знаю пол этого человека: укажите male или female (мужской или женский).")
     full = (person or {}).get("name") or name
     manual = load_manual(refs_dir)
-    previous = next((m for m in manual if same_key(person_key(m) or "", name)), None)
+    pid = (person or {}).get("person_id")
+    previous = voice_bank.find_entry(manual, person or name, bank)
     replaced = previous["replaced"] if previous else (existing if existing and existing.get("source") != "manual"
                                                       else None)
     stem = f"{_safe_name(full)}.manual"
@@ -339,15 +340,17 @@ def save_manual_clip(refs_dir: Path, name: str, clip: ManualClip | Path, *, text
     speech = clip.duration if isinstance(clip, ManualClip) else max(0.0, sf.info(str(wav)).duration - 1.0)
     score = clip.similarity if isinstance(clip, ManualClip) and clip.similarity is not None else 0.0
     music = clip.music_db if isinstance(clip, ManualClip) and clip.music_db is not None else 0.0
-    entry = {"name": full, "label_ru": label_ru or (person or {}).get("label_ru") or (existing or {}).get("label_ru")
-             or full, "gender": gender, "wav": f"{stem}.wav", "text": text.strip(), "source": "manual",
+    entry = {"name": full, **({"person_id": pid} if pid else {}),
+             "label_ru": label_ru or (person or {}).get("label_ru") or (existing or {}).get("label_ru") or full,
+             "gender": gender, "wav": f"{stem}.wav", "text": text.strip(), "source": "manual",
              "episode": episode, "ranges": [list(r) for r in ranges], "duration": round(speech, 2),
              # the fields the automatic entries have, so that readers of the index need no special case
              "start": ranges[0][0] if ranges else 0.0, "end": ranges[-1][1] if ranges else 0.0,
              "score": score, "min_window": score, "music_db": music, "replaced": replaced}
     _copy_atomic(wav, refs_dir / f"{stem}.wav")
     write_text_atomic(refs_dir / f"{stem}.txt", entry["text"] + "\n")
-    manual = [m for m in manual if not same_key(person_key(m) or "", name)] + [entry]
+    manual = [m for m in manual if m is not previous and not (  # another person of the same name keeps theirs
+        same_key(person_key(m) or "", name) and not (pid and m.get("person_id") and m["person_id"] != pid))] + [entry]
     write_text_atomic(refs_dir / "manual.json", json.dumps(manual, ensure_ascii=False, indent=1) + "\n")
     missing = voice_bank.load_missing(refs_dir)
     if any(same_key(k, name) for k in missing):  # the reasons no longer apply

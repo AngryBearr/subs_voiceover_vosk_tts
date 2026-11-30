@@ -523,6 +523,8 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
             argv += ["--voice-bank", str(self.voice_bank)]
         if not (self.config.get("voice_bank") or {}).get("identities", True):
             argv.append("--no-identities")
+        if not (self.config.get("voice_bank") or {}).get("merge_identities", True):
+            argv.append("--no-merge-identities")
         if self._find_cast():
             argv += ["--cast", str(self.cast)]
         speakers.main(argv + self.nonperson_argv())
@@ -639,7 +641,9 @@ def run_season_voices(files: list[Path], out_root: Path, args: argparse.Namespac
                                              voice_source=str(cfg.get("voice_source", "all")),
                                              guests=str(cfg.get("guests", "everywhere")),
                                              nonperson_guard=NonpersonGuard.from_config(config),
-                                             short_hint_repair=bool(subtitles.get("short_hint_repair", False)))
+                                             short_hint_repair=bool(subtitles.get("short_hint_repair", False)),
+                                             **({} if (config.get("voice_bank") or {}).get("merge_identities", True)
+                                                else {"merge_identities": False}))
         for media in fresh:
             episode = episodes[media]
             result = results[episode.out.name]

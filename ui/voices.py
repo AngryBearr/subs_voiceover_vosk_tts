@@ -83,7 +83,11 @@ def read_states(bank: Path) -> list[dict[str, Any]]:
 
 
 def find_state(states: list[dict[str, Any]], name: str | None) -> dict[str, Any] | None:
-    return next((r for r in states if voice_bank.person_key(r) == name), None) if name else None
+    """The row of a person, by the name / identity shown in the table or by the permanent ``person_id``."""
+    if not name:
+        return None
+    return next((r for r in states if voice_bank.person_key(r) == name), None) or \
+        next((r for r in states if r.get("person_id") == name), None)
 
 
 def card_text(row: dict[str, Any]) -> str:
@@ -141,7 +145,7 @@ def episode_changes(refs: Path, folder: Path) -> list[str] | None:
         key = voice_bank.person_key(card)
         if not key or card.get("id") is None:
             continue
-        entry = next((r for r in index if same_key(voice_bank.person_key(r), key)), None)
+        entry = voice_bank.find_entry(index, card)  # the person id first, then the name / identity
         wav = refs / entry["wav"] if entry else None
         now = _voice_hash(voice_id(wav.resolve())) if wav is not None and wav.is_file() else None
         before = _voice_hash(recorded[card["id"]]) if card["id"] in recorded else None

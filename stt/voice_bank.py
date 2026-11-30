@@ -35,6 +35,16 @@ A person without an automatic clip ("no clean reference") can get one made by ha
 episode (``--manual-clip``, see ``stt.manual_clip``); manual clips live in ``manual.json`` next to
 ``references.json`` and no export ever replaces them. Every export also records, per person left without a
 clip, why candidates fell out (``missing.json``).
+
+Permanent person ids (``"P001"``, ...): the bank keeps a ``people`` table beside its prints. Every person (a name or
+an anonymous ``V<k>``) gets one opaque id once, separate from the display name and the voice identity; naming ``V01``
+later, a cast alias ("Kilby" -> "Danny Kilby") or a rename keeps the id, so the person's clip, hand-made clip,
+Russian sample and stand-in voice stay bound to it. A bank written before the table existed (v1) is read as it is:
+the table is built in memory from its prints (deterministic, in print order, the same grouping as ``people``) and
+reaches the disk only through an explicit ``save``. Lookups take a person id, an identity or a name (in that order);
+files keep writing the legacy ``name`` / ``identity`` next to ``person_id`` so older readers keep working. With
+``merge_identities`` off (anime: two characters may share a voice actor) names never merge by fuzzy spelling and
+voices never name or identify a cluster across episodes.
 """
 
 from __future__ import annotations
@@ -105,10 +115,21 @@ def same_person(a: str, b: str) -> bool:
 
 
 IDENTITY = re.compile(r"^V\d{2,}$")  # id of a voice without a name
+PERSON_ID = re.compile(r"^P\d+$")  # permanent opaque id of a person of the bank
+PEOPLE_VERSION = 2  # ``people_version`` of a bank with the person table (a v1 bank has none)
 
 
 def is_identity(key: str | None) -> bool:
     return bool(key) and IDENTITY.match(str(key)) is not None
+
+
+def is_person_id(value: Any) -> bool:
+    """Whether ``value`` is a permanent person id ("P001")."""
+    return isinstance(value, str) and PERSON_ID.match(value) is not None
+
+
+def clean(name: Any) -> str:
+    return " ".join(str(name or "").split())
 
 
 def person_key(item: dict[str, Any]) -> str | None:
@@ -120,11 +141,78 @@ def person_key(item: dict[str, Any]) -> str | None:
     return str(identity) if is_identity(identity) else None
 
 
-def same_key(a: str, b: str) -> bool:
-    """Keys of one person: identities compare exactly, names by ``same_person``; an identity is never a name."""
+def same_key(a: str, b: str, fuzzy: bool = True) -> bool:
+    """Keys of one person: identities compare exactly, names by ``same_person`` (exactly, case aside, when ``fuzzy`` is
+    off); an identity is never a name."""
     if is_identity(a) or is_identity(b):
         return a == b
+    if not fuzzy:
+        return bool(a) and clean(a).casefold() == clean(b).casefold()
     return same_person(a, b)
+
+
+def _entry_keys(entry: dict[str, Any], bank: "VoiceBank | None") -> tuple[str | None, list[str], list[str]]:
+    """(canonical person id, its keys compared by spelling, its aliases compared exactly) of a card, print, clip entry
+    or person row. An alias is compared exactly: a short one ("Jeff") would match strangers ("Jeff Varner")."""
+    pid = entry.get("person_id") if is_person_id(entry.get("person_id")) else None
+    key = person_key(entry)
+    keys = [key] if key else []
+    aliases: list[str] = []
+    if bank is not None:
+        pid = bank.canonical(pid) if pid else (bank.find_person(key) if key else None)
+        person = bank.registry.get(pid or "")
+        if person:
+            keys += [k for k in (person.get("display_name"), person.get("identity")) if k]
+            aliases = [a for a in person.get("aliases", []) if a]
+    return pid, list(dict.fromkeys(keys)), aliases
+
+
+def lookup(items: list[tuple[str | None, dict[str, Any]]], wanted: dict[str, Any] | str,
+           bank: "VoiceBank | None" = None) -> int | None:
+    """Index of the item of ``wanted``'s person among ``(key, entry)`` pairs, or None.
+
+    ``wanted`` is a card / person dict or a string (person id, identity or name). The person id goes first (through
+    the bank's merge redirects); entries without a person id are then matched by identity / name (``same_key``; the
+    bank's aliases of the person exactly). An entry with another person id never matches by name: two people of one name
+    stay apart."""
+    if isinstance(wanted, str):
+        wanted = {"person_id": wanted} if is_person_id(wanted) else {"identity": wanted} if is_identity(wanted) \
+            else {"name": wanted}
+    fuzzy = bank.merge_identities if bank is not None else True
+    pid, keys, aliases = _entry_keys(wanted, bank)
+
+    def own_pid(entry: dict[str, Any]) -> str | None:
+        value = entry.get("person_id")
+        if not is_person_id(value):
+            return None
+        return bank.canonical(value) if bank is not None else value
+
+    if pid:
+        hit = next((i for i, (_, e) in enumerate(items) if own_pid(e) == pid), None)
+        if hit is not None:
+            return hit
+    for i, (key, entry) in enumerate(items):
+        if pid and own_pid(entry):
+            continue  # another person's entry
+        ek = key or person_key(entry)
+        if ek and (any(same_key(ek, k, fuzzy) for k in keys) or any(same_key(ek, a, False) for a in aliases)):
+            return i
+    return None
+
+
+def find_entry(entries: list[dict[str, Any]], wanted: dict[str, Any] | str,
+               bank: "VoiceBank | None" = None) -> dict[str, Any] | None:
+    """The clip index (``references.json`` / ``manual.json``) entry of ``wanted``'s person (see ``lookup``)."""
+    i = lookup([(None, e) for e in entries], wanted, bank)
+    return entries[i] if i is not None else None
+
+
+def find_standin(standins: dict[str, dict[str, Any]], wanted: dict[str, Any] | str,
+                 bank: "VoiceBank | None" = None) -> str | None:
+    """The key of ``wanted``'s person in ``standins.json`` (``{person key: {"voice", "gender", "person_id"?}}``)."""
+    items = list(standins.items())
+    i = lookup(items, wanted, bank)
+    return items[i][0] if i is not None else None
 
 
 def relatives(a: str, b: str) -> bool:
@@ -217,19 +305,264 @@ def sure_name(speaker: dict[str, Any]) -> bool:
             or (speaker.get("llm_confidence") or 0) >= MIN_CONFIDENCE)
 
 
+def _cast_spellings(name: str | None, cast: dict[str, Any] | None) -> list[str]:
+    """The cast's other spellings of the one member ``name`` refers to (empty without a cast, a name or a member)."""
+    if not cast or not name:
+        return []
+    from stt.cast import find_member
+
+    member = find_member(name, cast)
+    spellings = [str(member["name"]), *(str(a) for a in member.get("aliases") or [])] if member else []
+    return [x for x in spellings if clean(x) and clean(x) != clean(name)]
+
+
 class VoiceBank:
-    def __init__(self, path: Path, data: dict[str, Any] | None = None) -> None:
+    """A season's (or a show's) voice prints and its person table; ``merge_identities`` off: no fuzzy name merges and
+    no naming / identifying by voice across episodes (anime characters may share an actor)."""
+
+    def __init__(self, path: Path, data: dict[str, Any] | None = None, *, merge_identities: bool = True) -> None:
         self.path = path
-        self.data = data or {"schema": SCHEMA, "prints": [], "conflicts": []}
+        self.data = data or {"schema": SCHEMA, "prints": [], "conflicts": [], "people_version": PEOPLE_VERSION,
+                             "people": {}, "next_person_id": 1}
+        self.merge_identities = merge_identities
 
     @classmethod
-    def load(cls, path: Path) -> "VoiceBank":
+    def load(cls, path: Path, *, merge_identities: bool = True) -> "VoiceBank":
+        """Read a bank (v1 without a person table, or v2); nothing is written until ``save``."""
         if path.exists():
             data = json.loads(path.read_text(encoding="utf-8"))
             if data.get("schema") != SCHEMA:
                 raise ValueError(f"{path}: unknown voice bank schema {data.get('schema')!r}")
-            return cls(path, data)
-        return cls(path)
+            return cls(path, data, merge_identities=merge_identities)
+        return cls(path, merge_identities=merge_identities)
+
+    # ------------------------------------------------------------ person table
+    @property
+    def registry(self) -> dict[str, dict[str, Any]]:
+        """``{person id: {"person_id", "display_name", "aliases", "identity", "gender", "label_ru", "merged_into"}}``;
+        a v1 bank gets it built in memory on first use (see the module doc)."""
+        if not isinstance(self.data.get("people"), dict):
+            self.data["people"] = {}
+            self.data.setdefault("next_person_id", 1)
+            self._build_registry()
+        self.data["people_version"] = PEOPLE_VERSION
+        for p in self.prints:  # prints an older program added after the table existed
+            if not is_person_id(p.get("person_id")) or p["person_id"] not in self.data["people"]:
+                self._print_person(p)
+        return self.data["people"]
+
+    def _allocate(self, wanted: str | None = None) -> str:
+        people = self.data["people"]
+        used = [int(k[1:]) for k in people if is_person_id(k)]
+        number = max(int(self.data.get("next_person_id") or 1), max(used, default=0) + 1)
+        pid = wanted if wanted and is_person_id(wanted) and wanted not in people else f"P{number:03d}"
+        self.data["next_person_id"] = max(number, int(pid[1:])) + 1
+        people[pid] = {"person_id": pid, "display_name": None, "aliases": [], "identity": None, "gender": None,
+                       "label_ru": None, "merged_into": None}
+        return pid
+
+    def _display_key(self, person: dict[str, Any]) -> str | None:
+        return person.get("display_name") or person.get("identity")
+
+    def _print_person(self, p: dict[str, Any]) -> str | None:
+        """Bind one print to a person, in the grouping ``people`` always had (first person whose key matches, the
+        fullest spelling names it); ids are allocated in print order."""
+        key = person_key(p)
+        if key is None:
+            return None
+        people = self.data["people"]
+        pid = p.get("person_id") if is_person_id(p.get("person_id")) else None
+        if pid and pid not in people:  # an id the table lost: keep it
+            self._allocate(pid)
+        if pid is None:
+            pid = next((k for k, x in people.items() if not x.get("merged_into")
+                        and (k2 := self._display_key(x)) and same_key(k2, key, self.merge_identities)), None)
+        if pid is None:
+            pid = self._allocate()
+        person = people[self.canonical(pid)]
+        name = clean(p.get("name"))
+        if name:
+            if not person.get("display_name"):
+                person.update(display_name=name, label_ru=p.get("label_ru") or person.get("label_ru"))
+            elif len(name) > len(person["display_name"]) and not person.get("name_manual"):
+                old = person["display_name"]
+                person.update(display_name=name, label_ru=p.get("label_ru") or person.get("label_ru"))
+                self._alias(person, old)
+            elif name != person["display_name"]:
+                self._alias(person, name)
+        elif is_identity(p.get("identity")) and not person.get("identity"):
+            person["identity"] = p["identity"]
+        if person.get("gender") is None:
+            person["gender"] = p.get("gender")
+        if not is_person_id(p.get("person_id")):
+            p["person_id"] = person["person_id"]
+        return person["person_id"]
+
+    def _build_registry(self) -> None:
+        for p in self.prints:
+            self._print_person(p)
+
+    @staticmethod
+    def _alias(person: dict[str, Any], name: str | None) -> None:
+        name = clean(name)
+        if name and name != person.get("display_name") and name not in person["aliases"]:
+            person["aliases"].append(name)
+
+    def canonical(self, pid: str | None) -> str | None:
+        """The person id after the merge redirects (``merged_into``); None for an unknown id."""
+        if pid and not isinstance(self.data.get("people"), dict):
+            self.registry  # noqa: B018 - build the table of a v1 bank
+        people = self.data.get("people") or {}
+        seen: set[str] = set()
+        while pid in people and people[pid].get("merged_into") and pid not in seen:
+            seen.add(pid)
+            pid = people[pid]["merged_into"]
+        return pid if pid in people else None
+
+    def person(self, value: str | None) -> dict[str, Any] | None:
+        """The table entry of a person id, identity or name (``find_person``)."""
+        pid = self.find_person(value)
+        return self.registry[pid] if pid else None
+
+    def find_person(self, value: str | None, aliases: Collection[str] = ()) -> str | None:
+        """The person id of a person id, identity or name (also of one of ``aliases``: the cast's other spellings).
+
+        A person id resolves first, then an identity (exactly), then a name: exact display name or alias first, then a
+        ``same_person`` spelling of the display name when ``merge_identities`` is on. Of several people with one name
+        the first is taken (people sharing a name are told apart by their ids only)."""
+        if not value:
+            return None
+        value = clean(value)
+        people = self.registry
+        if is_person_id(value):
+            return self.canonical(value)
+        live = [(k, x) for k, x in people.items() if not x.get("merged_into")]
+        if is_identity(value):
+            hit = next((k for k, x in people.items() if x.get("identity") == value), None)
+            return self.canonical(hit)
+        spellings = [value, *(clean(a) for a in aliases if clean(a))]
+        for spelling in spellings:
+            low = spelling.casefold()
+            hit = next((k for k, x in live if (x.get("display_name") or "").casefold() == low
+                        or low in (a.casefold() for a in x.get("aliases", []))), None)
+            if hit:
+                return hit
+        if self.merge_identities:
+            for spelling in spellings:
+                # the display name only, as ``people`` always grouped: a short alias ("Jeff") would pull in strangers
+                hit = next((k for k, x in live if x.get("display_name") and same_person(spelling, x["display_name"])),
+                           None)
+                if hit:
+                    return hit
+        return None
+
+    def register_person(self, name: str | None = None, identity: str | None = None, *, gender: str | None = None,
+                        label_ru: str | None = None, aliases: Collection[str] = (), person_id: str | None = None,
+                        distinct: bool = False) -> str:
+        """The person id of a named person or an anonymous ``V<k>`` voice, allocated once (``P001``, ...).
+
+        ``person_id`` (a known id) binds to that person: an anonymous one takes ``name`` (the promotion of ``V01`` to
+        a name keeps the id), a named one keeps its display name and learns ``name`` as an alias. Without it the person
+        is found by identity, then by name or ``aliases`` (``find_person``); ``distinct`` always allocates a new id
+        (a second person of the same name: twins, two "Alex")."""
+        people = self.registry
+        name = clean(name) or None
+        identity = identity if is_identity(identity) else None
+        pid = self.canonical(person_id) if person_id else None
+        if pid is None and person_id and is_person_id(person_id):
+            pid = self._allocate(person_id)
+        if pid is None and identity and not distinct:
+            pid = self.find_person(identity)
+        if pid is None and name and not distinct:
+            pid = self.find_person(name, aliases)
+        if pid is None:
+            pid = self._allocate()
+        person = people[pid]
+        if name:
+            if not person.get("display_name"):
+                person["display_name"] = name
+            elif (self.merge_identities and same_person(name, person["display_name"])
+                  and len(name) > len(person["display_name"]) and not person.get("name_manual")):
+                old = person["display_name"]
+                person["display_name"] = name
+                self._alias(person, old)
+            else:
+                self._alias(person, name)
+        for alias in aliases:
+            self._alias(person, alias)
+        if identity and not person.get("identity"):
+            person["identity"] = identity
+        if gender in ("male", "female") and person.get("gender") not in ("male", "female"):
+            person["gender"] = gender
+        if label_ru and (not person.get("label_ru") or name == person.get("display_name")):
+            person["label_ru"] = label_ru
+        return pid
+
+    def rename_person(self, value: str, name: str, aliases: Collection[str] = ()) -> str:
+        """Give a person (id, identity or name) a new display name by hand; the id stays, the old name becomes an
+        alias and the person's prints carry the new name (older readers key by name). ``KeyError`` for nobody."""
+        pid = self.find_person(value)
+        if pid is None:
+            raise KeyError(value)
+        person = self.registry[pid]
+        old = person.get("display_name")
+        person.update(display_name=clean(name), name_manual=True)
+        person["aliases"] = [a for a in person["aliases"] if a != clean(name)]
+        self._alias(person, old)
+        for alias in aliases:
+            self._alias(person, alias)
+        for p in self.prints:
+            if self.canonical(p.get("person_id")) == pid:
+                p["name"] = clean(name)
+        return pid
+
+    def merge_people(self, source: str, target: str) -> str:
+        """Fold person ``source`` into ``target`` by hand (``merged_into`` redirect; both ids keep resolving to the
+        target). Automatic code never calls it."""
+        src, dst = self.find_person(source), self.find_person(target)
+        if src is None or dst is None:
+            raise KeyError(source if src is None else target)
+        if src != dst:
+            people = self.registry
+            people[src]["merged_into"] = dst
+            for alias in (people[src].get("display_name"), *people[src].get("aliases", [])):
+                self._alias(people[dst], alias)
+            if people[src].get("identity") and not people[dst].get("identity"):
+                people[dst]["identity"] = people[src]["identity"]
+        return dst
+
+    def card_person(self, card: dict[str, Any], earlier: dict[str, Any] | None = None, *, allocate: bool = True,
+                    trusted: bool = False, aliases: Collection[str] = ()) -> str | None:
+        """The person id of a speaker card (None: no name or identity, or ``allocate`` off and nobody known).
+
+        A ``person_id`` on the card is kept when it fits the card (same identity, a matching name, or an anonymous
+        person taking a name nobody else has) or when ``trusted`` (a person set it). ``earlier`` (this card's print of
+        the earlier run of the episode) passes its id on the same way: ``V01`` named on a rerun keeps its id.
+        ``aliases``: the cast's other spellings of the card's name ("Kilby" for "Danny Kilby")."""
+        key = person_key(card)
+        if key is None:
+            return None
+        name = clean(card.get("name")) or None
+        identity = None if name else card.get("identity")
+        people = self.registry
+        for hint, trust in ((card.get("person_id"), trusted), ((earlier or {}).get("person_id"), False)):
+            pid = self.canonical(hint) if is_person_id(hint) else None
+            if pid is None:
+                continue
+            person = people[pid]
+            fits = trust or (identity is not None and person.get("identity") == identity)
+            if not fits and name:
+                display = person.get("display_name")
+                fits = bool(display and same_key(name, display, self.merge_identities)) or any(
+                    same_key(name, a, False) for a in person.get("aliases", [])) or (
+                    not person.get("display_name") and self.find_person(name) in (None, pid))
+            if fits:
+                return self.register_person(name, identity, gender=card.get("gender"), label_ru=card.get("label_ru"),
+                                            person_id=pid, aliases=aliases) if allocate else pid
+        if not allocate:
+            return self.find_person(key, aliases)
+        return self.register_person(name, identity, gender=card.get("gender"), label_ru=card.get("label_ru"),
+                                    aliases=aliases)
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -247,10 +580,11 @@ class VoiceBank:
             if p["episode"] == episode or not p.get("name"):
                 continue
             score = round(float(probe @ _unit(p["embedding"])), 3)
-            entry = next((b for b in best if same_person(b["name"], p["name"])), None)
+            entry = next((b for b in best if same_key(b["name"], p["name"], self.merge_identities)), None)
             if entry is None:
                 best.append({"name": p["name"], "label_ru": p.get("label_ru"), "gender": p.get("gender"),
-                             "score": score, "episode": p["episode"], "speaker": p["speaker"]})
+                             "score": score, "episode": p["episode"], "speaker": p["speaker"],
+                             **({"person_id": p["person_id"]} if is_person_id(p.get("person_id")) else {})})
                 continue
             if len(p["name"]) > len(entry["name"]):  # the fullest spelling names the person
                 entry.update(name=p["name"], label_ru=p.get("label_ru") or entry["label_ru"])
@@ -293,6 +627,8 @@ class VoiceBank:
         """
         from stt.tribes import is_nonperson_name
 
+        self.registry  # noqa: B018 - a v1 bank gets its person table before this episode's prints go
+        earlier = {p["speaker"]: p for p in self.prints if p["episode"] == episode}
         self.data["prints"] = [p for p in self.prints if p["episode"] != episode]
         self.data["conflicts"] = [c for c in self.data.get("conflicts", []) if c["episode"] != episode]
         added = 0
@@ -310,8 +646,11 @@ class VoiceBank:
                   and is_nonperson_name(s["name"], cast=cast, nonpersons=nonpersons)):
                 log.info("voice bank: no print of %s %s: a tribe or a group, not a person", s["id"], s["name"])
                 continue
+            s["person_id"] = self.card_person(s, earlier.get(s["id"]), trusted=s["id"] in keep,
+                                              aliases=_cast_spellings(s.get("name"), cast))
             self.prints.append({
-                "episode": episode, "speaker": s["id"], "name": s.get("name") if not identity else None,
+                "episode": episode, "speaker": s["id"], "person_id": s["person_id"],
+                "name": s.get("name") if not identity else None,
                 "identity": identity, "label_ru": s.get("label_ru") if not identity else None,
                 "gender": s.get("gender"), "speech_s": round(speech_s, 2),
                 "source": "identity" if identity else s.get("name_source") or "llm",
@@ -319,6 +658,15 @@ class VoiceBank:
                 "cues": s.get("cues"), "samples": reference_samples(s["id"], records),
             })
             added += 1
+        printed = {p["speaker"] for p in self.prints if p["episode"] == episode}
+        for s in speakers:  # cards without a print of their own: the id of a person the bank already knows
+            if s["id"] not in printed:
+                pid = self.card_person(s, None, allocate=False, aliases=_cast_spellings(s.get("name"), cast)) \
+                    if person_key(s) else None
+                if pid:
+                    s["person_id"] = pid
+                else:
+                    s.pop("person_id", None)
         for s in speakers:
             if s.get("voice_bank_conflict"):
                 self.data["conflicts"].append({"episode": episode, "speaker": s["id"], "name": s.get("name"),
@@ -326,23 +674,26 @@ class VoiceBank:
         return added
 
     def people(self) -> list[dict[str, Any]]:
-        """Per person (name, else identity): episodes, total speech and the reference stretches, longest first."""
-        people: list[dict[str, Any]] = []
+        """Per person (``person_id``; name, else identity): episodes, total speech and the reference stretches, longest
+        first."""
+        registry = self.registry
+        by_id: dict[str, dict[str, Any]] = {}
         for p in self.prints:
-            key = person_key(p)
-            if key is None:
+            pid = self.canonical(p.get("person_id"))
+            if pid is None or person_key(p) is None:
                 continue
-            person = next((x for x in people if same_key(person_key(x) or "", key)), None)
+            person = by_id.get(pid)
             if person is None:
-                person = {"name": p.get("name"), "identity": None if p.get("name") else key,
-                          "label_ru": p.get("label_ru"), "gender": p.get("gender"),
+                entry = registry[pid]
+                name = entry.get("display_name")
+                person = {"person_id": pid, "name": name, "identity": None if name else entry.get("identity"),
+                          "label_ru": entry.get("label_ru") if name else None, "gender": entry.get("gender"),
                           "episodes": [], "speech_s": 0.0, "samples": []}
-                people.append(person)
-            elif p.get("name") and len(p["name"]) > len(person["name"] or ""):
-                person.update(name=p["name"], label_ru=p.get("label_ru") or person["label_ru"])
+                by_id[pid] = person
             person["episodes"].append(p["episode"])
             person["speech_s"] += p.get("speech_s") or 0
             person["samples"] += [{"episode": p["episode"], **x} for x in p.get("samples", [])]
+        people = list(by_id.values())
         for person in people:
             person["episodes"] = sorted(set(person["episodes"]))
             person["samples"].sort(key=lambda x: -(x["end"] - x["start"]))
@@ -361,8 +712,9 @@ def attach_matches(speakers: list[dict[str, Any]], bank: VoiceBank, episode: str
             s.pop("voice_bank", None)
 
 
-def resolve(speakers: list[dict[str, Any]]) -> list[str]:
-    """After LLM naming: fill unnamed clusters from strong matches, flag contradicted ones."""
+def resolve(speakers: list[dict[str, Any]], merge: bool = True) -> list[str]:
+    """After LLM naming: fill unnamed clusters from strong matches, flag contradicted ones. ``merge`` off
+    (``voice_bank.merge_identities``: anime) names nobody by voice; contradictions are still flagged."""
     notes = []
     for s in speakers:
         matches = s.get("voice_bank") or []
@@ -372,7 +724,7 @@ def resolve(speakers: list[dict[str, Any]]) -> list[str]:
         top = matches[0]
         clear = len(matches) < 2 or top["score"] - matches[1]["score"] >= MARGIN
         if not s.get("name"):
-            if clear:
+            if clear and merge:
                 s.update(name=top["name"], label_ru=top.get("label_ru") or s.get("label_ru"),
                          name_source="voice_bank",
                          name_evidence=f"voice bank: {top['score']:.2f} with {top['speaker']} of {short(top['episode'])}")
@@ -409,7 +761,8 @@ def resolve_identities(speakers: list[dict[str, Any]], bank: VoiceBank, episode:
     taken: set[str] = set()
     notes = []
     for s in sorted(eligible, key=lambda c: -print_speech_s(c, records)):
-        matches = [m for m in bank.match_identities(s["embedding"], episode) if m["identity"] not in taken]
+        matches = [m for m in bank.match_identities(s["embedding"], episode) if m["identity"] not in taken] \
+            if bank.merge_identities else []  # merge off: a voice is never another episode's identity by sound
         if matches and matches[0]["score"] >= STRONG and (len(matches) < 2 or matches[0]["score"] - matches[1]["score"] >= MARGIN):
             top = matches[0]
             identity = top["identity"]
@@ -431,7 +784,9 @@ def resolve_identities(speakers: list[dict[str, Any]], bank: VoiceBank, episode:
 def recheck(bank: VoiceBank) -> list[dict[str, Any]]:
     """Prints whose voice more other episodes know under another name (in at least MIN_SUPPORT, with a
     similarity of RECHECK_SCORE or more); relatives with one surname are never renamed into each other."""
-    suggestions = []
+    suggestions: list[dict[str, Any]] = []
+    if not bank.merge_identities:  # people are never renamed into each other by voice
+        return suggestions
     named = [p for p in bank.prints if p.get("name")]  # identities have no name to suggest or to suggest against
     for p in named:
         probe = _unit(p["embedding"])
@@ -578,7 +933,8 @@ def person_embedding(episode_dir: Path, speaker: str, records: list[dict[str, An
 
 
 def refresh_episode(bank_path: Path, episode_dir: Path, device: str = "cuda",
-                    embed: "Callable[[np.ndarray, int], np.ndarray] | None" = None) -> int:
+                    embed: "Callable[[np.ndarray, int], np.ndarray] | None" = None, *,
+                    merge_identities: bool = True) -> int:
     """Rebuild the bank's prints of one episode from its final ``speakers.json`` / ``subs.en.json`` (after the season
     voices stage, which renumbers the speakers and gives every person one speaker). Returns the number of prints.
 
@@ -589,7 +945,7 @@ def refresh_episode(bank_path: Path, episode_dir: Path, device: str = "cuda",
     """
     speakers = json.loads((episode_dir / "speakers.json").read_text(encoding="utf-8"))
     records = json.loads((episode_dir / "subs.en.json").read_text(encoding="utf-8"))
-    bank = VoiceBank.load(bank_path)
+    bank = VoiceBank.load(bank_path, merge_identities=merge_identities)
     earlier = [p for p in bank.prints if p["episode"] == episode_dir.name]
     for s in speakers:
         key = person_key(s)
@@ -636,17 +992,22 @@ def _read_media(media: str, start: float, duration: float, rate: int, channels: 
     return np.frombuffer(raw, dtype=np.float32).reshape(-1, channels).T
 
 
-def locate_person(episode_dir: Path, key: str, speaker: str) -> tuple[set[str], str, str]:
+def locate_person(episode_dir: Path, key: str, speaker: str,
+                  person_id: str | None = None) -> tuple[set[str], str, str]:
     """Where a person speaks in an episode: (speaker ids, cues file, speakers file).
 
     A print carries the speaker id of the first pass, but the season voices stage (``stt.season_voices``)
-    renumbers the speakers of the current files. So the person is found by name (or identity) among the current
-    cards; without a card of that person the first-pass files (``*.before_voices.json``) are read with the print's id.
+    renumbers the speakers of the current files. So the person is found by ``person_id`` (when given), else by name
+    (or identity) among the current cards without another person id; without a card of that person the first-pass
+    files (``*.before_voices.json``) are read with the print's id.
     """
     speakers_path = episode_dir / "speakers.json"
     if speakers_path.exists():
         cards = json.loads(speakers_path.read_text(encoding="utf-8"))
-        ids = {s["id"] for s in cards if person_key(s) and same_key(person_key(s) or "", key)}
+        ids = {s["id"] for s in cards if person_id and s.get("person_id") == person_id}
+        if not ids:
+            ids = {s["id"] for s in cards if person_key(s) and same_key(person_key(s) or "", key)
+                   and not (person_id and is_person_id(s.get("person_id")) and s["person_id"] != person_id)}
         if ids:
             return ids, "subs.en.json", "speakers.json"
     first = ("subs.en" + FIRST_PASS + ".json", "speakers" + FIRST_PASS + ".json")
@@ -731,8 +1092,15 @@ def load_manual(out_dir: Path) -> list[dict[str, Any]]:
     return load_json_list(out_dir / "manual.json")
 
 
-def has_manual(manual: list[dict[str, Any]], key: str) -> bool:
-    return any(same_key(person_key(m) or "", key) for m in manual)
+def has_manual(manual: list[dict[str, Any]], key: str, person_id: str | None = None,
+               bank: "VoiceBank | None" = None) -> bool:
+    """Whether a person (key, and ``person_id`` when known) has a hand-made clip (``find_entry``)."""
+    if not key and not person_id:
+        return False
+    wanted: dict[str, Any] = {"person_id": person_id} if person_id else {}
+    if key:
+        wanted["identity" if is_identity(key) else "name"] = key
+    return find_entry(manual, wanted, bank) is not None
 
 
 def write_index(out_dir: Path, auto: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -741,7 +1109,8 @@ def write_index(out_dir: Path, auto: list[dict[str, Any]]) -> list[dict[str, Any
     Always the last file a clip change writes: stt.run compares its time to decide which episodes to voice again.
     """
     manual = load_manual(out_dir)
-    index = [r for r in auto if r.get("source") != "manual" and not has_manual(manual, person_key(r) or "")]
+    index = [r for r in auto if r.get("source") != "manual"
+             and not has_manual(manual, person_key(r) or "", r.get("person_id"))]
     index += [{k: v for k, v in m.items() if k != "replaced"} for m in manual]
     index.sort(key=lambda r: person_key(r) or "")
     write_if_changed(out_dir / "references.json", json.dumps(index, ensure_ascii=False, indent=1) + "\n")
@@ -807,16 +1176,18 @@ def clip_states(bank_path: Path, out_dir: Path | None = None) -> list[dict[str, 
     index = load_json_list(out_dir / "references.json")
     missing = load_missing(out_dir)
     rows: list[dict[str, Any]] = []
-    people = {person_key(p) or "": p for p in bank.people()}
-    extra = [k for k in dict.fromkeys(person_key(r) for r in index)
-             if k and not any(same_key(k, n) for n in people)]
-    for key in [*people, *extra]:
-        person = people.get(key, {})
-        ref = next((r for r in index if same_key(person_key(r) or "", key)), None)
+    people = bank.people()
+    found = [find_entry(index, p, bank) for p in people]
+    extra = [r for r in index if not any(r is f for f in found) and person_key(r)
+             and find_entry(people, r, bank) is None]
+    for person, ref in [*zip(people, found), *(({}, r) for r in extra)]:
+        key = person_key(person) or person_key(ref) or ""
         known = ref or person
+        pid = person.get("person_id") or (ref or {}).get("person_id")
         row: dict[str, Any] = {"name": None if is_identity(key) else key, "identity": key if is_identity(key) else None,
                                "label_ru": known.get("label_ru"), "gender": known.get("gender"),
-                               "speech_s": round(person.get("speech_s", 0.0), 1)}
+                               "speech_s": round(person.get("speech_s", 0.0), 1),
+                               **({"person_id": pid} if pid else {})}
         if ref:
             row.update(state="manual" if ref.get("source") == "manual" else "auto", wav=str(out_dir / ref["wav"]),
                        text=ref.get("text"), episode=ref.get("episode"), start=ref.get("start"), score=ref.get("score"),
@@ -951,7 +1322,8 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
     index_path = out_dir / "references.json"
     index: list[dict[str, Any]] = []
     if (only or missing) and index_path.exists():  # keep the other people's clips
-        index = [r for r in json.loads(index_path.read_text(encoding="utf-8")) if person_key(r) != only]
+        index = [r for r in json.loads(index_path.read_text(encoding="utf-8"))
+                 if not only or (person_key(r) != only and r.get("person_id") != only)]
     if missing and not only:
         kept: list[dict[str, Any]] = []
         for ref in index:
@@ -974,15 +1346,17 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
     rejected = {(r["episode"], round(r["start"], 2)) for r in load_rejected(out_dir)}
     for person in bank.people():
         key = person_key(person) or ""
-        if (only and key != only) or key in have:
+        pid = person.get("person_id")
+        if (only and key != only and pid != only) or key in have:
             if key in have:
                 why_missing.pop(key, None)
             continue
-        if has_manual(manual, key):
+        if has_manual(manual, key, pid, bank):
             log.info("%s: has a clip made by hand, kept (stt.voice_bank --remove-manual returns to automatic)", key)
             why_missing.pop(key, None)
             continue
-        mine = [p for p in bank.prints if same_key(person_key(p) or "", key)]
+        mine = [p for p in bank.prints if bank.canonical(p.get("person_id")) == pid] if pid else \
+            [p for p in bank.prints if same_key(person_key(p) or "", key)]
         prints = [_unit(p["embedding"]) for p in mine]
         why = {"episodes": 0, "stretches": 0, "rejected": 0, "other_voices": 0, "low_score": 0, "noisy": 0,
                "quiet": 0, "broken": 0, "unchecked": 0}
@@ -994,7 +1368,7 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
             episode_dir = bank.path.parent / p["episode"]
             if not (episode_dir / "audio.wav").exists() or not (episode_dir / "subs.en.json").exists():
                 continue
-            ids, subs_file, speakers_file = locate_person(episode_dir, key, p["speaker"])
+            ids, subs_file, speakers_file = locate_person(episode_dir, key, p["speaker"], pid)
             if (p["episode"], tuple(sorted(ids)), subs_file) in searched:  # two prints of one person
                 continue
             searched.add((p["episode"], tuple(sorted(ids)), subs_file))
@@ -1113,7 +1487,9 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
         heard = transcribe_clip(transcriber, voice)
         text = heard or _words(bank.path.parent / best["episode"], best["start"], best["end"]) or best["text"]
         write_text_atomic(out_dir / f"{stem}.txt", text + "\n")
-        index.append({"name": person.get("name"), "identity": person.get("identity"), "label_ru": person.get("label_ru"), "gender": person.get("gender"),
+        index.append({"name": person.get("name"), "identity": person.get("identity"),
+                      **({"person_id": pid} if pid else {}),
+                      "label_ru": person.get("label_ru"), "gender": person.get("gender"),
                       "wav": f"{stem}.wav", "text": text, "candidates": len(candidates),
                       **{k: best[k] for k in ("episode", "speaker", "start", "end", "score", "min_window", "music_db",
                                               "calmness", "rank")},
@@ -1200,15 +1576,20 @@ def main(argv: list[str] | None = None) -> int:
                         help="Rebuild this episode's prints from its final speakers (people named by the subtitles "
                              "or the season voices get one too)")
     parser.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
+    parser.add_argument("--no-merge-identities", action="store_true",
+                        help="Never merge people by fuzzy name or by voice (voice_bank.merge_identities: false)")
     parser.add_argument("--recheck", action="store_true", help="List prints other episodes know by another name")
     parser.add_argument("--write-overrides", action="store_true",
                         help="With --recheck: write the renames into the episodes' speakers.override.json")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
     if args.refresh_episode:
-        refresh_episode(args.bank, args.refresh_episode, args.device)
+        if args.no_merge_identities:
+            refresh_episode(args.bank, args.refresh_episode, args.device, merge_identities=False)
+        else:
+            refresh_episode(args.bank, args.refresh_episode, args.device)
         return 0
-    bank = VoiceBank.load(args.bank)
+    bank = VoiceBank.load(args.bank, merge_identities=False) if args.no_merge_identities else VoiceBank.load(args.bank)
     if args.manual_clip or args.remove_manual:
         from stt.manual_clip import run_cli
 

@@ -292,18 +292,23 @@ def update_records(records: list[dict[str, Any]], speakers: list[dict[str, Any]]
         if speaker:
             record["gender"] = speaker.get("gender", "unknown")
             record["speaker_name"] = speaker.get("label_ru") or speaker.get("name")
+            if speaker.get("person_id"):  # the permanent person (stt.voice_bank) beside the local id
+                record["person_id"] = speaker["person_id"]
+            else:
+                record.pop("person_id", None)
 
 
 def name_speakers(
     folder: Path, model: str, *, use_llm: bool = True, reasoning: str | None = None, glossary: str = "",
     bank_path: Path | None = None, cast_path: Path | None = None, saved_llm: bool = False,
-    identities: bool = True, nonperson_guard: Any = None,
+    identities: bool = True, nonperson_guard: Any = None, merge_identities: bool = True,
 ) -> list[dict[str, Any]]:
     """Name the speakers of ``folder`` (see the module doc). ``nonperson_guard``: ``stt.tribes.NonpersonGuard`` (None: no
-    guard, names are taken as given)."""
+    guard, names are taken as given). ``merge_identities`` off (anime): the voice bank names nobody by voice and merges
+    no names by spelling. Cards the bank knows carry its permanent ``person_id``."""
     speakers_path, subs_path = folder / "speakers.json", folder / "subs.en.json"
     speakers, records = load_json(speakers_path), load_json(subs_path)
-    bank = voice_bank.VoiceBank.load(bank_path) if bank_path else None
+    bank = voice_bank.VoiceBank.load(bank_path, merge_identities=merge_identities) if bank_path else None
     cast = load_json(cast_path) if cast_path and cast_path.exists() else None
     nonpersons = nonperson_guard.names(cast) if nonperson_guard is not None else None
     if bank is not None:
@@ -333,7 +338,7 @@ def name_speakers(
         log.info("names: %s", note)
     apply_subtitle_names(speakers, cast, russian_names(folder), nonpersons)
     if bank is not None:
-        for note in voice_bank.resolve(speakers):
+        for note in voice_bank.resolve(speakers, merge=merge_identities):
             log.info("voice bank: %s", note)
     apply_cast_host(speakers, cast, protected)
     apply_overrides(speakers, overrides)  # before the merge: a card a person named is the one others point to
@@ -375,6 +380,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--cast", type=Path, default=None, help="Season cast from the web (stt.cast)")
     parser.add_argument("--no-identities", action="store_true",
                         help="Do not give unnamed voices season identities (V01, ...) in the voice bank")
+    parser.add_argument("--no-merge-identities", action="store_true",
+                        help="Never name a voice by the bank's prints or merge names by spelling (anime)")
     parser.add_argument("--saved-llm", action="store_true",
                         help="Apply the saved speakers.llm.json instead of asking the LLM again")
     parser.add_argument(
@@ -392,7 +399,7 @@ def main(argv: list[str] | None = None) -> None:
     glossary = Path(args.glossary).read_text(encoding="utf-8") if args.glossary else ""
     name_speakers(Path(args.folder), args.model, use_llm=not args.no_llm, reasoning=reasoning, glossary=glossary,
                   bank_path=args.voice_bank, cast_path=args.cast, saved_llm=args.saved_llm,
-                  identities=not args.no_identities,
+                  identities=not args.no_identities, merge_identities=not args.no_merge_identities,
                   nonperson_guard=NonpersonGuard.from_args(args.nonpersons, args.nonperson_extra))
 
 

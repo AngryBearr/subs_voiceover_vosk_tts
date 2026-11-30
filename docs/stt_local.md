@@ -855,6 +855,17 @@ named person: it gets a season voice (`diarizer_label` `V:V03`), and its words a
 the pipeline finds later stays the primary key, and nothing changes for named people. Switch off with
 `"voice_bank": {"identities": false}` in `stt_config.json` (`stt.speakers --no-identities`).
 
+Permanent person ids: the bank's `people` table gives every person (a name or an anonymous `V<k>`) one opaque id
+(`P001`, `P002`, ...) once. It is kept apart from the display name and the voice identity: naming `V01` later, a cast
+alias ("Kilby" -> "Danny Kilby") or a rename keeps the id, so the person's clip (`references.json`), hand-made clip
+(`manual.json`), Russian sample (`ru_samples.json`) and stand-in voice (`standins.json`) stay bound to it. Speaker
+cards and subtitle rows carry `person_id` beside the local `S01` id and `speaker_name`; every lookup takes a person id
+first, then an identity, then a name, and the files still write `name` / `identity`, so older readers keep working. A
+bank written before the table (v1) is read as it is: the table is built in memory and reaches the disk only when the
+bank is saved by a run. `"voice_bank": {"merge_identities": false}` (anime: characters may share an actor) never merges
+names by spelling and never names or identifies a voice by another episode's print (`stt.speakers` /
+`stt.voice_bank --no-merge-identities`); the default `true` keeps today's behaviour.
+
 **Show profiles.** The base config keeps the Survivor behaviour: `voice_bank.identities` and `voice_bank.stitch` are
 off and `voiceover.engines.f5` has no `standin_pool`. `shows` holds per-show settings that are merged on top when the
 video's path contains the key's words (the same matching as `subtitles.imdb`; `--show <name>` forces a profile,

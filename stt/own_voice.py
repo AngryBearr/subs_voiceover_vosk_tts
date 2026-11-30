@@ -256,13 +256,39 @@ def _strip_tail(wav: Path) -> float:
     return min(end, len(data)) / rate
 
 
-def _reusable(meta: Path, wav: Path, ranges: list[Span]) -> bool:
+def speaker_person(episode_dir: Path, speaker: str) -> dict[str, str]:
+    """Who a local speaker id is now (``speakers.json``): its ``person_id`` / ``name`` / ``identity`` / ``label_ru``.
+    The local id alone means nothing across runs: the season voices stage renumbers the speakers."""
+    path = episode_dir / "speakers.json"
+    try:
+        cards = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+    except (OSError, ValueError):
+        cards = []
+    card = next((c for c in cards if c.get("id") == speaker), {})
+    return {k: str(card[k]) for k in ("person_id", "name", "identity", "label_ru") if card.get(k)}
+
+
+def same_person(old: dict[str, Any] | None, now: dict[str, str]) -> bool:
+    """Whether a cached prompt's person (``person`` of its json) is the speaker's person now: the ids must agree when
+    both have one, else the names, else the identities. A prompt of an older version without ``person`` is judged by
+    its source ranges alone (the same stretches of audio are the same voice)."""
+    if old is None:
+        return True
+    for key in ("person_id", "name", "identity"):
+        if old.get(key) or now.get(key):
+            return old.get(key) == now.get(key)
+    return True
+
+
+def _reusable(meta: Path, wav: Path, ranges: list[Span], person: dict[str, str] | None = None) -> bool:
+    """Whether the cached prompt was cut from the same ranges for the same person (not just the same local id)."""
     try:
         old = json.loads(meta.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     return (wav.is_file() and wav.stat().st_size > 44 and old.get("version") == FILE_VERSION
-            and [tuple(r) for r in old.get("ranges", [])] == [tuple(r) for r in ranges])
+            and [tuple(r) for r in old.get("ranges", [])] == [tuple(r) for r in ranges]
+            and same_person(old.get("person"), person or {}))
 
 
 def build_prompts(episode_dir: Path, speakers: list[str], config: dict[str, Any], device: str = "cuda",
@@ -306,13 +332,14 @@ def build_prompts(episode_dir: Path, speakers: list[str], config: dict[str, Any]
             why[speaker] = "no range long enough to cut"
             continue
         media_ranges = [(a + offset, b + offset) for a, b in ranges]
-        info: dict[str, Any] = {"version": FILE_VERSION, "ranges": media_ranges, "speaker": speaker,
+        person = speaker_person(episode_dir, speaker)
+        info: dict[str, Any] = {"version": FILE_VERSION, "ranges": media_ranges, "speaker": speaker, "person": person,
                                 "seconds": round(selection.seconds, 2),
                                 "cosines": [round(c, 3) for _, c in selection.kept],
                                 "spans_total": len(spans), "spans_chosen": len(selection.kept),
                                 "spans_dropped": len(selection.dropped),
                                 "dropped_cosines": [round(c, 3) for _, c in selection.dropped], "reason": None}
-        if not _reusable(meta, wav, media_ranges):
+        if not _reusable(meta, wav, media_ranges, person):
             models = models or ClipModels(device)
             try:
                 clip = make_manual_clip(media, media_ranges, wav, device=device, text="", models=models)
@@ -362,8 +389,9 @@ def russian_sample(episode_dir: Path, speaker: str, prompt_wav: Path, *, takes: 
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     offset = float(json.loads((episode_dir / "source.json").read_text(encoding="utf-8")).get("start") or 0.0)
     rows = json.loads((episode_dir / "subs.ru.json").read_text(encoding="utf-8"))  # on the decoded-audio timeline
+    person = meta.get("person") or speaker_person(episode_dir, speaker)
     text = ru_samples.russian_text(rows, {"pieces": [(a - offset, b - offset) for a, b in meta["ranges"]],
-                                          "speaker": speaker})
+                                          "speaker": speaker, **{k: v for k, v in person.items() if k != "identity"}})
     if not text:
         fail("no Russian text")
         return None
@@ -371,7 +399,7 @@ def russian_sample(episode_dir: Path, speaker: str, prompt_wav: Path, *, takes: 
     prompt_hash = _sha256(prompt_wav)
     old = meta.get("sample") or {}
     if (sample.is_file() and text_path.is_file() and old.get("prompt_sha256") == prompt_hash
-            and old.get("text") == text):
+            and old.get("text") == text and same_person(old.get("person"), person)):
         log.info("own-voice sample %s: reused", speaker)
         return sample
     with tempfile.TemporaryDirectory(dir=prompt_wav.parent) as tmp_name:
@@ -403,7 +431,8 @@ def russian_sample(episode_dir: Path, speaker: str, prompt_wav: Path, *, takes: 
     sf.write(str(sample), ru_samples.finish(best.pop("audio")), ru_samples.RATE, subtype="PCM_16")
     write_text_atomic(text_path, text + "\n")
     meta["sample"] = {"text": text, "take": best["take"], "cer": best["cer"], "similarity": best["similarity"],
-                      "speech_s": best["speech_s"], "takes": len(scored), "prompt_sha256": prompt_hash}
+                      "speech_s": best["speech_s"], "takes": len(scored), "prompt_sha256": prompt_hash,
+                      "person": person}
     write_text_atomic(meta_path, json.dumps(meta, ensure_ascii=False, indent=1) + "\n")
     log.info("own-voice sample %s: take %d of %d, CER %.1f%%, similarity %.3f, %.1f s: %s", speaker, best["take"],
              len(scored), 100 * best["cer"], best["similarity"], best["speech_s"], text)

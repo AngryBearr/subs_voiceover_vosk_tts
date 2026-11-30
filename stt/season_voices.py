@@ -76,10 +76,11 @@ def cast_spellings(name: str, cast: dict[str, Any] | None) -> list[str]:
     return [str(member["name"]), *(str(a) for a in member.get("aliases") or [])] if member else []
 
 
-def group_names(counts: dict[str, int], cast: dict[str, Any] | None = None) -> dict[str, str]:
+def group_names(counts: dict[str, int], cast: dict[str, Any] | None = None, merge: bool = True) -> dict[str, str]:
     """Raw speaker name (or identity) -> person key. Spellings of one name (``voice_bank.same_person``: "Jon"/"John Misch", "Jeff"/"Jeff
     Probst") are one person, keyed by the spelling with most words (the longer one on a tie); so are names the cast
-    lists as one member's name and aliases ("Danny Kilby" / "Kilby", S51)."""
+    lists as one member's name and aliases ("Danny Kilby" / "Kilby", S51). ``merge`` off
+    (``voice_bank.merge_identities``: anime) keeps every spelling apart except the cast's own aliases of one member."""
     from stt.voice_bank import same_person
 
     keys: list[str] = []
@@ -90,7 +91,7 @@ def group_names(counts: dict[str, int], cast: dict[str, Any] | None = None) -> d
             out[name] = name
             continue
         spellings = cast_spellings(name, cast)
-        key = next((k for k in keys if k == name or same_person(name, k)), None)
+        key = next((k for k in keys if k == name or (merge and same_person(name, k))), None)
         if key is None and spellings:
             key = member_key.get(spellings[0])
         if key is None:
@@ -118,6 +119,7 @@ class SeasonVoices:
     nonpersons: frozenset[str] | None = None  # names that are nobody (``stt.tribes.nonperson_names``); None: no guard
     manual: frozenset[str] = frozenset()  # names preserved by a card-level manual override (never unlocks automatic cards)
     short_hint_repair: bool = False  # ``stt.subtitle_hints.repair_short_lines`` for the subtitle hints
+    merge_identities: bool = True  # off (anime): names match exactly (and by the cast's aliases), never by spelling
 
     def __len__(self) -> int:
         return len(self.names)
@@ -142,6 +144,8 @@ class SeasonVoices:
             return name
         if is_identity(name):
             return None
+        if not self.merge_identities:
+            same_person = lambda a, b: a.casefold() == b.casefold()  # noqa: E731 - exact names only
         order = sorted(range(len(self.names)), key=lambda j: -(self.counts[j] if self.counts else 0))  # no counts while building
         found = next((self.names[j] for j in order if same_person(name, self.names[j])), None)
         if found is None:  # the cast's other spellings of the same member: "Kilby" -> "Danny Kilby"
@@ -474,7 +478,8 @@ def guard_cards(episode: EpisodeData, voices: SeasonVoices) -> list[str]:
 
 # ---------------------------------------------------------------- build
 def fingerprint(folders: list[Path], model: str, min_words: int, cast: dict[str, Any] | None = None,
-                source: str = "all", nonpersons: Collection[str] | None = None, short_repair: bool = False) -> str:
+                source: str = "all", nonpersons: Collection[str] | None = None, short_repair: bool = False,
+                merge_identities: bool = True) -> str:
     """What the voices depend on: the first-pass files, the word embeddings and the subtitles of every episode, the
     season's cast (it turns subtitle labels into people) and, when used, the non-person guard and the short-line repair
     (their defaults leave the fingerprint as it was)."""
@@ -488,6 +493,8 @@ def fingerprint(folders: list[Path], model: str, min_words: int, cast: dict[str,
         digest.update(("|manual:" + json.dumps(per_ep_manual, ensure_ascii=False)).encode())
     if short_repair:
         digest.update(b"|short_hint_repair")
+    if not merge_identities:
+        digest.update(b"|no_merge_identities")
     for folder in sorted(folders):
         sources, _ = first_pass_files(folder)
         parts = [sources["words"], sources["speakers"], embedding_path(folder, model), folder / "subs.source.en.srt",
@@ -535,7 +542,8 @@ def card_words(episode: EpisodeData, voices: SeasonVoices) -> dict[str, list[int
 
 def build_voices(folders: list[Path], model: str = "resnet293", min_words: int = MIN_WORDS,
                  aliases: dict[str, str] | None = None, cast: dict[str, Any] | None = None, source: str = "all", *,
-                 nonpersons: Collection[str] | None = None, short_hint_repair: bool = False) -> SeasonVoices:
+                 nonpersons: Collection[str] | None = None, short_hint_repair: bool = False,
+                 merge_identities: bool = True) -> SeasonVoices:
     """The season's people from the named speakers (and named subtitle lines) of the episodes with a first pass.
     ``source`` "clean": a person with ``min_words`` words under their name cards and on their named subtitle lines gets a
     voice of those words only, not of the whole clusters named after them (S02E05: a 151-cue cluster of several people
@@ -545,7 +553,7 @@ def build_voices(folders: list[Path], model: str = "resnet293", min_words: int =
     guard = frozenset(nonpersons) if nonpersons is not None else None
     manual = manual_names(folders) if guard is not None else frozenset()
     keys = SeasonVoices([], np.zeros((0, 0)), [], model, cast=cast or {}, nonpersons=guard, manual=manual,
-                        short_hint_repair=short_hint_repair)
+                        short_hint_repair=short_hint_repair, merge_identities=merge_identities)
     episodes = [e for e in (load_episode(f, model) for f in folders) if e is not None]
     for episode in episodes:
         guard_cards(episode, keys)
@@ -553,9 +561,10 @@ def build_voices(folders: list[Path], model: str = "resnet293", min_words: int =
     for episode in episodes:
         for name, n in Counter(n for n, w in zip(episode.word_keys(), episode.words) if n and w.source != "ocr").items():
             totals[name] += n
-    key_of = group_names(dict(totals), cast)
+    key_of = group_names(dict(totals), cast, merge_identities)
     keys = SeasonVoices(sorted(set(key_of.values())), np.zeros((0, 0)), [], model, aliases=dict(aliases or {}),
-                        cast=cast or {}, nonpersons=guard, manual=manual, short_hint_repair=short_hint_repair)
+                        cast=cast or {}, nonpersons=guard, manual=manual, short_hint_repair=short_hint_repair,
+                        merge_identities=merge_identities)
     sums: dict[str, np.ndarray] = {}
     counts: Counter[str] = Counter()
     card_sums: dict[str, np.ndarray] = {}  # words under name cards: a voice only for people with too few words otherwise
@@ -563,6 +572,7 @@ def build_voices(folders: list[Path], model: str = "resnet293", min_words: int =
     label_sums: dict[str, np.ndarray] = {}  # words of named subtitle lines (for ``source`` "clean")
     label_counts: Counter[str] = Counter()
     cards: dict[str, tuple[int, dict[str, Any]]] = {}
+    person_ids: dict[str, str] = {}  # person key -> the first permanent id (stt.voice_bank) a card of theirs carries
     from stt.speakers import _is_mixed
     from stt.voice_bank import person_key
 
@@ -597,6 +607,8 @@ def build_voices(folders: list[Path], model: str = "resnet293", min_words: int =
             label_counts[key] += len(idx)
         for card in episode.cards:
             key = key_of.get(person_key(card) or "")
+            if key and card.get("person_id"):
+                person_ids.setdefault(key, card["person_id"])
             weight = (card.get("words") or 0) - (10 ** 9 if card["id"] in mixed else 0)  # a clean card first
             if key and weight > cards.get(key, (-(10 ** 10), {}))[0]:
                 cards[key] = (weight, card)
@@ -616,11 +628,15 @@ def build_voices(folders: list[Path], model: str = "resnet293", min_words: int =
     vectors = np.stack([sums[k] / (np.linalg.norm(sums[k]) + 1e-9) for k in kept]) if kept else np.zeros((0, 0))
     log.info("season voices: %d people from %d episodes (%d with fewer than %d words left out)", len(kept), len(episodes),
              len(counts) - len(kept), min_words)
+    season_cards = {k: {f: v for f, v in cards[k][1].items() if f != "voice_bank"} for k in kept if k in cards}
+    for key, card in season_cards.items():  # the largest card may come from a run before the person table
+        if not card.get("person_id") and key in person_ids:
+            card["person_id"] = person_ids[key]
     return SeasonVoices(kept, vectors, [counts[k] for k in kept], model, [e.folder.name for e in episodes],
-                        fingerprint(folders, model, min_words, cast, source, guard, short_hint_repair),
-                        {k: {f: v for f, v in cards[k][1].items() if f != "voice_bank"} for k in kept if k in cards},
-                        aliases=dict(aliases or {}), cast=cast or {}, nonpersons=guard, manual=manual,
-                        short_hint_repair=short_hint_repair)
+                        fingerprint(folders, model, min_words, cast, source, guard, short_hint_repair,
+                                    merge_identities),
+                        season_cards, aliases=dict(aliases or {}), cast=cast or {}, nonpersons=guard, manual=manual,
+                        short_hint_repair=short_hint_repair, merge_identities=merge_identities)
 
 
 def load_cast(voices_path: Path | None) -> dict[str, Any]:
@@ -651,12 +667,13 @@ def _group(person: dict[int, str]) -> dict[str, list[int]]:
 
 
 def ensure_voices(folders: list[Path], path: Path | None, model: str, min_words: int, *, save: bool = True,
-                  source: str = "all", nonperson_guard: Any = None, short_hint_repair: bool = False) -> SeasonVoices:
+                  source: str = "all", nonperson_guard: Any = None, short_hint_repair: bool = False,
+                  merge_identities: bool = True) -> SeasonVoices:
     """The saved season voices when they were made from exactly these inputs, else built (and saved to ``path``).
     ``nonperson_guard``: ``stt.tribes.NonpersonGuard`` (None: no guard)."""
     aliases, cast = cast_aliases(path), load_cast(path)
     nonpersons = nonperson_guard.names(cast) if nonperson_guard is not None else None
-    wanted = fingerprint(folders, model, min_words, cast, source, nonpersons, short_hint_repair)
+    wanted = fingerprint(folders, model, min_words, cast, source, nonpersons, short_hint_repair, merge_identities)
     if path is not None and path.exists():
         saved = SeasonVoices.load(path)
         if saved is not None and saved.fingerprint == wanted and saved.model == model:
@@ -664,9 +681,10 @@ def ensure_voices(folders: list[Path], path: Path | None, model: str, min_words:
             saved.aliases, saved.cast, saved.short_hint_repair = aliases, cast, short_hint_repair
             saved.nonpersons = nonpersons
             saved.manual = manual_names(folders) if nonpersons is not None else frozenset()
+            saved.merge_identities = merge_identities
             return saved
     voices = build_voices(folders, model, min_words, aliases, cast, source, nonpersons=nonpersons,
-                          short_hint_repair=short_hint_repair)
+                          short_hint_repair=short_hint_repair, merge_identities=merge_identities)
     voices.aliases, voices.cast = aliases, cast
     if save and path is not None:
         voices.save(path)
@@ -717,6 +735,11 @@ def _card_for(label: str, ids: dict[str, str], cues: list[Cue], old: EpisodeData
                      "diarizer_labels": labels_of.get(person, []), "season_voice": True})
         if identity:  # a voice without a name: the id is its only key
             card.update(identity=person, label_ru=None, name_source=None)
+        if not card.get("person_id"):  # the permanent person (stt.voice_bank) survives the renumbering
+            pid = next((c["person_id"] for c in mine if c.get("person_id")), None) \
+                or (voices.cards.get(person) or {}).get("person_id")
+            if pid:
+                card["person_id"] = pid
         if not identity and not mine and person not in voices.cards:  # named only by subtitles or name cards: no speaker card in the season
             gender = _cast_gender(voices, person)
             if gender and card.get("gender") not in ("male", "female"):
@@ -1038,14 +1061,15 @@ def apply_season(all_folders: list[Path], targets: list[Path], voices_path: Path
                  min_words: int = MIN_WORDS, dry_run: bool = False, caption_bonus: float = TURN_BONUS,
                  tribe_prior: float = 0.0, dissolve: str = "none", voice_source: str = "all",
                  guests: str = "everywhere", nonperson_guard: Any = None,
-                 short_hint_repair: bool = False) -> dict[str, Result]:
+                 short_hint_repair: bool = False, merge_identities: bool = True) -> dict[str, Result]:
     """Build (or reuse) the season voices from ``all_folders`` and apply them to ``targets``. Returns a Result per folder.
     A dry run computes no word embeddings (episodes without them are left out) and writes nothing.
     ``nonperson_guard`` / ``short_hint_repair``: see ``ensure_voices``."""
     if not dry_run:
         prepare_embeddings(all_folders, model)
     voices = ensure_voices(all_folders, voices_path, model, min_words, save=not dry_run, source=voice_source,
-                           nonperson_guard=nonperson_guard, short_hint_repair=short_hint_repair)
+                           nonperson_guard=nonperson_guard, short_hint_repair=short_hint_repair,
+                           merge_identities=merge_identities)
     results: dict[str, Result] = {}
     for folder in targets:
         try:

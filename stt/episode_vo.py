@@ -111,13 +111,15 @@ class VoiceoverMixin:
 
     def _speaker_voices(self) -> Path:
         """{speaker id: voice} of this episode's people (F5 engine): their own clip, else a season stand-in."""
-        from stt.voice_bank import person_key, same_key
+        from stt.voice_bank import VoiceBank, find_entry, find_standin, person_key
         from utils.atomic_io import write_text_atomic
         from voiceover.engine_f5 import standin_voice, voice_id
 
+        merge = bool((self.config.get("voice_bank") or {}).get("merge_identities", True))
         if self.voice_bank.exists():  # people new in this episode get a clip; others keep theirs
             # prints for everyone the final speakers name (subtitles, season voices), not only the LLM-sure first pass
-            self._module("voices_refresh", "stt.voice_bank", [str(self.voice_bank), "--refresh-episode", str(self.out)])
+            self._module("voices_refresh", "stt.voice_bank", [str(self.voice_bank), "--refresh-episode", str(self.out)]
+                         + ([] if merge else ["--no-merge-identities"]))
             export = [str(self.voice_bank), "--export", str(self.references), "--missing"]
             if not (self.config.get("voice_bank") or {}).get("stitch", False):
                 export.append("--no-stitch")
@@ -134,6 +136,8 @@ class VoiceoverMixin:
                             "for the missing ones", self.media.stem, error)
         index = self.references / "references.json"
         refs = _load_json(index) if index.exists() else []
+        # read only: the person table resolves person ids, identities and renamed people (a v1 bank is not rewritten)
+        bank = VoiceBank.load(self.voice_bank, merge_identities=merge) if self.voice_bank.exists() else None
         cards = _load_json(self.out / "speakers.json")
         subs = self.out / "subs.en.json"
         spoken = {c.get("speaker") for c in _load_json(subs)} if subs.exists() else None  # None: do not filter
@@ -149,7 +153,7 @@ class VoiceoverMixin:
             key = person_key(card)
             if spoken is not None and card["id"] not in spoken:
                 continue
-            ref = next((r for r in refs if key and (rk := person_key(r)) and same_key(rk, key)), None)
+            ref = find_entry(refs, card, bank) if key else None
             if ref:
                 mapping[card["id"]] = voice_id(self._reference_clip(ref, language, warned))
                 own += 1
@@ -159,12 +163,14 @@ class VoiceoverMixin:
                 generic += 1
                 bare[card["id"]] = str(card.get("gender"))
                 continue
-            known = next((k for k in standins if same_key(k, key)), None)
+            known = find_standin(standins, card, bank)
+            pid = card.get("person_id") or (bank.find_person(key) if bank is not None else None)
             if known is None:  # the pool voice of this gender that the fewest people have so far
                 taken = [v["voice"] for v in standins.values() if v.get("gender") == gender]
                 spec = min(pool[gender], key=lambda x: taken.count(x))
-                known = key
-                standins[key] = {"voice": spec, "gender": gender, "episode": self.out.name}
+                known = key if key not in standins or not pid else pid  # two people of one name: keyed by id
+                standins[known] = {"voice": spec, "gender": gender, "episode": self.out.name,
+                                   **({"person_id": pid} if pid else {})}
             spec = standins[known]["voice"]
             model = _repo_root() / _load_json(_repo_root() / self.config["voiceover"].get(
                 "config", "voiceover_config.json"))["engine"]["model_path"] if spec.startswith("vosk:") else Path()
