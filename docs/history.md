@@ -34,9 +34,10 @@ The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `mod
   `output/exp_m4_20261130/scheduling_audit.{md,json}`. Re-ran `voiceover.timeline.schedule()` across all **6,124**
   voiced lines of `S51E01-E05` and `S02E01` (exact 0-diff match against every saved `schedule0.json`): **4,159**
   `fits`, **1,707** `shifted`, **258** `tempo > 1` (4.2%, mean tempo 1.0962), **1** `over_comfort`, **1**
-  `needs_text` (resolved in `schedule1` by one-word shortening), **0** collisions. The current DP **already uses
-  100% of direct trailing pauses** (`subtitle.end` is not a constraint; 0/258 accelerated cues had unused trailing
-  gap above 150 ms). Simulating bounded empty-neighbor borrowing (`B1` lead 760 ms; `B2` lag 900 ms; `B3` 760/900;
+  `needs_text` (resolved in `schedule1` by one-word shortening), **0** collisions. Because `subtitle.end` is not
+  passed to `Line`, the current DP can already extend speech into the direct trailing pause up to the next cue
+  minus `min_gap_ms` (150 ms): **0/258** accelerated cues had an unused free trailing gap `>=300 ms` above that
+  150 ms guard. Simulating bounded empty-neighbor borrowing (`B1` lead 760 ms; `B2` lag 900 ms; `B3` 760/900;
   `B4` 560/700, freezing baseline `fits` and adding extra-shift weight 8/s) yielded only **−2** accelerated lines
   for `B1` and **−20..−24** net lines for `B4`/`B3` (0.33–0.39 pp of all lines) while **introducing 3–4 new
   accelerated lines**, altering **186–196** previously un-accelerated `shifted` lines, pushing max shift to
