@@ -1506,11 +1506,16 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
             if best is None and why["stretches"] == 0:
                 why["quiet"] += stitched_counts.get("quiet", 0)
                 why["broken"] += stitched_counts.get("broken", 0)
-        stem = clip_stem(key, pid, index, bank=bank)
+        reserved = list(index) + [
+            {**m["replaced"],
+             **({"person_id": m["person_id"]} if m.get("person_id") and not m["replaced"].get("person_id") else {})}
+            for m in manual if isinstance(m.get("replaced"), dict)
+        ]
+        stem = clip_stem(key, pid, reserved, bank=bank)
         if best is None:
             why_missing[key] = why
             log.info("%s: no clean reference among %d candidates (%s)", key, len(candidates), reason_text(why))
-            if not any(r.get("wav") == f"{stem}.wav" for r in index):
+            if not any(r.get("wav") == f"{stem}.wav" for r in reserved):
                 (out_dir / f"{stem}.wav").unlink(missing_ok=True)
             continue
         why_missing.pop(key, None)

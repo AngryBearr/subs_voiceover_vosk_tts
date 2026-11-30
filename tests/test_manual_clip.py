@@ -568,6 +568,18 @@ def test_same_name_people_get_distinct_automatic_and_manual_wavs(tmp_path: Path,
     assert manual_clip.remove_manual_clip(refs, p2, bank=bank) is True
     assert (refs / e1["wav"]).is_file() and not (refs / e2["wav"]).exists()
 
+    # while P001 uses a manual clip, re-exporting P002 must NOT overwrite P001's saved automatic WAV in manual[].replaced
+    p1_auto_wav = by_pid[p1]["wav"]
+    p1_auto_bytes = (refs / p1_auto_wav).read_bytes()
+    reexported = voice_bank.export_references(bank, refs, "cpu")
+    re_by_pid = {r["person_id"]: r for r in reexported}
+    assert re_by_pid[p2]["wav"] != p1_auto_wav
+    assert (refs / p1_auto_wav).read_bytes() == p1_auto_bytes
+    assert manual_clip.remove_manual_clip(refs, p1, bank=bank) is True
+    restored = {r["person_id"]: r for r in voice_bank.load_json_list(refs / "references.json")}
+    assert restored[p1]["wav"] == p1_auto_wav and restored[p2]["wav"] != p1_auto_wav
+    assert (refs / restored[p1]["wav"]).read_bytes() == p1_auto_bytes
+
 
 def test_missing_export_checks_person_id_after_rename_and_for_same_name_people(
     tmp_path: Path, fake_models: None, monkeypatch: pytest.MonkeyPatch,
