@@ -72,6 +72,66 @@ Answer with JSON only: {"items": [{"i": <id>, "ru": "<Russian text>", "descripto
 One output item per input item, same "i"."""
 
 
+_SHOW_KIND = {"teams": "team race reality series", "anime": "animated series", "generic": "TV series"}
+_LANG_NAMES = {"en": "English", "ja": "Japanese", "ko": "Korean", "zh": "Chinese", "es": "Spanish", "fr": "French",
+               "de": "German", "it": "Italian", "pt": "Portuguese"}
+
+
+def system_prompt(cast_kind: str = "survivor", source_lang: str = "en") -> str:
+    """The translation prompt for a kind of show (``show.cast_kind``) and source language (``show.source_lang``):
+    Survivor in English is exactly ``SYSTEM_PROMPT``; other shows lose the Survivor-only phrasing (tribes)."""
+    language = _LANG_NAMES.get(source_lang, source_lang)
+    prompt = SYSTEM_PROMPT
+    if cast_kind != "survivor":
+        prompt = (prompt.replace("(Survivor-style reality series)", f"({_SHOW_KIND.get(cast_kind, 'TV series')})")
+                  .replace(" and often the tribe on the next line", " and sometimes a group or team on the next line")
+                  .replace("(job first, tribe after it)", "(job first)")
+                  .replace("\"CURRENTLY IN 7TH PLACE\", a tribe and a day\n  on two lines)",
+                           "\"CURRENTLY IN 7TH PLACE\", a place and a day\n  on two lines)"))
+    if cast_kind == "teams":
+        prompt = prompt.replace("Names: use \"label_ru\"",
+                                "A card can name a team of two (\"ROB & BRENNAN\", \"Kelly and Jon\"): translate both "
+                                "names and keep \"&\" (or \"И\"). Names: use \"label_ru\"")
+    if source_lang != "en":
+        prompt = prompt.replace("You translate English on-screen text", f"You translate {language} on-screen text")
+        prompt = prompt.replace("If the English text is in upper case", f"If the {language} text is in upper case")
+    return prompt
+
+
+# "ROB & BRENNAN", "Kelly and Jon", "Rob + Brennan": two first names (each 1-3 words) joined by & / and / +
+_TEAM = re.compile(r"^\s*([^\W\d_][\w.'\-]*(?:\s+[^\W\d_][\w.'\-]*){0,2})\s*(?:&|\+|\band\b)\s*"
+                   r"([^\W\d_][\w.'\-]*(?:\s+[^\W\d_][\w.'\-]*){0,2})\s*$", re.IGNORECASE | re.UNICODE)
+
+
+def parse_team_card(text: str, descriptor: str | None = None) -> dict[str, Any] | None:
+    """A team card ("Rob & Brennan", "KELLY AND JON") as ``{"kind": "team_card", "text", "members", "descriptor"}``:
+    the visual text stays as shown and the two members are separate names (title case). None for any other text.
+    A team is never one person: "Rob & Brennan" must not become a speaker's name."""
+    match = _TEAM.match(str(text or ""))
+    if not match:
+        return None
+    members = [" ".join(w.capitalize() if w.isupper() or w.islower() else w for w in m.split()) for m in match.groups()]
+    if len({m.lower() for m in members}) < 2:
+        return None
+    return {"kind": "team_card", "text": str(text).strip(), "members": members,
+            **({"descriptor": descriptor} if descriptor else {})}
+
+
+def team_candidates(members: list[str], speaker_gender: str | None,
+                    member_genders: dict[str, str] | None = None) -> dict[str, Any]:
+    """Who of a team card's ``members`` the speaker under it can be: ``{"members", "candidates", "ambiguous",
+    "by"}``. Two members of different genders are told apart by the speaker's voice gender; otherwise both stay
+    candidates (ambiguous evidence, never a merged "A & B" person)."""
+    genders = {m: (member_genders or {}).get(m.lower()) for m in members}
+    candidates = list(members)
+    by = None
+    if speaker_gender in ("male", "female") and all(g in ("male", "female") for g in genders.values()) \
+            and len(set(genders.values())) == len(members):
+        candidates = [m for m in members if genders[m] == speaker_gender]
+        by = "gender"
+    return {"members": list(members), "candidates": candidates, "ambiguous": len(candidates) != 1, "by": by}
+
+
 def _norm(text: str) -> str:
     return " ".join(w.lower() for w in _WORD.findall(text))
 
@@ -623,6 +683,11 @@ def caption_speaker(item: dict[str, Any], cues: list[dict[str, Any]],
 def card_gender(item: dict[str, Any], speakers: list[dict[str, Any]]) -> str | None:
     """Gender of the person a name card names (for "ACTRESS" / "АКТРИСА"): the speaker that has this card, or
     the one with this first name, when all candidates agree."""
+    team = parse_team_card(item["text"])
+    if team is not None:  # a team's card: one gender only when both members have it
+        genders = {_known_gender(s.get("gender")) for s in speakers
+                   if (s.get("name") or "").split(" ")[0].lower() in {m.split(" ")[0].lower() for m in team["members"]}}
+        return genders.pop() if len(genders) == 1 and None not in genders else None
     text = item["text"].strip().lower()
     found = []
     for s in speakers:
@@ -654,8 +719,9 @@ def add_speaker_genders(items: list[dict[str, Any]], cues: list[dict[str, Any]],
 def translate_items(items: list[dict[str, Any]], speakers: list[dict[str, Any]], client: Any, *,
                     glossary: str = "", batch_size: int = 80, cached: list[dict[str, Any]] | None = None,
                     workers: int = 4, cues: list[dict[str, Any]] | None = None,
-                    cues_ru: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """Items with `text_ru` (and `descriptor_ru`). Identical texts by the same kind of speaker are translated
+                    cues_ru: list[dict[str, Any]] | None = None,
+                    prompt: str = SYSTEM_PROMPT) -> list[dict[str, Any]]:
+    """Items with `text_ru` (and `descriptor_ru`); ``prompt``: ``system_prompt`` of the show. Identical texts by the same kind of speaker are translated
     once; `cached` (the previous `onscreen.ru.json`) supplies translations of unchanged items.
 
     `cues` (`subs.en.json`) tell who says each caption; every item gets the speaker's `gender`
@@ -695,7 +761,7 @@ def translate_items(items: list[dict[str, Any]], speakers: list[dict[str, Any]],
                       **({"gender": it["gender"]} if it.get("gender") else {}),
                       **({"speaker": it["speaker_ru"]} if it.get("speaker_ru") else {}),
                       **({"context": contexts[it["id"]]} if it["id"] in contexts else {})} for it in batch]
-            return client.chat_json(SYSTEM_PROMPT, _prompt(cards, glossary, lines))
+            return client.chat_json(prompt, _prompt(cards, glossary, lines))
 
         with ThreadPoolExecutor(max_workers=max(1, min(workers, len(batches)))) as pool:  # independent requests
             answers = list(pool.map(ask, batches))  # in batch order; the first error is raised
@@ -718,7 +784,8 @@ def translate_items(items: list[dict[str, Any]], speakers: list[dict[str, Any]],
     return out
 
 
-def translate_folder(folder: Path, client: Any, *, glossary: str = "", batch_size: int = 80) -> list[dict[str, Any]]:
+def translate_folder(folder: Path, client: Any, *, glossary: str = "", batch_size: int = 80,
+                     prompt: str = SYSTEM_PROMPT) -> list[dict[str, Any]]:
     """Read `onscreen.json` and, when they exist, `speakers.json`, `subs.en.json` and `subs.ru.json` of an episode
     folder, write and return `onscreen.ru.json`."""
     items = load_json(folder / "onscreen.json")
@@ -728,7 +795,7 @@ def translate_folder(folder: Path, client: Any, *, glossary: str = "", batch_siz
     cues = load_json(folder / "subs.en.json") if (folder / "subs.en.json").exists() else []
     cues_ru = load_json(folder / "subs.ru.json") if (folder / "subs.ru.json").exists() else []  # dub text: context
     translated = translate_items(items, speakers, client, glossary=glossary, batch_size=batch_size, cached=cached,
-                                 cues=cues, cues_ru=cues_ru)
+                                 cues=cues, cues_ru=cues_ru, prompt=prompt)
     save_json(path, translated)
     log.info("Wrote %s (%d items)", path, len(translated))
     return translated
@@ -743,13 +810,17 @@ def main(argv: list[str] | None = None) -> None:
     tr.add_argument("--glossary", default=None, help="Glossary text file (default: glossary.txt in the folder)")
     tr.add_argument("--reasoning", default="medium", choices=["default", "off", "minimal", "low", "medium", "high"])
     tr.add_argument("--batch-size", type=int, default=80)
+    tr.add_argument("--cast-kind", default="survivor", choices=["survivor", "teams", "anime", "generic"],
+                    help="Kind of show (show.cast_kind): Survivor keeps its own prompt")
+    tr.add_argument("--source-lang", default="en", help="Language of the on-screen text (show.source_lang)")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
     folder = Path(args.folder)
     glossary_path = Path(args.glossary) if args.glossary else folder / "glossary.txt"
     glossary = glossary_path.read_text(encoding="utf-8") if glossary_path.exists() else ""
     client = OpenRouterClient(args.model, reasoning=None if args.reasoning == "default" else args.reasoning)
-    translate_folder(folder, client, glossary=glossary, batch_size=args.batch_size)
+    translate_folder(folder, client, glossary=glossary, batch_size=args.batch_size,
+                     prompt=system_prompt(args.cast_kind, args.source_lang))
     log.info("usage %s", client.usage.to_dict())
 
 

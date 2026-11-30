@@ -120,6 +120,7 @@ class SeasonVoices:
     manual: frozenset[str] = frozenset()  # names preserved by a card-level manual override (never unlocks automatic cards)
     short_hint_repair: bool = False  # ``stt.subtitle_hints.repair_short_lines`` for the subtitle hints
     merge_identities: bool = True  # off (anime): names match exactly (and by the cast's aliases), never by spelling
+    core_roles: tuple[str, ...] | None = None  # role words of core people (``show.core_roles``); None: contestant|host
 
     def __len__(self) -> int:
         return len(self.names)
@@ -826,6 +827,13 @@ GUESTS = ("everywhere", "home")  # ``season_voices.guests``: where a person who 
 _CORE_ROLE = re.compile(r"\b(contestant|host)\b", re.IGNORECASE)
 
 
+def core_role_pattern(roles: tuple[str, ...] | list[str] | None) -> re.Pattern[str]:
+    """Regex of the role words that make a cast member core (``show.core_roles``); None: contestant or host."""
+    if not roles:
+        return _CORE_ROLE
+    return re.compile(r"\b(" + "|".join(re.escape(r) for r in roles) + r")s?\b", re.IGNORECASE)
+
+
 def core_people(voices: SeasonVoices) -> set[str] | None:
     """The season's people who are candidates in every episode: the cast members whose role names a contestant or a host
     (every cast member when no member has a role). None when the season has no cast (no rule). A person the cast does not
@@ -836,13 +844,14 @@ def core_people(voices: SeasonVoices) -> set[str] | None:
     if not members:
         return None
     roleless = not any(str(m.get("role") or "").strip() for m in members)
+    pattern = core_role_pattern(voices.core_roles)
     core: set[str] = set()
     for person in voices.names:
         if is_identity(person):
             core.add(person)
             continue
         member = find_member(person, voices.cast)
-        if member is not None and (roleless or _CORE_ROLE.search(str(member.get("role") or ""))):
+        if member is not None and (roleless or pattern.search(str(member.get("role") or ""))):
             core.add(person)
     return core
 
@@ -1061,8 +1070,10 @@ def apply_season(all_folders: list[Path], targets: list[Path], voices_path: Path
                  min_words: int = MIN_WORDS, dry_run: bool = False, caption_bonus: float = TURN_BONUS,
                  tribe_prior: float = 0.0, dissolve: str = "none", voice_source: str = "all",
                  guests: str = "everywhere", nonperson_guard: Any = None,
-                 short_hint_repair: bool = False, merge_identities: bool = True) -> dict[str, Result]:
+                 short_hint_repair: bool = False, merge_identities: bool = True,
+                 core_roles: tuple[str, ...] | None = None) -> dict[str, Result]:
     """Build (or reuse) the season voices from ``all_folders`` and apply them to ``targets``. Returns a Result per folder.
+    ``core_roles``: role words of the people who are candidates in every episode (``show.core_roles``).
     A dry run computes no word embeddings (episodes without them are left out) and writes nothing.
     ``nonperson_guard`` / ``short_hint_repair``: see ``ensure_voices``."""
     if not dry_run:
@@ -1070,6 +1081,8 @@ def apply_season(all_folders: list[Path], targets: list[Path], voices_path: Path
     voices = ensure_voices(all_folders, voices_path, model, min_words, save=not dry_run, source=voice_source,
                            nonperson_guard=nonperson_guard, short_hint_repair=short_hint_repair,
                            merge_identities=merge_identities)
+    if voices is not None and core_roles:
+        voices.core_roles = tuple(core_roles)
     results: dict[str, Result] = {}
     for folder in targets:
         try:

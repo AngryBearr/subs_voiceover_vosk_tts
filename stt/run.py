@@ -59,6 +59,7 @@ from typing import Any
 from stt import gpu_budget, progress, run_llm, stage_runner
 from stt.config import (apply_preset, apply_show, format_config_sources, load_config, read_config_layers,
                         resolve_config_layers, show_of)
+from stt.shows import DEFAULT_CORE_ROLES, ShowProfile, episode_name, language_problems, profile_of, season_stem, slug
 from stt.episode_media import _ONSCREEN_GUARD, _ONSCREEN_JOBS, MediaMixin
 from stt.episode_vo import VoiceoverMixin
 from stt.run_llm import SUBSCRIPTION_DOWN, check_paid_steps, export_llm_env, subscription_models
@@ -114,19 +115,23 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
     glossary, names, translation) is here; the voice-over (``stt.episode_vo``), the on-screen text, mix and video
     (``stt.episode_media``) and the stage programs (``stt.stage_runner``) come from the mixins."""
 
+    profile: ShowProfile = ShowProfile()  # defaults for episodes made without __init__ (tests); set per video
+    show: str | None = None
+
     def __init__(self, media: Path, out_root: Path, args: argparse.Namespace, config: dict[str, Any],
                  lock: threading.Lock | None = None) -> None:
         self.media = media
         self.lock = lock  # shared with the other lane's Episode of the same video (parallel engines)
-        self.out = out_root / media.stem
         self.args = args
         self.show = show_of(config, media, getattr(args, "show", None))
         self.config = config = apply_show(config, self.show)
+        self.profile = profile_of(config, self.show)
+        self.out = out_root / episode_name(media, self.show)
         if self.show:
             log.info("[%s] show profile: %s", media.stem, (config["shows"][self.show].get("label") or self.show))
         paths = config.get("paths") or {}
         season_dir = Path(paths["season"]).expanduser() if paths.get("season") else out_root
-        default_season = season_dir / f"{media.parent.name}.glossary.json"
+        default_season = season_dir / f"{season_stem(media, self.show)}.glossary.json"
         self.season = Path(args.season_glossary) if args.season_glossary else default_season
         self.voice_bank = self.season.with_name(self.season.name.replace(".glossary.json", "") + ".voices.json")
         self.season_stress = self.season.with_name(self.season.name.replace(".glossary.json", "") + ".stress.json")
@@ -147,11 +152,15 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
                 from stt.subtitles import find_subtitles
 
                 try:
-                    found = find_subtitles(self.media, self.out, cfg)
+                    scope = {} if self.profile.english and not self.show else {"lang": self.profile.source_lang,
+                                                                                    "show": self.show}
+                    found = find_subtitles(self.media, self.out, cfg, **scope)
                 except Exception as error:  # noqa: BLE001 - subtitles are a bonus, never a reason to stop
                     log.warning("[%s] subtitle search failed: %s", self.media.stem, error)
                     found = None
-                self._subtitles = found if found and found.get("kind") in ("labels", "turns") else None
+                # subtitles_first takes plain subtitles too: they give the text, not who speaks
+                kinds = ("labels", "turns", "plain") if self.profile.subtitles_first else ("labels", "turns")
+                self._subtitles = found if found and found.get("kind") in kinds else None
         return self._subtitles if isinstance(self._subtitles, dict) else None
 
     def _nonperson_key(self) -> str:
@@ -183,12 +192,12 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
         """What the speaker assignment of the transcript uses from existing subtitles; "none" without them."""
         found = self.subtitle_source()
         if not found:
-            return "none"
+            return "none" + self.profile.transcribe_key()
         cfg = self.config.get("subtitles") or {}
         bonus = cfg.get("turn_bonus", 0.3)
         repair = ":short" if cfg.get("short_hint_repair", False) else ""  # the repair changes the hints: assemble again
         guard = self._nonperson_key() if found.get("kind") == "labels" else ""
-        return f"{found['kind']}:{found.get('sha1', '')}:{bonus}{repair}{guard}"
+        return f"{found['kind']}:{found.get('sha1', '')}:{bonus}{repair}{guard}{self.profile.transcribe_key()}"
 
     def nonperson_argv(self) -> list[str]:
         """``--nonpersons`` flags of ``stt.transcribe`` / ``stt.speakers`` from the config (``stt.tribes``)."""
@@ -269,6 +278,9 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
                     log.info("[%s] subtitles changed (%s -> %s): speakers are assigned again", self.media.stem, used,
                              self.subtitle_key())
                     return True
+        if stage == "dub" and self.dub_policy_changed():
+            log.info("[%s] show dub policies changed: the dubbing script is made again", self.media.stem)
+            return True
         mark = self.stamp(stage)
         if mark.exists() and any(p.exists() and p.stat().st_mtime > mark.stat().st_mtime for p in inputs or []):
             return True
@@ -396,7 +408,13 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
                      "--word-change-prior", str(word_speakers.get("change_prior", 0.15)),
                      "--word-window", str(word_speakers.get("window_s", 1.0)),
                      "--word-passes", str(word_speakers.get("passes", 1))]
+        if not self.profile.english:
+            argv += ["--language", self.profile.source_lang]
         fill = self.config.get("fill") or {}
+        if not self.profile.english and fill.get("enabled", True):
+            log.info("[%s] fill: off for show.source_lang=%s (its word checks are English)", self.media.stem,
+                     self.profile.source_lang)
+            fill = {**fill, "enabled": False, "subtitles": False}
         if fill.get("enabled", True):
             argv += ["--fill", fill.get("model", "whisper-large-v3"), "--fill-min-s", str(fill.get("min_s", 1.0)),
                      "--fill-min-score", str(fill.get("min_score", 0.7))]
@@ -404,7 +422,8 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
             argv.append("--fill-subtitles")  # has an effect only with --subtitles below
             if fill.get("edges", True):
                 argv.append("--fill-edges")
-        subtitles = self.subtitle_source()
+        found = self.subtitle_source()
+        subtitles = found if found and found.get("kind") in ("labels", "turns") else None  # who speaks
         if subtitles:
             argv += ["--subtitles", str(self.out / "subs.source.en.srt"), "--subtitle-turn-bonus",
                      str((self.config.get("subtitles") or {}).get("turn_bonus", 0.3)), *self.nonperson_argv()]
@@ -412,6 +431,10 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
                 argv += ["--cast", str(self.cast)]
             if (self.config.get("subtitles") or {}).get("short_hint_repair", False):
                 argv.append("--short-hint-repair")
+        if self.profile.card_kind == "team":  # "Rob & Brennan": two candidates, by the cast's genders when it exists
+            argv.append("--team-cards")
+            if not subtitles and self.cast.exists():
+                argv += ["--cast", str(self.cast)]
         if self.args.start:
             argv += ["--start", str(self.args.start)]
         if self.args.duration:
@@ -419,6 +442,11 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
         transcribe.main(argv)
         if subtitles:
             self._try_other_cuts(lambda: transcribe.main(argv))
+        if self.profile.subtitles_first:
+            from stt.subtitles_first import apply_subtitles_first
+
+            apply_subtitles_first(self.out, self.out / "subs.source.en.srt" if found else None,
+                                  preserve_non_speech=self.profile.preserve_non_speech)
         self.subtitle_stamp.parent.mkdir(parents=True, exist_ok=True)
         self.subtitle_stamp.write_text(self.subtitle_key() + "\n", encoding="utf-8")
 
@@ -445,8 +473,10 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
         if not found or found.get("origin") != "base" or not found.get("labels") or not cfg.get("base") or not code \
                 or share is None or share >= threshold:
             return
+        extra = () if self.profile.english and not self.show else (self.profile.source_lang, self.show)
         alternates = subs.base_alternates(Path(str(cfg["base"])).expanduser(), self.media,
-                                          subs.imdb_of(self.media, cfg.get("imdb", "tt0239195")), *code)[:2]
+                                          subs.imdb_of(self.media, cfg.get("imdb", "tt0239195"), self.show), *code,
+                                          *extra)[:2]
         if not alternates:
             return
         log.info("[%s] subtitles from the base: only %.0f%% of the named lines fit the audio; trying other cuts",
@@ -483,7 +513,10 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
 
     @property
     def cast(self) -> Path:
-        """The season's cast from the web (stt.cast)."""
+        """The cast from the web (stt.cast): the season's beside the voice bank, or the show's (``show.cast_scope``:
+        "show", ``<show>.cast.json`` in the season folder of the run, shared by all seasons of that show)."""
+        if self.profile.cast_scope == "show" and self.show:
+            return self.voice_bank.with_name(f"{slug(self.show)}.cast.json")
         return self.voice_bank.with_name(self.voice_bank.name.replace(".voices.json", ".cast.json"))
 
     def _find_cast(self) -> bool:
@@ -497,7 +530,8 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
             models = (self.config.get("llm") or {}).get("stages", {}).get("cast") or cast.DEFAULT_MODELS
             models = [models] if isinstance(models, str) else models
             try:
-                cast.main([str(self.out), "--cast", str(self.cast), "--model", ",".join(self.route(m) for m in models)])
+                cast.main([str(self.out), "--cast", str(self.cast), "--model", ",".join(self.route(m) for m in models),
+                           "--cast-kind", self.profile.cast_kind, "--cast-scope", self.profile.cast_scope])
             except LLMStop:
                 raise  # the subscription does not answer (or paying is not allowed): the run stops
             except Exception as error:  # noqa: BLE001 - names still come from the transcript and the voices
@@ -508,6 +542,8 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
         from stt import glossary
 
         argv = [str(self.out), "--season", str(self.season), "--model", self.llm("glossary")]
+        if not self.profile.english:
+            argv += ["--source-lang", self.profile.source_lang]
         glossary.main(argv + (["--cast", str(self.cast)] if self._find_cast() else []))
         # Plain-text copy of the season glossary for the next episode's ASR fusion prompt.
         lines = (self.out / "glossary.txt").read_text(encoding="utf-8")
@@ -527,6 +563,8 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
             argv.append("--no-merge-identities")
         if self._find_cast():
             argv += ["--cast", str(self.cast)]
+        if self.profile.card_kind == "team":
+            argv.append("--team-cards")
         speakers.main(argv + self.nonperson_argv())
         gender = self.config.get("line_gender", True)  # a bool or {"enabled", "override", "voice_override"}
         gender = gender if isinstance(gender, dict) else {"enabled": bool(gender)}
@@ -545,6 +583,8 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
             argv += ["--tts-profile", str(REPO_ROOT / cfg["tts_profile"])]
         if cfg.get("proofread", True):  # a second reader looks for misspelt words and broken grammar
             argv += ["--proofread-model", self.llm("translate_proofread")]
+        if not self.profile.english:
+            argv += ["--source-lang", self.profile.source_lang]
         translate.main(argv)
         self.start_onscreen()  # the dub does not need it: only the finished video does
 
@@ -621,7 +661,8 @@ def run_season_voices(files: list[Path], out_root: Path, args: argparse.Namespac
     for media in files:
         seasons.setdefault(media.parent, []).append(media)
     for folder, medias in seasons.items():
-        every = [out_root / p.stem for p in sorted(folder.iterdir()) if p.suffix.lower() in VIDEO_SUFFIXES]
+        every = [out_root / episode_name(p, show_of(config, p, getattr(args, "show", None)))
+                 for p in sorted(folder.iterdir()) if p.suffix.lower() in VIDEO_SUFFIXES]
         every = [f for f in every if (f / "speakers.json").exists()]
         # A translated episode stays: a new transcript would mean a new translation and voice-over, LLM costs included;
         # unless its naming ran again since the translation (an answer of «Кто это?»): it is translated again anyway
@@ -633,6 +674,9 @@ def run_season_voices(files: list[Path], out_root: Path, args: argparse.Namespac
         if not fresh:
             continue
         targets = [episodes[m].out for m in fresh]
+        lead_show = show_of(config, fresh[0], getattr(args, "show", None))  # the season's show overlay, not the base
+        lead_config = apply_show(config, lead_show)
+        lead = argparse.Namespace(config=lead_config, profile=profile_of(lead_config, lead_show))
         results = season_voices.apply_season(every, targets, episodes[fresh[0]].season_voices, model=model,
                                              min_words=int(cfg.get("min_words", season_voices.MIN_WORDS)),
                                              caption_bonus=float(cfg.get("caption_bonus", season_voices.TURN_BONUS)),
@@ -640,15 +684,22 @@ def run_season_voices(files: list[Path], out_root: Path, args: argparse.Namespac
                                              dissolve=str(cfg.get("dissolve", "none")),
                                              voice_source=str(cfg.get("voice_source", "all")),
                                              guests=str(cfg.get("guests", "everywhere")),
-                                             nonperson_guard=NonpersonGuard.from_config(config),
+                                             nonperson_guard=NonpersonGuard.from_config(lead.config),
                                              short_hint_repair=bool(subtitles.get("short_hint_repair", False)),
-                                             **({} if (config.get("voice_bank") or {}).get("merge_identities", True)
-                                                else {"merge_identities": False}))
+                                             **({} if lead.profile.merge_identities else {"merge_identities": False}),
+                                             **({} if lead.profile.core_roles == DEFAULT_CORE_ROLES
+                                                else {"core_roles": lead.profile.core_roles}))
         for media in fresh:
             episode = episodes[media]
             result = results[episode.out.name]
             log.info("[%s] season voices: %s", media.stem, season_voices.summary(episode.out.name, result))
             if result.changed:
+                if lead.profile.subtitles_first:  # the transcript was rebuilt from the words: subtitles again
+                    from stt.subtitles_first import apply_subtitles_first
+
+                    source = episode.out / "subs.source.en.srt"
+                    apply_subtitles_first(episode.out, source if source.is_file() else None,
+                                          preserve_non_speech=lead.profile.preserve_non_speech)
                 episode.stamp("speakers").parent.mkdir(parents=True, exist_ok=True)
                 episode.stamp("speakers").touch()
 
@@ -819,6 +870,7 @@ def main(argv: list[str] | None = None) -> None:
     files, missing = expand_media(args.media)
     if missing or not files:
         raise SystemExit(f"Media not found: {missing or args.media}")
+    check_show_profiles(config, files, args.show, args.mode)
     out_root = Path(args.out_root or (config.get("paths") or {}).get("work") or "output/stt").expanduser()
     cost_log = out_root / ".llm_cost" / (time.strftime("%Y%m%d-%H%M%S") + ".jsonl")
     os.environ[COST_LOG_ENV] = str(cost_log)  # one line per paid LLM answer of this run (also from stage processes)
@@ -833,6 +885,18 @@ def main(argv: list[str] | None = None) -> None:
         log_paid(cost_log)
         raise
     log_paid(cost_log)
+
+
+def check_show_profiles(config: dict[str, Any], files: list[Path], forced: str | None, mode: str) -> None:
+    """Stop before any model runs when a video's show profile is broken or its ``source_lang`` meets an English-only
+    backend (e.g. ``cohere-transcribe`` for Japanese): the run would otherwise transcribe it as English."""
+    problems: list[str] = []
+    for show in dict.fromkeys(show_of(config, media, forced) for media in files):
+        merged = apply_show(config, show)
+        profile_of(merged, show)
+        problems += [f"{show or '(base)'}: {p}" for p in language_problems(merged, mode)]
+    if problems:
+        raise SystemExit("Unsupported settings for the source language:\n  " + "\n  ".join(problems))
 
 
 def log_paid(cost_log: Path) -> None:

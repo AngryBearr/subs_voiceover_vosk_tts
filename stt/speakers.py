@@ -65,6 +65,48 @@ can sound alike (twins, parent and child): clear transcript evidence for another
 Answer with JSON only: {"speakers": [{"id": "S01", ...}, ...]}"""
 
 
+TEAM_NOTE = """
+
+Team cards (a show of teams of two): an "on_screen" hint "team_card: ROB & BRENNAN (...)" names a TEAM, not one
+person. Never answer a name like "Rob & Brennan" or "Kelly and Jon": name the one member the transcript, the voice
+gender or the hint ("-> Rob") shows, else null with the team in "name_evidence"."""
+
+
+def team_names(speakers: list[dict[str, Any]], cast: dict[str, Any] | None,
+               protected: frozenset[str] = frozenset()) -> list[str]:
+    """Undo a team named as one person ("Rob & Brennan", ``stt.onscreen.parse_team_card``): the speaker gets the member
+    of its gender when the two members' genders (from the cast) differ, else no name and ``team_members`` as the
+    candidates. ``protected`` ids (a manual name) stay. Returns notes on what changed."""
+    from stt.cast import find_member
+    from stt.onscreen import parse_team_card, team_candidates
+
+    genders: dict[str, str] = {}
+    for member in (cast or {}).get("cast") or []:
+        if member.get("name") and member.get("gender") in ("male", "female"):
+            genders[str(member["name"]).lower()] = member["gender"]
+    notes = []
+    for speaker in speakers:
+        team = parse_team_card(str(speaker.get("name") or ""))
+        if team is None or speaker.get("id") in protected:
+            continue
+        full = {}
+        for name in team["members"]:
+            member = find_member(name, cast) if cast else None
+            full[name] = member["name"] if member else name
+        member_genders = {m.lower(): genders.get(full[m].lower()) for m in team["members"]}
+        found = team_candidates(team["members"], speaker.get("gender"),
+                                {k: v for k, v in member_genders.items() if v})
+        speaker["team_members"] = [full[m] for m in team["members"]]
+        if found["ambiguous"]:
+            speaker.update(name=None, name_source=None,
+                           name_evidence=f"team card {team['text']}: one of {', '.join(speaker['team_members'])}")
+        else:
+            speaker.update(name=full[found["candidates"][0]], name_source="team_card",
+                           name_evidence=f"team card {team['text']}: the member of the voice's gender")
+        notes.append(f"{speaker.get('id')} {team['text']} -> {speaker['name'] or 'unnamed'} (team card)")
+    return notes
+
+
 def _clock(ms: int) -> str:
     seconds = ms // 1000
     return f"{seconds // 3600:d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
@@ -301,11 +343,12 @@ def update_records(records: list[dict[str, Any]], speakers: list[dict[str, Any]]
 def name_speakers(
     folder: Path, model: str, *, use_llm: bool = True, reasoning: str | None = None, glossary: str = "",
     bank_path: Path | None = None, cast_path: Path | None = None, saved_llm: bool = False,
-    identities: bool = True, nonperson_guard: Any = None, merge_identities: bool = True,
+    identities: bool = True, nonperson_guard: Any = None, merge_identities: bool = True, team_cards: bool = False,
 ) -> list[dict[str, Any]]:
     """Name the speakers of ``folder`` (see the module doc). ``nonperson_guard``: ``stt.tribes.NonpersonGuard`` (None: no
     guard, names are taken as given). ``merge_identities`` off (anime): the voice bank names nobody by voice and merges
-    no names by spelling. Cards the bank knows carry its permanent ``person_id``."""
+    no names by spelling. Cards the bank knows carry its permanent ``person_id``. ``team_cards`` (``show.card_kind``
+    "team"): the LLM is told about team cards and a team named as one person is undone (``team_names``)."""
     speakers_path, subs_path = folder / "speakers.json", folder / "subs.en.json"
     speakers, records = load_json(speakers_path), load_json(subs_path)
     bank = voice_bank.VoiceBank.load(bank_path, merge_identities=merge_identities) if bank_path else None
@@ -325,7 +368,7 @@ def name_speakers(
         prompt = build_prompt([s for s in speakers if s.get("cues")], records, glossary=glossary,
                               cast=cast_text(cast) if cast else "")
         progress.tick(0, 1, "requests")
-        answer = client.chat_json(SYSTEM_PROMPT, prompt)
+        answer = client.chat_json(SYSTEM_PROMPT + (TEAM_NOTE if team_cards else ""), prompt)
         progress.tick(1, 1, "requests")
         cards = answer.get("speakers", []) if isinstance(answer, dict) else answer
         save_json(saved_path, {"model": model, "usage": client.usage.to_dict(), "cards": cards})
@@ -334,6 +377,9 @@ def name_speakers(
     override_path = folder / "speakers.override.json"
     overrides = load_json(override_path) if override_path.exists() else {}
     protected = frozenset(i for i, o in overrides.items() if "name" in o)  # a person's name is never replaced
+    if team_cards:
+        for note in team_names(speakers, cast, protected):
+            log.info("names: %s", note)
     for note in reject_nonperson_names(speakers, cast, nonpersons, protected):  # the LLM's names and bank matches
         log.info("names: %s", note)
     apply_subtitle_names(speakers, cast, russian_names(folder), nonpersons)
@@ -382,6 +428,8 @@ def main(argv: list[str] | None = None) -> None:
                         help="Do not give unnamed voices season identities (V01, ...) in the voice bank")
     parser.add_argument("--no-merge-identities", action="store_true",
                         help="Never name a voice by the bank's prints or merge names by spelling (anime)")
+    parser.add_argument("--team-cards", action="store_true",
+                        help="Name cards of two people are teams: never one speaker named \"A & B\" (show.card_kind team)")
     parser.add_argument("--saved-llm", action="store_true",
                         help="Apply the saved speakers.llm.json instead of asking the LLM again")
     parser.add_argument(
@@ -400,6 +448,7 @@ def main(argv: list[str] | None = None) -> None:
     name_speakers(Path(args.folder), args.model, use_llm=not args.no_llm, reasoning=reasoning, glossary=glossary,
                   bank_path=args.voice_bank, cast_path=args.cast, saved_llm=args.saved_llm,
                   identities=not args.no_identities, merge_identities=not args.no_merge_identities,
+                  team_cards=args.team_cards,
                   nonperson_guard=NonpersonGuard.from_args(args.nonpersons, args.nonperson_extra))
 
 

@@ -64,8 +64,10 @@ class AsrBackend(ABC):
         device: str = "cuda",
         batch_size: int | None = None,
         hotwords: str | None = None,
+        language: str = "en",
     ) -> None:
         self.spec = spec
+        self.language = language  # ISO 639-1 code of the speech (``show.source_lang``)
         self.device = device
         self.batch_size = batch_size or spec.batch_size
         self.hotwords = hotwords  # e.g. cast names; used by backends that support biasing
@@ -105,7 +107,7 @@ class FasterWhisperBackend(AsrBackend):
         clips = [{"start": s, "end": e} for s, e in chunks]
         raw_segments, _info = self._pipeline.transcribe(
             audio,
-            language=self.spec.options.get("language", "en"),
+            language=self.spec.options.get("language", self.language),
             clip_timestamps=clips,
             batch_size=self.batch_size,
             word_timestamps=True,
@@ -215,10 +217,16 @@ _BACKENDS: dict[str, type[AsrBackend]] = {
 
 
 def create_backend(
-    name: str, *, device: str = "cuda", batch_size: int | None = None, hotwords: str | None = None
+    name: str, *, device: str = "cuda", batch_size: int | None = None, hotwords: str | None = None,
+    language: str = "en",
 ) -> AsrBackend:
-    """Instantiate (not load) the backend registered under `name`."""
+    """Instantiate (not load) the backend registered under `name`. Backends that only transcribe English here
+    (``stt.shows.ENGLISH_ONLY_ASR``) refuse another ``language`` instead of transcribing it as English."""
+    from stt.shows import ENGLISH_ONLY_ASR
+
     if name not in ASR_MODELS:
         raise KeyError(f"Unknown ASR model {name!r}; known: {', '.join(ASR_MODELS)}")
+    if language != "en" and name in ENGLISH_ONLY_ASR:
+        raise ValueError(f"ASR model {name!r} only transcribes English here, not {language!r}; use whisper-large-v3")
     spec = ASR_MODELS[name]
-    return _BACKENDS[spec.kind](spec, device=device, batch_size=batch_size, hotwords=hotwords)
+    return _BACKENDS[spec.kind](spec, device=device, batch_size=batch_size, hotwords=hotwords, language=language)

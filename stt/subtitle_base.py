@@ -8,6 +8,10 @@ in the manifest, and ranked per episode: labels > turns > plain, then named line
 The winner is written to ``<base>/<show>/S<ss>/S<ss>E<ee>.en.srt`` and ``<base>/<show>/index.json`` lists, per
 episode, the file, its facts, the original path and the next two candidates (``alternates``). ``stt.run`` reads the
 base through ``subtitles.base`` (``stt.subtitles.base_candidates``).
+
+``--lang`` (default en) builds a base of another language from the manifest rows of that language: its show folder is
+``<show>.<lang>``, its files ``S<ss>E<ee>.<lang>.srt`` and its index says ``"lang"``. An English base keeps the layout
+above and an index without ``lang`` (read as "en"), so existing bases stay valid.
 """
 
 from __future__ import annotations
@@ -50,8 +54,8 @@ def rank(entry: dict[str, Any]) -> tuple[int, int, int, int, int]:
     return (subs._KIND_RANK[entry["kind"]], entry["named_lines"], entry["names"], entry["turn_marks"], entry["cues"])
 
 
-def read_manifest(archive: Path) -> dict[tuple[int, int], list[Path]]:
-    """Distinct English files per (season, episode) of ``archive/manifest.jsonl``."""
+def read_manifest(archive: Path, lang: str = "en") -> dict[tuple[int, int], list[Path]]:
+    """Distinct files in ``lang`` (rows without a language are English) per (season, episode) of the manifest."""
     found: dict[tuple[int, int], list[Path]] = {}
     manifest = archive / "manifest.jsonl"
     for line in manifest.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -60,7 +64,7 @@ def read_manifest(archive: Path) -> dict[tuple[int, int], list[Path]]:
         except json.JSONDecodeError:
             continue
         season, episode = row.get("season"), row.get("episode")
-        if not isinstance(season, int) or not isinstance(episode, int) or row.get("language", "en") != "en":
+        if not isinstance(season, int) or not isinstance(episode, int) or row.get("language", "en") != lang:
             continue
         path = Path(str(row.get("path", "")))
         path = path if path.is_absolute() else archive / path
@@ -69,9 +73,9 @@ def read_manifest(archive: Path) -> dict[tuple[int, int], list[Path]]:
     return found
 
 
-def evaluate(path: Path) -> tuple[dict[str, Any], str] | None:
+def evaluate(path: Path, lang: str = "en") -> tuple[dict[str, Any], str] | None:
     """(facts, SRT text) of one file, read with the current label rules; None when it is not usable subtitles."""
-    candidate = subs.file_candidate("archive", path)
+    candidate = subs.file_candidate("archive", path) if lang == "en" else subs.file_candidate("archive", path, lang)
     if candidate is None:
         return None
     info = candidate.info
@@ -79,17 +83,19 @@ def evaluate(path: Path) -> tuple[dict[str, Any], str] | None:
             "turn_marks": info["turn_marks"], "cues": info["cues"], "source": str(path)}, candidate.text
 
 
-def rank_episode(paths: list[Path]) -> list[tuple[dict[str, Any], str]]:
+def rank_episode(paths: list[Path], lang: str = "en") -> list[tuple[dict[str, Any], str]]:
     """The usable candidates of one episode, best first."""
-    evaluated = [e for p in paths if (e := evaluate(p)) is not None]
+    evaluated = [e for p in paths if (e := (evaluate(p) if lang == "en" else evaluate(p, lang))) is not None]
     return sorted(evaluated, key=lambda e: rank(e[0]), reverse=True)
 
 
-def build(archive: Path, out: Path, show: str = "survivor", imdb: str | None = None, dry_run: bool = False) -> dict[str, Any]:
+def build(archive: Path, out: Path, show: str = "survivor", imdb: str | None = None, dry_run: bool = False,
+          lang: str = "en") -> dict[str, Any]:
     """Pick the best file per episode and write the base (nothing is written with ``dry_run``). Returns the summary:
     ``index`` (what index.json holds), ``before`` / ``after`` (episodes per kind: the hunt's own kinds of the manifest /
     read again with the current rules)."""
-    by_episode = read_manifest(archive)
+    by_episode = read_manifest(archive, lang)
+    folder = show if lang == "en" else f"{show}.{lang}"
     kinds_before: dict[tuple[int, int], str] = {}
     for line in (archive / "manifest.jsonl").read_text(encoding="utf-8", errors="replace").splitlines():
         try:
@@ -105,22 +111,23 @@ def build(archive: Path, out: Path, show: str = "survivor", imdb: str | None = N
     episodes: dict[str, Any] = {}
     texts: dict[str, str] = {}
     for (season, episode), paths in sorted(by_episode.items()):
-        ranked = rank_episode(paths)
+        ranked = rank_episode(paths, lang)
         if not ranked:
             log.warning("%s: no usable file among %d", episode_key(season, episode), len(paths))
             continue
         key = episode_key(season, episode)
         winner, text = ranked[0]
-        file = f"{show}/S{season:02d}/{key}.en.srt"
+        file = f"{folder}/S{season:02d}/{key}.{lang}.srt"
         episodes[key] = {"file": file, **winner, "alternates": [facts for facts, _ in ranked[1:1 + ALTERNATES]]}
         texts[file] = text
-    index = {"show": show, "imdb": imdb, "archive": str(archive), "episodes": episodes}
+    index = {"show": show, "imdb": imdb, "archive": str(archive), **({"lang": lang} if lang != "en" else {}),
+             "episodes": episodes}
     before = Counter(kinds_before.get(k, "plain") for k in by_episode)
     after = Counter(e["kind"] for e in episodes.values())
     if not dry_run:
         for file, text in texts.items():
             write_text_atomic(out / file, text)
-        write_text_atomic(out / show / subs.BASE_INDEX, json.dumps(index, ensure_ascii=False, indent=1) + "\n")
+        write_text_atomic(out / folder / subs.BASE_INDEX, json.dumps(index, ensure_ascii=False, indent=1) + "\n")
     return {"index": index, "before": dict(before), "after": dict(after), "episodes": len(by_episode)}
 
 
@@ -139,13 +146,15 @@ def main(argv: list[str] | None = None) -> int:
     cmd.add_argument("--out", required=True, type=Path, help="base folder to write")
     cmd.add_argument("--show", default="survivor", help="show key: a folder in the base and a key of subtitles.imdb")
     cmd.add_argument("--config", type=Path, default=None, help="config with the subtitles.imdb map (default stt_config.json)")
+    cmd.add_argument("--lang", default="en", help="language of the files (ISO 639-1, as in the manifest; default en)")
     cmd.add_argument("--dry-run", action="store_true", help="write nothing, print the counts per kind before and after")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     archive = args.archive.expanduser()
     if not (archive / "manifest.jsonl").is_file():
         parser.error(f"no manifest.jsonl in {archive}")
-    summary = build(archive, args.out.expanduser(), args.show, show_imdb(args.show, args.config), args.dry_run)
+    summary = build(archive, args.out.expanduser(), args.show, show_imdb(args.show, args.config), args.dry_run,
+                    args.lang)
     print(format_summary(summary))
     print("dry run: nothing written" if args.dry_run else f"written to {args.out}")
     return 0

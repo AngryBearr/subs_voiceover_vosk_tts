@@ -71,10 +71,70 @@ Do not invent people; omit what you cannot verify.
 Answer JSON only: {"show": "...", "season": "...", "cast": [{"name": "...", "aliases": [...],
 "gender": "...", "role": "...", "relations": "..."}], "sources": ["<url>", ...]}"""
 
+CAST_KINDS = ("survivor", "teams", "anime", "generic")
+CAST_SCOPES = ("season", "show")
+_ASK = {  # who to list and what the role says, per kind of show (``show.cast_kind``); survivor is SYSTEM_PROMPT itself
+    "teams": """Return every person who speaks in the {unit}: hosts, narrators, every racer of every team (also the
+teams eliminated first) and regular guests. A team is two people (couple, siblings, friends, parent and child).
+For each person give the name the person goes by on the show in its most common spelling, other spellings/nicknames,
+gender ("male"/"female"), role and relations. The role names the team and its partner and how the team left:
+"Racer; team with Brennan (best friends); winners" or "Racer; team with Jon (dating); eliminated in leg 3".
+Never list a team ("Rob & Brennan") as one person: list each member separately.""",
+    "anime": """Return every character who speaks in the {unit}: main, supporting and recurring characters and the
+narrator. For each character give the name the character goes by in the official English release in its most
+common spelling, other spellings/nicknames (the Japanese name in Latin letters too), gender of the character
+("male"/"female", as written in the story, not of the voice actor), role ("Main character", "Supporting
+character; the hero's teacher", "Recurring villain") and relations to other characters. List characters, not voice
+actors: one actor who voices two characters gives two separate entries, never one.""",
+    "generic": """Return every person who speaks in the {unit}: hosts, narrators, the main cast and regular guests.
+For each give the name the person goes by on the show in its most common spelling, other spellings/nicknames, gender
+("male"/"female"), role ("Host", "Main cast; judge", "Guest") and relations to other cast members.""",
+}
+_HEAD = {"season": "You compile the cast of one season of a TV show for a dubbing pipeline. Use web search.",
+         "show": "You compile the cast of a TV show (all its seasons) for a dubbing pipeline. Use web search."}
+_INPUT = """The user gives the video folder and file names (they name the show{season}) and names heard
+in the episodes (automatic speech recognition: may be misspelled)."""
+_ANSWER = """Do not invent people; omit what you cannot verify.
+Answer JSON only: {"show": "...", "season": "...", "cast": [{"name": "...", "aliases": [...],
+"gender": "...", "role": "...", "relations": "..."}], "sources": ["<url>", ...]}"""
 
-def fetch_cast(client: OpenRouterClient, folder_name: str, file_name: str, heard: list[str]) -> dict[str, Any]:
+
+def cast_prompt(kind: str = "survivor", scope: str = "season") -> str:
+    """The web-search prompt for a kind of show (``show.cast_kind``) and scope (``show.cast_scope``); Survivor per
+    season is exactly ``SYSTEM_PROMPT``."""
+    if kind not in CAST_KINDS or scope not in CAST_SCOPES:
+        raise ValueError(f"cast kind {kind!r} / scope {scope!r}: expected {CAST_KINDS} / {CAST_SCOPES}")
+    if kind == "survivor" and scope == "season":
+        return SYSTEM_PROMPT
+    unit = "season" if scope == "season" else "show (all seasons)"
+    ask = SYSTEM_PROMPT.split("\n", 3)[3].split("Do not invent")[0].strip() if kind == "survivor" else _ASK[kind]
+    if kind == "survivor":
+        ask = ask.replace("in the season", f"in the {unit}")
+    return "\n".join([_HEAD[scope], _INPUT.format(season=" and season" if scope == "season" else ""),
+                      ask.format(unit=unit) if kind != "survivor" else ask, _ANSWER])
+
+
+def wiki_prompts(kind: str = "survivor", scope: str = "season") -> tuple[str, str, str]:
+    """(find, pick, cast) prompts of the Wikipedia lookup; Survivor per season gives the original three."""
+    if kind == "survivor" and scope == "season":
+        return WIKI_FIND_PROMPT, WIKI_PICK_PROMPT, WIKI_CAST_PROMPT
+    cast = _wiki_cast_prompt(cast_prompt(kind, scope))
+    if scope == "season":
+        return WIKI_FIND_PROMPT, WIKI_PICK_PROMPT, cast
+    find = ("You find the English Wikipedia article that lists the cast or characters of a TV show.\n"
+            "The user gives the video folder and file names (they name the show). Give up to three Wikipedia search\n"
+            "queries, the most likely first (\"List of <show> characters\", the show's own article).\n"
+            'Answer JSON only: {"queries": ["...", ...]}')
+    pick = ("You pick the English Wikipedia article that lists the cast or characters of a TV show.\n"
+            "The user gives the video folder and file names and the hits of a Wikipedia search (title: snippet).\n"
+            'Answer JSON only: {"title": "<exact title>"} or {"title": null} when no hit lists them.')
+    return find, pick, cast
+
+
+def fetch_cast(client: OpenRouterClient, folder_name: str, file_name: str, heard: list[str], *,
+               kind: str = "survivor", scope: str = "season") -> dict[str, Any]:
     prompt = f"Folder: {folder_name}\nFile: {file_name}\nNames heard: {', '.join(heard) or '-'}"
-    answer = client.chat_json(SYSTEM_PROMPT, prompt)
+    answer = client.chat_json(cast_prompt(kind, scope), prompt)
     cast = [p for p in (answer.get("cast") or []) if isinstance(p, dict) and p.get("name")]
     return {"show": answer.get("show"), "season": answer.get("season"), "cast": cast,
             "sources": answer.get("sources") or [], "model": client.model, "usage": client.usage.to_dict()}
@@ -91,11 +151,17 @@ WIKI_PICK_PROMPT = """You pick the English Wikipedia article about one season of
 The user gives the video folder and file names and the hits of a Wikipedia search (title: snippet).
 Answer JSON only: {"title": "<exact title of the season's own article>"} or {"title": null} when no
 hit is that season's article (a list of contestants or the show's main article is not)."""
-WIKI_CAST_PROMPT = SYSTEM_PROMPT.replace(
-    "Use web search.",
-    "Use the Wikipedia article the user gives (wikitext); list only people it names, gender from\n"
-    "the article (pronouns) or from the name when clear.").replace(
-    ', "sources": ["<url>", ...]}', "}")
+
+
+def _wiki_cast_prompt(prompt: str) -> str:
+    return prompt.replace(
+        "Use web search.",
+        "Use the Wikipedia article the user gives (wikitext); list only people it names, gender from\n"
+        "the article (pronouns) or from the name when clear.").replace(
+        ', "sources": ["<url>", ...]}', "}")
+
+
+WIKI_CAST_PROMPT = _wiki_cast_prompt(SYSTEM_PROMPT)
 
 
 def _wiki_get(params: dict[str, Any]) -> dict[str, Any]:
@@ -114,10 +180,12 @@ def article_text(wikitext: str, limit: int = WIKI_CHARS) -> str:
 
 
 def wiki_cast(client: OpenRouterClient, folder_name: str, file_name: str, heard: list[str],
-              wiki: Callable[[dict[str, Any]], dict[str, Any]] = _wiki_get) -> dict[str, Any]:
+              wiki: Callable[[dict[str, Any]], dict[str, Any]] = _wiki_get, *, kind: str = "survivor",
+              scope: str = "season") -> dict[str, Any]:
     """The cast from the season's Wikipedia article: the model names searches, picks the hit, reads it."""
+    find_prompt, pick_prompt, cast_prompt_text = wiki_prompts(kind, scope)
     names = f"Folder: {folder_name}\nFile: {file_name}"
-    queries = [str(q) for q in (client.chat_json(WIKI_FIND_PROMPT, names).get("queries") or []) if q][:3]
+    queries = [str(q) for q in (client.chat_json(find_prompt, names).get("queries") or []) if q][:3]
     hits: dict[str, str] = {}
     for query in queries:
         for hit in wiki({"action": "query", "list": "search", "srsearch": query, "srlimit": 5})["query"]["search"]:
@@ -125,20 +193,21 @@ def wiki_cast(client: OpenRouterClient, folder_name: str, file_name: str, heard:
     if not hits:
         raise RuntimeError(f"no Wikipedia hits for {queries}")
     listing = "\n".join(f"- {title}: {snippet}" for title, snippet in hits.items())
-    title = client.chat_json(WIKI_PICK_PROMPT, f"{names}\nHits:\n{listing}").get("title")
+    title = client.chat_json(pick_prompt, f"{names}\nHits:\n{listing}").get("title")
     if title not in hits:
         raise RuntimeError(f"no Wikipedia article of the season among {list(hits)}")
     page = wiki({"action": "parse", "page": title, "prop": "wikitext", "redirects": 1})["parse"]
     prompt = (f"{names}\nNames heard: {', '.join(heard) or '-'}\n\nWikipedia article "
               f"\"{page['title']}\":\n{article_text(page['wikitext']['*'])}")
-    answer = client.chat_json(WIKI_CAST_PROMPT, prompt)
+    answer = client.chat_json(cast_prompt_text, prompt)
     cast = [p for p in (answer.get("cast") or []) if isinstance(p, dict) and p.get("name")]
     url = "https://en.wikipedia.org/wiki/" + urllib.parse.quote(page["title"].replace(" ", "_"))
     return {"show": answer.get("show"), "season": answer.get("season"), "cast": cast, "sources": [url],
             "model": client.model, "usage": client.usage.to_dict()}
 
 
-def find_cast(models: list[str], folder_name: str, file_name: str, heard: list[str]) -> dict[str, Any]:
+def find_cast(models: list[str], folder_name: str, file_name: str, heard: list[str], *, kind: str = "survivor",
+              scope: str = "season") -> dict[str, Any]:
     """The first answer with a real cast; a failure or refusal moves on to the next model.
 
     A model id ending in ``:online`` searches the web itself; any other reads the Wikipedia article.
@@ -147,7 +216,8 @@ def find_cast(models: list[str], folder_name: str, file_name: str, heard: list[s
     for n, model in enumerate(models):
         try:
             lookup = fetch_cast if split_route(model)[1].endswith(":online") else wiki_cast
-            cast = lookup(OpenRouterClient(model, reasoning="low"), folder_name, file_name, heard)
+            options = {} if kind == "survivor" and scope == "season" else {"kind": kind, "scope": scope}
+            cast = lookup(OpenRouterClient(model, reasoning="low"), folder_name, file_name, heard, **options)
         except PaidNotAllowed:
             raise  # the run may not pay: it stops
         except (SubscriptionDown, PaidDown) as error:
@@ -166,7 +236,8 @@ def find_cast(models: list[str], folder_name: str, file_name: str, heard: list[s
             log.warning("cast: %s failed: %s", model, error)
             continue
         if len(cast["cast"]) >= MIN_PEOPLE:
-            return {**cast, **({"failed": errors} if errors else {})}
+            return {**cast, **({"failed": errors} if errors else {}),
+                    **({"kind": kind, "scope": scope} if kind != "survivor" or scope != "season" else {})}
         errors.append(f"{model}: {len(cast['cast'])} people")
         log.warning("cast: %s found %d people, trying the next model", model, len(cast["cast"]))
     raise RuntimeError("no model found the cast: " + "; ".join(errors))
@@ -271,6 +342,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="Models, comma-separated, the next one if one fails or refuses: ids ending in "
                              "':online' search the web, others read the season's Wikipedia article")
     parser.add_argument("--force", action="store_true", help="Look up again even if the cast file exists")
+    parser.add_argument("--cast-kind", default="survivor", choices=CAST_KINDS,
+                        help="Kind of show (show.cast_kind): what the cast lists (castaways, racing teams, characters)")
+    parser.add_argument("--cast-scope", default="season", choices=CAST_SCOPES,
+                        help="One season's cast, or the whole show's (show.cast_scope)")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
     if args.cast.exists() and not args.force:
@@ -279,7 +354,9 @@ def main(argv: list[str] | None = None) -> int:
     media = Path(load_json(args.folder / "source.json")["media"])
     glossary = args.folder / "glossary.json"
     heard = [e["en"] for e in load_json(glossary) if e.get("type") == "person"] if glossary.exists() else []
-    cast = find_cast([m for m in args.model.split(",") if m], media.parent.name, media.name, heard)
+    options = ({} if args.cast_kind == "survivor" and args.cast_scope == "season"
+               else {"kind": args.cast_kind, "scope": args.cast_scope})
+    cast = find_cast([m for m in args.model.split(",") if m], media.parent.name, media.name, heard, **options)
     save_json(args.cast, cast)
     log.info("cast: %s %s, %d people -> %s (%s)", cast["show"], cast["season"], len(cast["cast"]), args.cast,
              cast["usage"])

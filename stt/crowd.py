@@ -56,9 +56,11 @@ def voice_pool(engine_name: str, dub_voices: dict[str, Any]) -> dict[str, list[i
 
 def groups(skipped: list[dict[str, Any]], group_gap_s: float = 2.0) -> list[dict[str, Any]]:
     """Skipped interjections close in time -> [{start, end, text, genders, lines}] (times in ms).
-    Other skipped lines (captions shown as text, corrections, empty lines) are not interjections and stay out."""
+    Other skipped lines (captions shown as text, corrections, empty lines) are not interjections and stay out; neither
+    are sound descriptions and the opening / ending (``skip_reason``: the original audio keeps them, ``stt.dub``)."""
     out: list[dict[str, Any]] = []
-    interjections = [x for x in skipped if str(x.get("reason", "")).startswith("interjection")]
+    interjections = [x for x in skipped if str(x.get("reason", "")).startswith("interjection")
+                     and x.get("skip_reason") not in ("non_speech", "op_ed") and not x.get("non_speech")]
     for line in sorted(interjections, key=lambda x: x["start"]):
         text = " ".join(line["text"]) if isinstance(line["text"], list) else str(line["text"])
         end = int(line.get("end", line["start"] + 800))

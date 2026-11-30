@@ -35,11 +35,22 @@
     "amazing race": {
       "label": "The Amazing Race",
       "settings": {
+        "show": {"cast_kind": "teams", "card_kind": "team", "core_roles": ["racer", "team", "contestant", "host"]},
         "voice_bank": {"identities": true, "stitch": true},
         "nonpersons": {"tribes": false},
         "voiceover": {"engines": {"f5": {"standin_pool": {
           "female": ["teratts:ru_f1+ru_f2", "teratts:ru_f2", "teratts:eng_f3"],
           "male": ["teratts:ru_m5", "teratts:ru_m1", "teratts:eng_m4"]}}}}
+      }
+    },
+    "anime": {
+      "label": "Anime (Japanese audio, existing subtitles first)",
+      "settings": {
+        "show": {"subtitles_first": true, "source_lang": "ja", "cast_scope": "show", "cast_kind": "anime",
+                 "core_roles": ["character", "main", "supporting"], "preserve_non_speech": true, "skip_op_ed": true},
+        "modes": {"accurate": {"asr": "whisper-large-v3", "fuse": []}, "fast": {"asr": "whisper-large-v3", "fuse": []}},
+        "voice_bank": {"identities": false, "stitch": false, "merge_identities": false},
+        "nonpersons": {"tribes": false}
       }
     }
   },

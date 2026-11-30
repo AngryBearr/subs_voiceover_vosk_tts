@@ -36,6 +36,7 @@ def run_asr(
     device: str,
     batch: int | None,
     hotwords: str | None = None,
+    language: str = "en",
 ) -> None:
     """Load an ASR model, warm it up on the first chunk, transcribe all chunks."""
     from stt.asr import create_backend
@@ -44,7 +45,7 @@ def run_asr(
 
     audio = read_wav(audio_path)
     chunks = [tuple(c) for c in load_json(chunks_path)]
-    backend = create_backend(model, device=device, batch_size=batch, hotwords=hotwords)
+    backend = create_backend(model, device=device, batch_size=batch, hotwords=hotwords, language=language)
     with VramPeak() as vram:
         t0 = time.perf_counter()
         backend.load()
@@ -269,6 +270,7 @@ def main(argv: list[str] | None = None) -> None:
     p_asr.add_argument("--device", default="cuda")
     p_asr.add_argument("--batch-size", type=int, default=None)
     p_asr.add_argument("--hotwords", default=None, help="Biasing words, e.g. cast names (comma-separated)")
+    p_asr.add_argument("--language", default="en", help="Language of the speech (ISO 639-1, show.source_lang)")
 
     p_diar = sub.add_parser("diarize")
     p_diar.add_argument("--audio", required=True, nargs="+")
@@ -326,7 +328,7 @@ def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
     if args.command == "asr":
         run_asr(Path(args.audio), Path(args.chunks), args.model, Path(args.out), args.device, args.batch_size,
-                args.hotwords)
+                args.hotwords, args.language)
     elif args.command == "diarize":
         if len(args.audio) != len(args.out):
             parser.error("--audio and --out need the same number of paths")

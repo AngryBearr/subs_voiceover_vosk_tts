@@ -36,6 +36,19 @@ class Job:
     cmd: list[str] | None = None  # None: ``stt.run`` for files / engines / extra
     result: str = ""  # a file the task makes (shown after "Готово")
 
+    def work_dir(self, media: Path) -> Path:
+        """The episode folder ``stt.run`` uses for ``media`` (``stt.shows.episode_folder``: a show profile may prefix
+        the name of a video whose path does not name the show)."""
+        from stt.config import load_config
+        from stt.shows import episode_folder
+
+        try:
+            config = load_config(self.config_path)
+        except (OSError, ValueError):
+            config = {}
+        forced = self.extra[self.extra.index("--show") + 1] if "--show" in self.extra[:-1] else None
+        return episode_folder(self.out_root, media, config, forced)
+
     @property
     def is_stt_run(self) -> bool:
         return self.cmd is None
@@ -63,6 +76,6 @@ def _gone_state(job: Job) -> str:
     """State of a job whose process is gone and whose exit code nobody saw: all mixes made -> done, else interrupted."""
     if not job.is_stt_run:
         return "прервано"
-    complete = all((job.out_root / m.stem / ".stages" / f"mix.{engine}").exists()
+    complete = all((job.work_dir(m) / ".stages" / f"mix.{engine}").exists()
                    for m in job.files for engine in job.engines)
     return "готово" if complete and job.files else "прервано"

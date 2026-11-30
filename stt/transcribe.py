@@ -115,6 +115,24 @@ def prepare_audio(media: Path, out: Path, start: float, duration: float | None, 
     return len(audio) / SAMPLE_RATE, True
 
 
+def cast_genders(path: Path) -> dict[str, str]:
+    """Lower-case full and first names of the cast -> gender (a first name two members share is left out)."""
+    try:
+        cast = load_json(path) if path.exists() else {}
+    except (OSError, ValueError):
+        return {}
+    out: dict[str, str] = {}
+    firsts: dict[str, set[str]] = {}
+    for person in cast.get("cast") or [] if isinstance(cast, dict) else []:
+        name, gender = str(person.get("name") or "").strip(), person.get("gender")
+        if not name or gender not in ("male", "female"):
+            continue
+        out[name.lower()] = gender
+        firsts.setdefault(name.split()[0].lower(), set()).add(gender)
+    out.update({first: next(iter(g)) for first, g in firsts.items() if len(g) == 1 and first not in out})
+    return out
+
+
 def run_stage(name: str, env: str, args: list[str], out_path: Path, log_dir: Path, force: bool,
               *, count_step: bool = True) -> dict[str, Any]:
     """Run a cached worker stage; returns its JSON (`count_step=False`: the caller reports the progress step)."""
@@ -318,11 +336,15 @@ def _transcribe_steps(args: argparse.Namespace, media: Path, out: Path, logs: Pa
     asr_forced = all_forced or "asr" in stages
 
     def asr_stage(model: str) -> tuple[Path, dict[str, Any]]:
-        path = out / f"asr.{model}{'@hw' if hotwords else ''}.json"  # biased results cached separately
+        language = getattr(args, "language", "en")
+        lang = "" if language == "en" else f".{language}"  # English keeps its old cache name
+        path = out / f"asr.{model}{'@hw' if hotwords else ''}{lang}.json"  # biased results cached separately
         stage_args = ["asr", "--audio", audio, "--chunks", chunks, "--model", model, "--out", str(path),
                       "--device", args.device]
         if hotwords:
             stage_args += ["--hotwords", hotwords]
+        if lang:
+            stage_args += ["--language", language]
         return path, run_stage(f"asr.{model}", ASR_MODELS[model].env, stage_args, path, logs, asr_forced)
 
     asr_path, asr_data = asr_stage(args.asr)
@@ -479,7 +501,11 @@ def _transcribe_steps(args: argparse.Namespace, media: Path, out: Path, logs: Pa
         from stt.boundaries import restore_fixed
 
         words = restore_fixed(words, word_hints.fixed)  # smoothing must not undo a named line
-    hints = (on_screen_hints(ocr_data, words, diarization, screen_items=screen_items, offset=args.start or 0.0)
+    team = {}
+    if getattr(args, "team_cards", False):  # show.card_kind "team": "Rob & Brennan" is two candidates, not one name
+        team = {"team_cards": True, "member_genders": cast_genders(Path(args.cast)) if args.cast else {},
+                "speaker_genders": {v["speaker"]: v.get("gender") for v in voice_data["speakers"]}}
+    hints = (on_screen_hints(ocr_data, words, diarization, screen_items=screen_items, offset=args.start or 0.0, **team)
              if ocr_data else {})
     named_by_subtitles: dict[str, str] = {}
     if word_hints is not None and sub_info is not None:
@@ -560,6 +586,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("media", help="Video or audio file")
     parser.add_argument("--out", required=True, help="Output directory (stage results are cached here)")
     parser.add_argument("--asr", default="whisper-large-v3", help="ASR model (see stt/asr.py ASR_MODELS)")
+    parser.add_argument("--language", default="en",
+                        help="Language of the speech (ISO 639-1, show.source_lang); only Whisper takes another than en")
     parser.add_argument("--diarizer", default="pyannote-community-1", help="Diarizer (see stt/diarize.py DIARIZERS)")
     parser.add_argument("--diar-no-median-filter", action="store_true",
                         help="DiariZen: no median filter on the segmentation (sharper speaker boundaries)")
@@ -599,6 +627,8 @@ def main(argv: list[str] | None = None) -> None:
                         help="Bonus for a speaker change where the subtitles open another voice (>> marks)")
     parser.add_argument("--short-hint-repair", action="store_true",
                         help="Find the words of short named subtitle lines again (stt.subtitle_hints.repair_short_lines)")
+    parser.add_argument("--team-cards", action="store_true",
+                        help="Name cards of two people (\"Rob & Brennan\") are team evidence (show.card_kind team)")
     parser.add_argument("--cast", default=None,
                         help="Season cast (stt.cast): its tribes are no persons in subtitle labels (--nonpersons)")
     parser.add_argument("--hotwords-file", default=None,
@@ -642,6 +672,12 @@ def main(argv: list[str] | None = None) -> None:
 
     add_guard_args(parser)
     args = parser.parse_args(argv)
+    if args.language != "en":
+        from stt.shows import ENGLISH_ONLY_ASR
+
+        if args.asr in ENGLISH_ONLY_ASR or args.fuse:
+            parser.error(f"--language {args.language}: --asr {args.asr} / --fuse are English-only here; "
+                         "use --asr whisper-large-v3 without --fuse")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
     transcribe(args)
 

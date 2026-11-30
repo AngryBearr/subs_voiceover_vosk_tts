@@ -18,7 +18,7 @@ SUBSCRIPTION_WARNING = ("⚠️ Вход в подписку ChatGPT (opencode) 
 
 
 def _episodes(job: Job) -> list[tuple[str, Path]]:
-    return [(job_view.short_name(media.stem), job.out_root / media.stem) for media in job.files]
+    return [(job_view.short_name(media.stem), job.work_dir(media)) for media in job.files]
 
 
 def progress_view(job: Job | None) -> tuple[list[str], list[list[str]]]:
@@ -34,7 +34,7 @@ def progress_rows(job: Job | None) -> list[list[str]]:
 
 def result_file(job: Job, media: Path, engine: str) -> Path | None:
     """The finished video with the engine's voice-over (or, without a video, its mixed audio)."""
-    work = job.out_root / media.stem
+    work = job.work_dir(media)
     try:
         config = json.loads(job.config_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):

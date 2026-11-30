@@ -394,6 +394,26 @@ def looks_english(text: str) -> bool:
     return bool(words) and sum(w in common for w in words) / len(words) > 0.1
 
 
+# ISO 639-1 -> the 639-2 code containers use for subtitle streams (``show.source_lang``)
+LANG_CODES: dict[str, tuple[str, ...]] = {"en": ("eng", "en"), "ja": ("jpn", "ja"), "ko": ("kor", "ko"),
+                                          "zh": ("chi", "zho", "zh"), "es": ("spa", "es"), "fr": ("fre", "fra", "fr"),
+                                          "de": ("ger", "deu", "de"), "it": ("ita", "it"), "pt": ("por", "pt")}
+_CJK = (("\u3040", "\u30ff"), ("\u4e00", "\u9fff"), ("\uac00", "\ud7af"))  # kana, CJK ideographs, hangul
+
+
+def looks_language(text: str, lang: str = "en") -> bool:
+    """Whether a subtitle text is in ``lang``: English by its common words, Japanese / Chinese / Korean by their
+    scripts, other languages as neither English nor Cyrillic."""
+    if lang == "en":
+        return looks_english(text) and not mostly_cyrillic(text)
+    if lang == "ru":
+        return mostly_cyrillic(text)
+    letters = [c for c in text[:20000] if c.isalpha()]
+    if lang in ("ja", "zh", "ko"):
+        return bool(letters) and sum(any(a <= c <= b for a, b in _CJK) for c in letters) / len(letters) > 0.3
+    return bool(letters) and not looks_english(text) and not mostly_cyrillic(text)
+
+
 def mostly_cyrillic(text: str) -> bool:
     letters = [c for c in text[:20000] if c.isalpha()]
     return bool(letters) and sum("Ѐ" <= c <= "ӿ" for c in letters) / len(letters) > 0.3
@@ -424,10 +444,10 @@ class Candidate:
     info: dict[str, Any]
 
 
-def _candidate(origin: str, where: str, text: str) -> Candidate | None:
-    """A usable English subtitle text, else None (not subtitles, Russian, other language, ours)."""
+def _candidate(origin: str, where: str, text: str, lang: str = "en") -> Candidate | None:
+    """A usable subtitle text in ``lang`` (English by default), else None (not subtitles, Russian, other language)."""
     text = to_srt_text(text)
-    if len(text) < 200 or "-->" not in text or mostly_cyrillic(text) or not looks_english(text):
+    if len(text) < 200 or "-->" not in text or not looks_language(text, lang):
         return None
     info = describe_text(text)
     return Candidate(origin, where, text, info) if info["cues"] >= 10 else None
@@ -437,10 +457,10 @@ def _best(found: Sequence[Candidate | None]) -> Candidate | None:
     return max((c for c in found if c is not None), key=lambda c: _rank(c.info), default=None)
 
 
-def file_candidate(origin: str, path: Path) -> Candidate | None:
-    """``_candidate`` for a subtitle file on disk; None when it cannot be read or is not usable English subtitles."""
+def file_candidate(origin: str, path: Path, lang: str = "en") -> Candidate | None:
+    """``_candidate`` for a subtitle file on disk; None when it cannot be read or is not usable subtitles in ``lang``."""
     try:
-        return _candidate(origin, str(path), decode_subtitle(path.read_bytes()[:MAX_TEXT_BYTES]))
+        return _candidate(origin, str(path), decode_subtitle(path.read_bytes()[:MAX_TEXT_BYTES]), lang)
     except OSError as error:
         log.warning("Cannot read %s: %s", path, error)
         return None
@@ -466,18 +486,21 @@ def parse_subtitle_streams(report: str) -> list[dict[str, Any]]:
     return [s for s in streams if s["index"]]
 
 
-def english_text_streams(streams: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """English streams in a text codec (image subtitles are skipped), hearing-impaired ones first."""
+def english_text_streams(streams: Sequence[dict[str, Any]], lang: str = "en") -> list[dict[str, Any]]:
+    """Streams in ``lang`` (English by default) in a text codec (image subtitles are skipped), hearing-impaired ones
+    first. An untagged stream counts as English only (its text is checked again by ``_candidate``)."""
+    codes = LANG_CODES.get(lang, (lang,))
     keep = []
     for s in streams:
-        english = s["lang"] in ("eng", "en") or (s["lang"] in ("", "und") and (not s["title"] or "english" in s["title"].lower()))
-        if s["codec"] in _TEXT_CODECS and english:
+        untagged = s["lang"] in ("", "und") and (not s["title"] or "english" in s["title"].lower())
+        wanted = s["lang"] in codes or (lang == "en" and untagged)
+        if s["codec"] in _TEXT_CODECS and wanted:
             keep.append({**s, "hearing": s["hearing"] or bool(_HEARING.search(s["title"]))})
     return sorted(keep, key=lambda s: not s["hearing"])
 
 
-def embedded_candidates(media: Path, max_streams: int = 4, timeout_s: float = 900.0) -> list[Candidate]:
-    """English text subtitle streams of the video, extracted in one ffmpeg pass (the file is read once)."""
+def embedded_candidates(media: Path, max_streams: int = 4, timeout_s: float = 900.0, lang: str = "en") -> list[Candidate]:
+    """Text subtitle streams in ``lang`` (English) of the video, extracted in one ffmpeg pass (the file is read once)."""
     from utils.ffmpeg import ffmpeg_exe
 
     if media.suffix.lower() in (".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus"):
@@ -486,7 +509,7 @@ def embedded_candidates(media: Path, max_streams: int = 4, timeout_s: float = 90
         exe = ffmpeg_exe()
         report = subprocess.run([exe, "-hide_banner", "-i", str(media)], capture_output=True, text=True, errors="replace",
                                 timeout=120).stderr
-        streams = english_text_streams(parse_subtitle_streams(report))[:max_streams]
+        streams = english_text_streams(parse_subtitle_streams(report), lang)[:max_streams]
         if not streams:
             return []
         with tempfile.TemporaryDirectory(prefix="subs_embedded_") as tmp:
@@ -498,7 +521,8 @@ def embedded_candidates(media: Path, max_streams: int = 4, timeout_s: float = 90
             for k, s in enumerate(streams):
                 path = Path(tmp) / f"{k}.srt"
                 if path.is_file():
-                    found.append(_candidate("embedded", f"{media.name}#{s['index']}", decode_subtitle(path.read_bytes())))
+                    found.append(_candidate("embedded", f"{media.name}#{s['index']}", decode_subtitle(path.read_bytes()),
+                                            lang))
             return [c for c in found if c is not None]
     except (OSError, subprocess.SubprocessError, FileNotFoundError) as error:
         log.warning("Subtitle streams of %s not read: %s", media.name, error)
@@ -538,11 +562,11 @@ def sidecar_paths(media: Path, limit: int = 12) -> list[Path]:
     return found[:limit]
 
 
-def sidecar_candidates(media: Path) -> list[Candidate]:
+def sidecar_candidates(media: Path, lang: str = "en") -> list[Candidate]:
     out = []
     for path in sidecar_paths(media):
         try:
-            out.append(_candidate("sidecar", str(path), decode_subtitle(path.read_bytes()[:MAX_TEXT_BYTES])))
+            out.append(_candidate("sidecar", str(path), decode_subtitle(path.read_bytes()[:MAX_TEXT_BYTES]), lang))
         except OSError as error:
             log.warning("Cannot read %s: %s", path, error)
     return [c for c in out if c is not None]
@@ -550,7 +574,7 @@ def sidecar_candidates(media: Path) -> list[Candidate]:
 
 # -- the season's own subtitle folder and the subtitle base
 
-def folder_candidates(folder: Path, code: tuple[int, int], limit: int = 12) -> list[Candidate]:
+def folder_candidates(folder: Path, code: tuple[int, int], limit: int = 12, lang: str = "en") -> list[Candidate]:
     """.srt / .vtt files of one episode (matched by its SxxEyy code) in the season's own subtitle folder."""
     try:
         paths = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in _SIDECAR_SUFFIXES
@@ -558,22 +582,24 @@ def folder_candidates(folder: Path, code: tuple[int, int], limit: int = 12) -> l
     except OSError as error:
         log.warning("Cannot list %s: %s", folder, error)
         return []
-    return [c for p in paths[:limit] if (c := file_candidate("season folder", p)) is not None]
+    return [c for p in paths[:limit] if (c := file_candidate("season folder", p, lang)) is not None]
 
 
-def show_allows(media: Path, imdb: str | dict[str, str | None] | None, show_imdb: str) -> bool:
-    """Whether a file collection of the show ``show_imdb`` may serve this video. The ``imdb`` map decides when it names
-    the video's show (another show or null: no); when it does not, the show is unknown and the collection is used."""
+def show_allows(media: Path, imdb: str | dict[str, str | None] | None, show_imdb: str, show: str | None = None) -> bool:
+    """Whether a file collection of the show ``show_imdb`` may serve this video. The ``imdb`` map decides by the show
+    (``show``: the run's show profile, else the first map key found in the path): another show or null: no. A map that
+    names no show of the video means the show is unknown: no collection serves it (24.11: an unknown show could get
+    Survivor's archive files). A single id (or none) applies to every video."""
     if isinstance(imdb, dict):
-        path = path_words(media)
-        match = [value for part, value in imdb.items() if path_words(part) in path]
-        return not match or match[0] == show_imdb
+        return bool(show_imdb) and imdb_of(media, imdb, show) == show_imdb
     return imdb is None or imdb == show_imdb
 
 
-def base_entry(base: Path, media: Path, imdb: str | dict[str, str | None] | None, season: int, episode: int) -> dict[str, Any] | None:
+def base_entry(base: Path, media: Path, imdb: str | dict[str, str | None] | None, season: int, episode: int,
+               lang: str = "en", show: str | None = None) -> dict[str, Any] | None:
     """The base's entry of this episode (``<base>/<show>/index.json`` made by ``stt.subtitle_base``) with the show folder
-    as ``folder``: from the first show folder whose IMDb id suits the video; None when there is none."""
+    as ``folder``: from the first show folder whose IMDb id suits the video and whose language (``lang`` of the index,
+    "en" when absent) is ``lang``; None when there is none."""
     key = f"S{season:02d}E{episode:02d}"
     try:
         folders = sorted(d for d in base.iterdir() if (d / BASE_INDEX).is_file())
@@ -587,27 +613,29 @@ def base_entry(base: Path, media: Path, imdb: str | dict[str, str | None] | None
             log.warning("Subtitle base index %s not read: %s", folder / BASE_INDEX, error)
             continue
         entry = (index.get("episodes") or {}).get(key)
-        if entry and show_allows(media, imdb, str(index.get("imdb") or "")):
+        if entry and str(index.get("lang") or "en") == lang and show_allows(media, imdb, str(index.get("imdb") or ""), show):
             return {**entry, "folder": str(folder)}
     return None
 
 
-def base_candidates(base: Path, media: Path, imdb: str | dict[str, str | None] | None, season: int, episode: int) -> list[Candidate]:
+def base_candidates(base: Path, media: Path, imdb: str | dict[str, str | None] | None, season: int, episode: int,
+                    lang: str = "en", show: str | None = None) -> list[Candidate]:
     """The base's file for this episode (``base_entry``). Its alternates are for ``base_alternates``."""
-    entry = base_entry(base, media, imdb, season, episode)
-    found = file_candidate("base", base / str(entry.get("file", ""))) if entry else None
+    entry = base_entry(base, media, imdb, season, episode, lang, show)
+    found = file_candidate("base", base / str(entry.get("file", "")), lang) if entry else None
     return [found] if found is not None else []
 
 
-def base_alternates(base: Path, media: Path, imdb: str | dict[str, str | None] | None, season: int, episode: int) -> list[Candidate]:
+def base_alternates(base: Path, media: Path, imdb: str | dict[str, str | None] | None, season: int, episode: int,
+                    lang: str = "en", show: str | None = None) -> list[Candidate]:
     """The next candidates the base lists for this episode (``alternates``, original files), best first, that have named
     lines or turn marks and can still be read; they are tried when the base's own file does not fit the video."""
-    entry = base_entry(base, media, imdb, season, episode) or {}
+    entry = base_entry(base, media, imdb, season, episode, lang, show) or {}
     found = []
     for alternate in entry.get("alternates") or []:
         if not (alternate.get("named_lines") or alternate.get("turn_marks")) or not alternate.get("source"):
             continue
-        if (candidate := file_candidate("base", Path(str(alternate["source"])))) is not None:
+        if (candidate := file_candidate("base", Path(str(alternate["source"])), lang)) is not None:
             found.append(candidate)
     return found
 
@@ -732,15 +760,19 @@ def path_words(media: Path | str) -> str:
     return re.sub(r"[._\-]+", " ", str(media).lower())
 
 
-def imdb_of(media: Path, imdb: str | dict[str, str | None] | None) -> str | None:
-    """The show's IMDb id: as given, or from ``{"part of the path": id}`` (the first part found; null: no online search)."""
+def imdb_of(media: Path, imdb: str | dict[str, str | None] | None, show: str | None = None) -> str | None:
+    """The show's IMDb id: as given, or from ``{"part of the path": id}``: the run's show (``show``, the profile key) when
+    the map has it, else the first part found in the path (null: no online search)."""
     if not isinstance(imdb, dict):
         return imdb
+    if show and show in imdb:
+        return imdb[show]
     path = path_words(media)
     return next((value for part, value in imdb.items() if path_words(part) in path), None)
 
 
-def find_subtitles(media: Path, out_dir: Path, cfg: dict[str, Any]) -> dict[str, Any] | None:
+def find_subtitles(media: Path, out_dir: Path, cfg: dict[str, Any], lang: str = "en",
+                   show: str | None = None) -> dict[str, Any] | None:
     """The best existing English subtitles of the episode, written as ``out_dir/subs.source.en.srt``
     (+ ``subs.source.json``: origin, path_or_url, kind, labels, turns, cues); None when there are none.
 
@@ -750,10 +782,19 @@ def find_subtitles(media: Path, out_dir: Path, cfg: dict[str, Any]) -> dict[str,
     (``cfg["online"]``, ``cfg["imdb"]``).
     The best kind wins (labels > turns > plain), then the most named lines / marks; a source that gives named lines
     ends the search. The answer, "nothing found" too, is cached in ``subs.source.json`` for the same search settings.
+    ``lang`` (``show.source_lang``): subtitles in another language than English come only from the season folder,
+    the video, next to it and a base built for that language (the archive and the online sources are English-only).
+    ``show`` (the run's show profile) picks the IMDb id and enters the cache key: two shows never share an answer.
+    The file name stays ``subs.source.en.srt`` whatever the language (the stages after it read that name).
     """
     media, out_dir = Path(media), Path(out_dir)
     searched = {"online": bool(cfg.get("online", False)), "imdb": imdb_of(media, cfg.get("imdb", "tt0239195")), "archive": str(cfg.get("archive") or "")}
     searched.update({k: str(cfg[k]) for k in ("folder", "base") if cfg.get(k)})  # only when set: older caches stay valid
+    if show:
+        searched["imdb"] = imdb_of(media, cfg.get("imdb", "tt0239195"), show)
+        searched["show"] = show
+    if lang != "en":
+        searched["lang"] = lang
     if cfg.get("only_folder") and cfg.get("folder"):  # experiments: nothing but the given folder (no labels from the video)
         searched["only_folder"] = True
     cache, text_path = out_dir / SOURCE_JSON, out_dir / SOURCE_SRT
@@ -774,14 +815,23 @@ def find_subtitles(media: Path, out_dir: Path, cfg: dict[str, Any]) -> dict[str,
         return best is not None and best.info["kind"] == "labels"
 
     imdb_cfg = cfg.get("imdb", "tt0239195")
-    done = bool(code and searched.get("folder") and consider(folder_candidates(Path(searched["folder"]).expanduser(), code)))
+    english = lang == "en"
+    folder_found = (folder_candidates(Path(searched["folder"]).expanduser(), code) if english else
+                    folder_candidates(Path(searched["folder"]).expanduser(), code, lang=lang)) \
+        if code and searched.get("folder") else []
+    done = bool(folder_found) and consider(folder_found)
     done = done or bool(searched.get("only_folder"))
-    done = done or consider(embedded_candidates(media)) or consider(sidecar_candidates(media))
+    if english:  # the English calls stay as they were (tests replace these functions)
+        done = done or consider(embedded_candidates(media)) or consider(sidecar_candidates(media))
+    else:
+        done = done or consider(embedded_candidates(media, lang=lang)) or consider(sidecar_candidates(media, lang))
     if not done and code and searched.get("base"):
-        done = consider(base_candidates(Path(searched["base"]).expanduser(), media, imdb_cfg, *code))
-    if not done and code and searched["archive"] and show_allows(media, imdb_cfg, ARCHIVE_IMDB):
+        base_args = (Path(searched["base"]).expanduser(), media, imdb_cfg, *code)
+        done = consider(base_candidates(*base_args) if english and not show
+                        else base_candidates(*base_args, lang, show))
+    if english and not done and code and searched["archive"] and show_allows(media, imdb_cfg, ARCHIVE_IMDB, show):
         done = consider(archive_candidates(Path(searched["archive"]).expanduser(), *code))
-    if not done and code and searched["online"] and searched["imdb"]:
+    if english and not done and code and searched["online"] and searched["imdb"]:
         consider(online_candidates(str(searched["imdb"]), *code))
     out_dir.mkdir(parents=True, exist_ok=True)
     if best is None:

@@ -148,6 +148,7 @@ class VoiceoverMixin:
         mapping: dict[str, str] = {}
         own = stand = generic = 0
         bare: dict[str, str] = {}  # speaker id -> gender of the people left on the generic voice
+        pending: list[dict[str, Any]] = []  # known people without a clip: own-voice sample first, else a stand-in
         warned: set[str] = set()
         for card in cards:
             key = person_key(card)
@@ -163,6 +164,17 @@ class VoiceoverMixin:
                 generic += 1
                 bare[card["id"]] = str(card.get("gender"))
                 continue
+            pending.append(card)
+        own_settings = self.config["voiceover"].get("engines", {}).get("f5", {}).get("own_voice") or {}
+        # a person (named, an identity "V01" or a person id) without a 5 s clip gets an own-voice sample of their
+        # speech in this episode when one can be made; the season stand-in is the fallback (The Amazing Race racers)
+        offered = {c["id"]: str(c.get("gender")) for c in pending} if own_settings.get("enabled") else {}
+        converted = self._own_voice_mapping({**bare, **offered})
+        for card in pending:
+            if card["id"] in converted:
+                continue
+            key = person_key(card)
+            gender = card.get("gender") if card.get("gender") in pool else "male"
             known = find_standin(standins, card, bank)
             pid = card.get("person_id") or (bank.find_person(key) if bank is not None else None)
             if known is None:  # the pool voice of this gender that the fewest people have so far
@@ -179,13 +191,12 @@ class VoiceoverMixin:
         if json.dumps(standins, sort_keys=True) != before:
             self.references.mkdir(parents=True, exist_ok=True)
             write_text_atomic(standins_path, json.dumps(standins, ensure_ascii=False, indent=1) + "\n")
-        converted = self._own_voice_mapping(bare)
         mapping.update(converted)
         path = self.out / "speaker_voices.f5.json"
         save_json(path, mapping)
         log.info("[%s] F5 voices: %d speakers with their own clip, %d stand-ins from the pool, %d with an own-voice "
                  "sample (X-Voice), %d on the generic voice", self.media.stem, own, stand, len(converted),
-                 generic - len(converted))
+                 generic - sum(1 for sid in converted if sid in bare))
         return path
 
     def _own_voice_mapping(self, bare: dict[str, str]) -> dict[str, str]:
@@ -243,7 +254,44 @@ class VoiceoverMixin:
             argv += ["--speaker-voices", str(host)]
         on_screen = self.on_screen()
         argv += ["--on-screen-voice", str(on_screen["voice"]), "--neutral-gender", str(on_screen["neutral_gender"])]
+        argv += self._show_dub_argv()
         dub.main(argv)
+        policy = self.dub_policy_stamp
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        policy.write_text(self.profile.dub_key() + "\n", encoding="utf-8")
+
+    @property
+    def dub_policy_stamp(self) -> Path:
+        """The show policies (``stt.shows.ShowProfile.dub_key``) the last dubbing script was made with."""
+        return self.out / ".stages" / f"dub.{self.engine}.policy"
+
+    def dub_policy_changed(self) -> bool:
+        """Whether the show's dub policies differ from the last dubbing script's (a script made before the policies
+        existed counts as made with the defaults)."""
+        stamp = self.dub_policy_stamp
+        used = stamp.read_text(encoding="utf-8").strip() if stamp.exists() else ""
+        return used != self.profile.dub_key()
+
+    def _show_dub_argv(self) -> list[str]:
+        """``stt.dub`` flags of the show profile: sound descriptions kept as sound, the opening / ending not voiced."""
+        argv: list[str] = []
+        if self.profile.preserve_non_speech:
+            argv.append("--preserve-non-speech")
+        policy = self.profile.skip_op_ed
+        if policy.enabled:
+            from stt.show_events import media_chapters, op_ed_intervals
+
+            source = _load_json(self.out / "source.json") if (self.out / "source.json").exists() else {}
+            chapters = source.get("chapters") if isinstance(source.get("chapters"), list) else None
+            if chapters is None and policy.chapters:
+                chapters = media_chapters(self.media)
+            records = _load_json(self.out / "subs.ru.json") if (self.out / "subs.ru.json").exists() else []
+            spans = op_ed_intervals(policy, records, chapters or [])
+            if spans:
+                argv += ["--op-ed", ",".join(f"{a:.3f}-{b:.3f}" for a, b in spans)]
+            log.info("[%s] opening / ending not voiced: %s", self.media.stem,
+                     ", ".join(f"{a:.1f}-{b:.1f} s" for a, b in spans) or "none found")
+        return argv
 
     def _voiceover_config(self) -> Path:
         """voiceover_config.json with this run's engine, voices, text preparation and timing; saved per engine."""

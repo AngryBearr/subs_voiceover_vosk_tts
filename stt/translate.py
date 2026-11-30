@@ -186,6 +186,20 @@ def _ask(client: OpenRouterClient, system: str, prompt: str, wanted: set[int]) -
     }
 
 
+LANGUAGE_NAMES = {"en": "English", "ja": "Japanese", "ko": "Korean", "zh": "Chinese", "es": "Spanish", "fr": "French",
+                  "de": "German", "it": "Italian", "pt": "Portuguese"}
+
+
+def for_source(prompt: str, source_lang: str = "en") -> str:
+    """A prompt for originals in ``source_lang`` (``show.source_lang``): "English" becomes that language and a note
+    says the "en" field holds the original (the payload keeps its field names). English returns the prompt as it is."""
+    if source_lang == "en":
+        return prompt
+    language = LANGUAGE_NAMES.get(source_lang, source_lang)
+    return (prompt.replace("English", language)
+            + f'\n\nThe field "en" holds the {language} original (the field keeps its name); translate from {language}.')
+
+
 def translate_records(
     records: list[dict[str, Any]],
     speakers: list[dict[str, Any]],
@@ -196,6 +210,7 @@ def translate_records(
     context_size: int,
     glossary: str = "",
     on_lines: Callable[[int], None] | None = None,
+    source_lang: str = "en",
 ) -> dict[int, str]:
     """Translate in batches with preceding translated lines as context; retries missing lines.
 
@@ -213,7 +228,7 @@ def translate_records(
                 {"i": r["index"], "s": r.get("speaker"), "en": " ".join(r["text"]), "max": budgets[r["index"]]}
                 for r in pending
             ]
-            translated.update(_ask(client, SYSTEM_PROMPT, _prompt(cards, glossary, lines),
+            translated.update(_ask(client, for_source(SYSTEM_PROMPT, source_lang), _prompt(cards, glossary, lines),
                                    {r["index"] for r in pending}))
             pending = [r for r in pending if r["index"] not in translated]
             if not pending:
@@ -320,7 +335,7 @@ def _check_fix(record: dict[str, Any], before: str, after: str, budget: int, tol
 
 def _proofread_batch(
     records: list[dict[str, Any]], start: int, stop: int, translated: dict[int, str], client: OpenRouterClient,
-    cards: list[dict[str, Any]], glossary: str, context: int,
+    cards: list[dict[str, Any]], glossary: str, context: int, source_lang: str = "en",
 ) -> list[dict[str, Any]]:
     """Proposed corrections for `records[start:stop]` (raw answers of the model, not checked yet)."""
     def line(r: dict[str, Any], **extra: Any) -> dict[str, Any]:
@@ -330,7 +345,7 @@ def _proofread_batch(
     lines = [{"ctx": True, **line(r)} for r in records[max(0, start - context) : start]]
     lines += [line(r, i=r["index"]) for r in records[start:stop]]
     lines += [{"ctx": True, **line(r)} for r in records[stop : stop + context]]
-    answer = client.chat_json(PROOFREAD_PROMPT, _prompt(cards, glossary, lines))
+    answer = client.chat_json(for_source(PROOFREAD_PROMPT, source_lang), _prompt(cards, glossary, lines))
     rows = answer.get("items", []) if isinstance(answer, dict) else answer
     wanted = {r["index"] for r in records[start:stop]}
     return [row for row in rows if isinstance(row, dict) and row.get("i") in wanted
@@ -349,6 +364,7 @@ def proofread_pass(
     speakers: list[dict[str, Any]] | None = None,
     glossary: str = "",
     parallel: int = 4,
+    source_lang: str = "en",
 ) -> list[dict[str, Any]]:
     """Ask a second reader for real errors of the Russian lines (non-words, grammar, meaning, names).
 
@@ -364,7 +380,8 @@ def proofread_pass(
 
     def run(span: tuple[int, int]) -> list[dict[str, Any]]:
         try:
-            return _proofread_batch(records, span[0], span[1], before_all, client, cards, glossary, context)
+            return _proofread_batch(records, span[0], span[1], before_all, client, cards, glossary, context,
+                                    source_lang)
         except LLMStop:
             raise  # the subscription does not answer (or paying is not allowed): the run stops
         except Exception as error:  # noqa: BLE001 - the proofreading is a bonus: the translation stays as it is
@@ -406,6 +423,8 @@ def main(argv: list[str] | None = None) -> None:
                         help="Translate this many contiguous parts of the episode concurrently (split at pauses)")
     parser.add_argument("--context", type=int, default=12, help="Previously translated lines sent as context")
     parser.add_argument("--glossary", default=None, help="Text file with show-specific terms/names")
+    parser.add_argument("--source-lang", default="en",
+                        help="Language of the original lines (ISO 639-1, show.source_lang); their field stays \"en\"")
     parser.add_argument("--suffix", default="", help="Output name suffix, e.g. a model tag for comparisons")
     parser.add_argument(
         "--reasoning",
@@ -442,7 +461,7 @@ def main(argv: list[str] | None = None) -> None:
         futures = [  # the copied context carries the stage's progress file and answer cache into the thread
             pool.submit(contextvars.copy_context().run, translate_records, part, speakers, client, budgets=budgets,
                         batch_size=args.batch_size, context_size=args.context, glossary=glossary,
-                        on_lines=lines_done)
+                        on_lines=lines_done, source_lang=args.source_lang)
             for part in chunks
         ]
         for future in futures:
@@ -467,7 +486,7 @@ def main(argv: list[str] | None = None) -> None:
                                             reasoning=None if args.reasoning == "default" else args.reasoning)
         proofread = proofread_pass(records, translated, proofread_client, budgets=budgets, tolerance=args.tolerance,
                                    batch_size=args.proofread_batch, speakers=speakers, glossary=glossary,
-                                   parallel=args.parallel)
+                                   parallel=args.parallel, source_lang=args.source_lang)
         log.info("Proofreading: %d lines changed, %d proposals rejected, usage %s",
                  sum(p["status"] == "accepted" for p in proofread), sum(p["status"] == "rejected" for p in proofread),
                  proofread_client.usage.to_dict())

@@ -432,9 +432,26 @@ def all_cards(ocr: dict[str, Any], screen_items: list[dict[str, Any]] | None = N
     return cards
 
 
+def team_hint(card: dict[str, Any], speaker_gender: str | None,
+              member_genders: dict[str, str] | None = None) -> str | None:
+    """The hint of a team card ("Rob & Brennan") for the speaker under it, or None for a card of one person: the two
+    members as candidates ("one of: Rob, Brennan"), or the one the voice gender picks when the members' genders differ.
+    A team card never names one speaker "Rob & Brennan"."""
+    from stt.onscreen import parse_team_card, team_candidates
+
+    team = parse_team_card(str(card.get("text") or ""), card.get("descriptor"))
+    if team is None:
+        return None
+    found = team_candidates(team["members"], speaker_gender, member_genders)
+    who = (f"-> {found['candidates'][0]} (the member of the voice's gender)" if not found["ambiguous"]
+           else f"(team card: one of {', '.join(found['members'])}, not one person named so)")
+    return f"team_card: {team['text']} {who}"
+
+
 def on_screen_hints(ocr: dict[str, Any], words: list[Word], diarization: Diarization,
                     max_hints: int = 8, after_s: float = 10.0, screen_items: list[dict[str, Any]] | None = None,
-                    offset: float = 0.0) -> dict[str, list[str]]:
+                    offset: float = 0.0, team_cards: bool = False, speaker_genders: dict[str, str] | None = None,
+                    member_genders: dict[str, str] | None = None) -> dict[str, list[str]]:
     """Per diarizer speaker: names shown on screen while they talked and caption labels of their lines.
 
     A card goes to the speaker talking most while it is shown; a card shown in a pause (no diarized
@@ -444,6 +461,9 @@ def on_screen_hints(ocr: dict[str, Any], words: list[Word], diarization: Diariza
     The cards of a title roll (``title_roll_cards``) and of a tribe, day or place (``place_card``) name nobody talking:
     on S01E01 the opening roster gave six names to one voice, which the naming then called mixed voices. With
     ``screen_items`` the multi-line name cards of ``stt.onscreen`` count too (``all_cards``).
+    ``team_cards`` (``show.card_kind`` "team"): a card of two names ("Rob & Brennan") is team evidence (``team_hint``):
+    both members are candidates, or the one of the speaker's voice gender (``speaker_genders`` per diarizer speaker,
+    ``member_genders`` lower-case name -> gender from the cast).
     """
     from stt.onscreen import _tribe_words
 
@@ -463,8 +483,10 @@ def on_screen_hints(ocr: dict[str, Any], words: list[Word], diarization: Diariza
                      if w.speaker and card["start"] <= (w.start + w.end) / 2 <= card["end"] + after_s]
             talk = {s: float(n) for s, n in Counter(after).items()}
         if talk:
+            owner = max(talk, key=talk.__getitem__)
+            team = team_hint(card, (speaker_genders or {}).get(owner), member_genders) if team_cards else None
             label = card["text"] + (f" ({card['descriptor']})" if card.get("descriptor") else "")
-            found.setdefault(max(talk, key=talk.__getitem__), []).append(f"{card['kind']}: {label}")
+            found.setdefault(owner, []).append(team or f"{card['kind']}: {label}")
     for cap in ocr.get("captions", []):
         if not cap.get("label"):
             continue

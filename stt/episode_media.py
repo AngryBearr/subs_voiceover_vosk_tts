@@ -123,8 +123,11 @@ class MediaMixin:
 
         started = time.monotonic()
         try:
+            show = self.profile
             onscreen.main(["translate", str(self.out), "--glossary", str(self.out / "glossary.txt"),
-                           "--model", self.llm("translate")])
+                           "--model", self.llm("translate")]
+                          + (["--cast-kind", show.cast_kind] if show.cast_kind != "survivor" else [])
+                          + (["--source-lang", show.source_lang] if not show.english else []))
         except LLMStop:
             raise  # the subscription does not answer (or paying is not allowed): the run stops
         except Exception as error:  # noqa: BLE001 - the video is still made, without the on-screen track

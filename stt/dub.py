@@ -39,6 +39,11 @@ decide instead of the text: a line under a caption that they have is voiced, a l
 ("I don't like being in the snow bathroom" under "I really needed this so badly"); `dub.report.json` says whether
 they were used (`subtitles`).
 
+Show profiles (`stt.shows`) add two policies. `--preserve-non-speech`: a line that only describes a sound
+("[laughter]", "(applause)", "♪ ... ♪", or marked `non_speech`) is not voiced and keeps the original sound
+(`skip_reason: "non_speech"`; `stt.crowd` never makes a shout of it). `--op-ed S-E,...` (seconds) / `--op-ed-file`:
+lines mostly inside the opening / ending are not voiced (`skip_reason: "op_ed"`); no time is moved.
+
 Writes `dub.ru.json` (or `--output`; voiced lines only, `voiceover` input format plus `speaker`,
 `gender`, `voice`), `dub.ru.srt` and `dub.report.json` (skipped lines with reasons).
 """
@@ -302,6 +307,8 @@ def plan(
     fill_voice: str = "neutral",
     caption_texts: list[dict[str, Any]] | None = None,
     subtitle_share: dict[int, float] | None = None,
+    non_speech: bool = False,
+    op_ed: Sequence[tuple[float, float]] = (),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return (voiced lines, skipped lines with reasons).
 
@@ -315,7 +322,12 @@ def plan(
     `subtitle_share` (``folder_subtitle_shares``): per line, the share of its words the official subtitles have; when
     given, they decide which line under a caption is its copy (see `caption_copy`).
     `fill_voice`: lines of the second recognition pass (`fill`) get the neutral voice ("neutral") or their own ("speaker").
+    `non_speech`: sound descriptions (`stt.show_events.is_non_speech`, or `non_speech` set) are not voiced.
+    `op_ed`: (start, end) seconds of the opening / ending; the lines mostly inside are not voiced. Skipped lines keep
+    their times (`start`, `end`), so nothing after them moves.
     """
+    from stt.show_events import in_intervals, is_non_speech
+
     voiced: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     if caption_texts is None:  # times only: no text to compare with, so no line is a caption's copy
@@ -327,8 +339,13 @@ def plan(
     for pos, rec in enumerate(records):
         text_en = " ".join(rec.get("text_en") or [])
         reason = None
+        skip_reason = None
         if rec["index"] in skip:
             reason = "skipped in corrections.json"
+        elif op_ed and in_intervals(rec["start"], rec["end"], op_ed):
+            reason, skip_reason = "opening / ending: original sound kept", "op_ed"
+        elif non_speech and (rec.get("non_speech") or is_non_speech(text_en) or is_non_speech(" ".join(rec["text"]))):
+            reason, skip_reason = "non-speech event: original sound kept", "non_speech"
         elif rec.get("on_screen") and on_screen_voice == "text" and rec["index"] not in corrected:
             reason = "on-screen caption: shown as Russian text"
         elif (on_screen_voice in ("text", "neutral") and not rec.get("on_screen") and rec["index"] not in corrected
@@ -364,7 +381,8 @@ def plan(
         if reason:
             skipped.append({"index": rec["index"], "start": rec["start"], "end": rec["end"],
                             "speaker": rec.get("speaker"), "gender": rec.get("gender"),
-                            "text_en": text_en, "text": rec["text"], "reason": reason})
+                            "text_en": text_en, "text": rec["text"], "reason": reason,
+                            **({"skip_reason": skip_reason} if skip_reason else {})})
             continue
         gender = rec.get("gender", "unknown")
         own_voice = None if rec.get("gender_changed") or rec.get("gender_by_voice") \
@@ -379,6 +397,18 @@ def plan(
         rec["source_index"] = rec["index"]
         rec["index"] = i
     return voiced, skipped
+
+
+def parse_intervals(spec: str) -> list[tuple[float, float]]:
+    """'0-90,1300.5-1390' -> [(0.0, 90.0), (1300.5, 1390.0)]; an empty spec gives none."""
+    out = []
+    for item in (x.strip() for x in spec.split(",")):
+        if item:
+            start, end = (float(v) for v in item.split("-", 1))
+            if end <= start:
+                raise ValueError(f"--op-ed: {item!r} ends before it starts")
+            out.append((start, end))
+    return out
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -402,6 +432,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--fill-voice", default="neutral", choices=["neutral", "speaker"],
                         help="Lines of the second recognition pass (stt.fill): the generic voice of --neutral-gender "
                              "(neutral) or the speaker's own voice (speaker)")
+    parser.add_argument("--preserve-non-speech", action="store_true",
+                        help="Do not voice sound descriptions ([laughter], (applause), ♪ ... ♪): the original sound stays")
+    parser.add_argument("--op-ed", default="",
+                        help="Opening / ending intervals in seconds on the video, 'start-end,start-end': not voiced")
     parser.add_argument("--subtitle-check", action=argparse.BooleanOptionalAction, default=True,
                         help="Tell the lines under a burned-in caption by the official subtitles (subs.source.en.srt, "
                              "which leave captions out): a line they have is voiced, a line they lack is the caption's")
@@ -431,16 +465,19 @@ def main(argv: list[str] | None = None) -> None:
     if args.subtitle_check and captions:
         shares, subtitles = folder_subtitle_shares(folder, records, captions)
         log.info("official subtitles for the lines under captions: %s", subtitles)
+    op_ed = parse_intervals(args.op_ed)
     voiced, skipped = plan(records, voices, interjections=args.interjections, skip=skip, speaker_voices=speaker_voices,
                            on_screen_voice=args.on_screen_voice, neutral_gender=args.neutral_gender,
                            corrected=corrected, caption_texts=captions, fill_voice=args.fill_voice,
-                           subtitle_share=shares)
+                           subtitle_share=shares, non_speech=args.preserve_non_speech, op_ed=op_ed)
     save_json(folder / args.output, voiced)
     save_json(folder / "dub.report.json", {"voices": voices, "interjections": args.interjections,
                                            "on_screen_voice": args.on_screen_voice, "neutral_gender": args.neutral_gender,
                                            "fill_voice": args.fill_voice, "voiced": len(voiced),
                                            "caption_text": sum(1 for r in voiced if r.get("caption_text")),
                                            "subtitles": subtitles,
+                                           **({"preserve_non_speech": True} if args.preserve_non_speech else {}),
+                                           **({"op_ed": [list(i) for i in op_ed]} if op_ed else {}),
                                            "skipped": skipped})
     from stt.transcribe import write_srt
 

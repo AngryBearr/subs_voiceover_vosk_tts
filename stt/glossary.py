@@ -73,6 +73,7 @@ def main(argv: list[str] | None = None) -> None:
         "--reasoning", default="medium", choices=["default", "off", "minimal", "low", "medium", "high"]
     )
     parser.add_argument("--cast", default=None, help="Season cast JSON (stt.cast): spellings of the people")
+    parser.add_argument("--source-lang", default="en", help="Language of the transcript (show.source_lang)")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
 
@@ -89,7 +90,9 @@ def main(argv: list[str] | None = None) -> None:
         prompt = ("Cast of the season (from the web; use these spellings for people):\n"
                   + cast_text(load_json(Path(args.cast))) + "\n\n" + prompt)
     progress.tick(0, 1, "requests")
-    answer = client.chat_json(SYSTEM_PROMPT, prompt)
+    from stt.translate import for_source
+
+    answer = client.chat_json(for_source(SYSTEM_PROMPT, args.source_lang), prompt)
     progress.tick(1, 1, "requests")
     entries = merge(existing, answer.get("entries", []) if isinstance(answer, dict) else answer)
     write_outputs(folder, entries)
