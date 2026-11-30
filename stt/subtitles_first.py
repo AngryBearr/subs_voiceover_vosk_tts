@@ -43,10 +43,31 @@ def subtitle_cues(text: str) -> list[tuple[float, float, str]]:
     return cues
 
 
-def check_cues(cues: list[tuple[float, float, str]], asr: list[dict[str, Any]]) -> str | None:
+def _window(folder: Path, start: float | None, duration: float | None) -> tuple[float, float | None]:
+    """Requested [start, end] span in seconds for a partial run (explicit args, else ``source.json``)."""
+    source_start = 0.0
+    source_duration: float | None = None
+    source_path = folder / "source.json"
+    if source_path.exists():
+        try:
+            meta = json.loads(source_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                source_start = float(meta.get("start") or 0.0)
+                if meta.get("duration") is not None:
+                    source_duration = float(meta["duration"])
+        except (OSError, ValueError, TypeError):
+            pass
+    win_start = float(start) if start is not None else source_start
+    win_dur = float(duration) if duration is not None else source_duration
+    win_end = win_start + win_dur if win_dur is not None and win_dur > 0 else None
+    return max(0.0, win_start), win_end
+
+
+def check_cues(cues: list[tuple[float, float, str]], asr: list[dict[str, Any]], *,
+               min_cues: int = MIN_CUES) -> str | None:
     """Why the subtitles do not fit the episode, or None when they do."""
-    if len(cues) < MIN_CUES:
-        return f"only {len(cues)} cues (fewer than {MIN_CUES})"
+    if len(cues) < min_cues:
+        return f"only {len(cues)} cues (fewer than {min_cues})"
     if any(end < start for start, end, _ in cues):
         return "a cue ends before it starts"
     backwards = sum(1 for a, b in zip(cues, cues[1:]) if b[0] + 1.0 < a[0])
@@ -86,18 +107,30 @@ def build_records(cues: list[tuple[float, float, str]], asr: list[dict[str, Any]
     return records
 
 
-def apply_subtitles_first(folder: Path, srt: Path | None, *, preserve_non_speech: bool = False) -> bool:
+def apply_subtitles_first(folder: Path, srt: Path | None, *, preserve_non_speech: bool = False,
+                          start: float | None = None, duration: float | None = None) -> bool:
     """Rebuild ``folder/subs.en.json`` from the subtitles ``srt`` when they fit; True when they were used. Without
-    them, or when they do not fit, the ASR transcript stays and the report says why (the fallback)."""
+    them, or when they do not fit, the ASR transcript stays and the report says why (the fallback). When a partial
+    run window (``start`` / ``duration``, or ``source.json``) is active, only cues overlapping that window are kept,
+    with their absolute timestamps preserved."""
     subs_path = folder / "subs.en.json"
     asr = json.loads(subs_path.read_text(encoding="utf-8")) if subs_path.exists() else []
+    win_start, win_end = _window(folder, start, duration)
+    bounded = win_start > 0.0 or win_end is not None
     reason: str | None = None
     cues: list[tuple[float, float, str]] = []
     if srt is None or not srt.is_file():
         reason = "no subtitles found"
     else:
-        cues = subtitle_cues(srt.read_text(encoding="utf-8", errors="replace"))
-        reason = check_cues(cues, asr)
+        all_cues = subtitle_cues(srt.read_text(encoding="utf-8", errors="replace"))
+        if bounded:
+            reason = check_cues(all_cues, [], min_cues=MIN_CUES)
+            if reason is None:
+                cues = [c for c in all_cues if c[1] > win_start and (win_end is None or c[0] < win_end)]
+                reason = check_cues(cues, asr, min_cues=1)
+        else:
+            cues = all_cues
+            reason = check_cues(cues, asr)
     report: dict[str, Any] = {"used": reason is None, "source": str(srt) if srt else None, "cues": len(cues),
                               "asr_records": len(asr)}
     if reason is not None:

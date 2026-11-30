@@ -446,7 +446,8 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
             from stt.subtitles_first import apply_subtitles_first
 
             apply_subtitles_first(self.out, self.out / "subs.source.en.srt" if found else None,
-                                  preserve_non_speech=self.profile.preserve_non_speech)
+                                  preserve_non_speech=self.profile.preserve_non_speech,
+                                  start=self.args.start, duration=self.args.duration)
         self.subtitle_stamp.parent.mkdir(parents=True, exist_ok=True)
         self.subtitle_stamp.write_text(self.subtitle_key() + "\n", encoding="utf-8")
 
@@ -559,7 +560,7 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
             argv += ["--voice-bank", str(self.voice_bank)]
         if not (self.config.get("voice_bank") or {}).get("identities", True):
             argv.append("--no-identities")
-        if not (self.config.get("voice_bank") or {}).get("merge_identities", True):
+        if not self.profile.merge_identities:
             argv.append("--no-merge-identities")
         if self._find_cast():
             argv += ["--cast", str(self.cast)]

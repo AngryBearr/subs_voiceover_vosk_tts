@@ -197,6 +197,37 @@ def test_same_episode_name_in_two_shows_never_shares_folders_or_cast(tmp_path: P
     assert survivor.out == tmp_path / "Survivor.S50E01" and survivor.cast.name == "Season 50.cast.json"
     race = Path("/v/The Amazing Race Season 1/The.Amazing.Race.S01E01.mkv")
     assert episode_name(race, "amazing race") == race.stem and season_stem(race, "amazing race") == race.parent.name
+    # show name only in parent folder must STILL prefix output folder so /v/anime/S01E01 and /v/other show/S01E01 stay apart
+    p_anime = Episode(Path("/v/anime/S01E01.mkv"), tmp_path, _args(), copy.deepcopy(config))
+    p_other = Episode(Path("/v/other show/S01E01.mkv"), tmp_path, _args(), copy.deepcopy(config))
+    assert p_anime.out.name == "anime.S01E01" and p_other.out.name == "other_show.S01E01" and p_anime.out != p_other.out
+
+
+def test_show_merge_identities_false_propagates_without_voice_bank_key(tmp_path: Path) -> None:
+    import stt.speakers as speakers_mod
+
+    config = copy.deepcopy(CONFIG)
+    config["shows"]["onlyshow"] = {"settings": {"show": {"merge_identities": False}}}
+    ep = Episode(tmp_path / "onlyshow" / "S01E01.mkv", tmp_path / "out", _args("onlyshow"), config)
+    assert ep.profile.merge_identities is False
+    seen_speakers: list[list[str]] = []
+    ep.out.mkdir(parents=True, exist_ok=True)
+    (ep.out / "glossary.txt").write_text("", encoding="utf-8")
+    (ep.out / "speakers.json").write_text("[]", encoding="utf-8")
+    ep.voice_bank.parent.mkdir(parents=True, exist_ok=True)
+    ep.voice_bank.write_text('{"schema": "stt-voice-bank-v1", "prints": []}', encoding="utf-8")
+    ep.config["line_gender"] = False
+    with mock.patch.object(speakers_mod, "main", side_effect=lambda a: seen_speakers.append(list(a))), \
+            mock.patch.object(ep, "_find_cast", return_value=False):
+        ep.speakers()
+    assert "--no-merge-identities" in seen_speakers[0]
+    mod_calls: list[tuple[str, list[str]]] = []
+    with mock.patch.object(ep, "_module", side_effect=lambda name, mod, argv: mod_calls.append((name, list(argv)))):
+        ep.config["voiceover"]["engines"]["f5"]["reference_language"] = "en"
+        ep._speaker_voices()
+    refresh_args = next(argv for name, argv in mod_calls if name == "voices_refresh")
+    export_args = next(argv for name, argv in mod_calls if name == "voices")
+    assert "--no-merge-identities" in refresh_args and "--no-merge-identities" in export_args
 
 
 def test_subtitle_cache_keeps_shows_apart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -433,6 +464,27 @@ def test_subtitles_first_falls_back_to_the_asr(tmp_path: Path, cues: list[tuple[
     assert apply_subtitles_first(tmp_path, srt) is False
     assert json.loads((tmp_path / "subs.en.json").read_text(encoding="utf-8")) == asr
     assert why in json.loads((tmp_path / "subtitles_first.json").read_text(encoding="utf-8"))["fallback"]
+
+
+def test_subtitles_first_limits_cues_to_partial_run_window_with_absolute_times(tmp_path: Path) -> None:
+    from stt.subtitles_first import apply_subtitles_first
+
+    # full 60 s subtitle file (20 cues), but partial ASR run only covered 15..32 s
+    full_cues = [(i * 3.0, i * 3.0 + 2.0, f"Line {i}") for i in range(20)]
+    srt = tmp_path / "subs.source.en.srt"
+    srt.write_text(_srt(full_cues), encoding="utf-8")
+    partial_asr = [{"index": n, "start": i * 3000, "end": i * 3000 + 2000, "text": [f"asr {i}"],
+                    "speaker": f"S0{(i % 2) + 1}", "gender": "male"}
+                   for n, i in enumerate(range(5, 11), start=1)]  # 15..32 s
+    (tmp_path / "subs.en.json").write_text(json.dumps(partial_asr), encoding="utf-8")
+    (tmp_path / "source.json").write_text(json.dumps({"start": 15.0, "duration": 17.0}), encoding="utf-8")
+
+    assert apply_subtitles_first(tmp_path, srt) is True
+    records = json.loads((tmp_path / "subs.en.json").read_text(encoding="utf-8"))
+    assert len(records) == 6
+    assert all(r["end"] > 15_000 and r["start"] < 32_000 for r in records)
+    assert records[0]["start"] == 15_000 and records[-1]["end"] == 32_000  # absolute timestamps preserved
+    assert all(r["speaker"] in ("S01", "S02") for r in records)  # no out-of-window speakerless cues
 
 
 # -- non-speech events and the opening / ending ------------------------------------------------------------------

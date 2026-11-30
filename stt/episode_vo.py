@@ -111,11 +111,13 @@ class VoiceoverMixin:
 
     def _speaker_voices(self) -> Path:
         """{speaker id: voice} of this episode's people (F5 engine): their own clip, else a season stand-in."""
+        from stt.shows import ShowProfile
         from stt.voice_bank import VoiceBank, find_entry, find_standin, person_key
         from utils.atomic_io import write_text_atomic
         from voiceover.engine_f5 import standin_voice, voice_id
 
-        merge = bool((self.config.get("voice_bank") or {}).get("merge_identities", True))
+        merge = (self.profile.merge_identities if hasattr(self, "profile")
+                 else ShowProfile.from_config(self.config).merge_identities)
         if self.voice_bank.exists():  # people new in this episode get a clip; others keep theirs
             # prints for everyone the final speakers name (subtitles, season voices), not only the LLM-sure first pass
             self._module("voices_refresh", "stt.voice_bank", [str(self.voice_bank), "--refresh-episode", str(self.out)]
@@ -123,6 +125,8 @@ class VoiceoverMixin:
             export = [str(self.voice_bank), "--export", str(self.references), "--missing"]
             if not (self.config.get("voice_bank") or {}).get("stitch", False):
                 export.append("--no-stitch")
+            if not merge:
+                export.append("--no-merge-identities")
             self._module("voices", "stt.voice_bank", export)
         language = str(self.config["voiceover"].get("engines", {}).get("f5", {}).get("reference_language", "en"))
         if language == "ru" and not (_repo_root() / "xvoice_env" / "bin" / "python").exists():

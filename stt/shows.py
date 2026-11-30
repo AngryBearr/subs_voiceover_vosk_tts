@@ -208,11 +208,11 @@ def season_stem(media: Path, show: str | None) -> str:
 
 
 def episode_name(media: Path, show: str | None) -> str:
-    """Name of an episode's output folder: the video's stem; a show profile prefixes its key when neither the stem nor
-    the folder names the show (two shows' "S01E01.mkv" never share a folder)."""
+    """Name of an episode's output folder: the video's stem; a show profile prefixes its key when the stem itself does
+    not name the show (so ``/v/anime/S01E01.mkv`` and ``/v/other show/S01E01.mkv`` never collide in ``out_root``)."""
     from stt.subtitles import path_words
 
-    if not show or path_words(show) in path_words(media.parent.name + " " + media.stem):
+    if not show or path_words(show) in path_words(media.stem):
         return media.stem
     return f"{slug(show)}.{media.stem}"
 
