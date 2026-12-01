@@ -220,6 +220,15 @@ def test_snap_words_to_speech_never_mutates_ocr_word_times() -> None:
     snapped, _ = snap_words_to_speech(words, diar)
     ocr = next(w for w in snapped if w.source == "ocr")
     assert (ocr.start, ocr.end) == (1.6, 1.8)
+    # Pass 3: non-OCR word right before an OCR word overlapping the next turn must not move the OCR anchor
+    diar2 = Diarization(turns=[Turn(1.0, 2.0, "A")])
+    words2 = [
+        Word(0.5, 0.7, "hey"),
+        Word(0.8, 1.3, "CARD", source="ocr", caption=True),
+    ]
+    snapped2, _ = snap_words_to_speech(words2, diar2)
+    ocr2 = next(w for w in snapped2 if w.source == "ocr")
+    assert (ocr2.start, ocr2.end) == (0.8, 1.3)
 
 
 def test_line_gender_override_handles_cues_without_timestamps() -> None:

@@ -316,6 +316,7 @@ def snap_words_to_speech(
         if (
             j > i
             and j < len(snapped)
+            and snapped[j].source != "ocr"
             and 0.0 < nxt.start - snapped[i].start <= 0.65
             and snapped[j].end > nxt.start
             and snapped[j].start - snapped[j - 1].end <= phrase_gap_s
