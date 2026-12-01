@@ -98,6 +98,8 @@ CALM_WEIGHT = 0.6
 REJECT_SEARCH_TOP = 40  # after a rejection: look this deep for a clip with quiet music (MUSIC_DB) if the top ones are loud
 MIN_SUPPORT = 2  # a rename needs the voice under the other name in at least this many other episodes
 RECHECK_SCORE = 0.85  # ... and this similarity (S29 twins Nadiya/Natalie: 0.80)
+DEFAULT_EMBEDDING_MODEL = "pyannote"  # the voice-print space of prints that do not say (older banks)
+RUNTIME_EMBEDDING_MODEL = "resnet293-ft"  # STT_SPEAKER_CHECKPOINT: the fine-tuned backbone (stt.refine_speakers)
 
 
 def _similar(a: str, b: str, threshold: float) -> bool:
@@ -219,6 +221,36 @@ def relatives(a: str, b: str) -> bool:
     """Different first names, one surname: family members sound alike (Nadiya/Natalie Anderson)."""
     ta, tb = re.findall(r"[^\W\d_]+", a.lower()), re.findall(r"[^\W\d_]+", b.lower())
     return len(ta) > 1 and len(tb) > 1 and ta[-1] == tb[-1] and not same_person(a, b)
+
+
+def embedding_model_name(embed: Any = None) -> str:
+    """The voice-print space of this process: the fine-tuned backbone when ``STT_SPEAKER_CHECKPOINT`` is set (or
+    ``embed`` is a ``SegmentEmbedder`` running it), else pyannote community-1's."""
+    from stt.refine_speakers import runtime_checkpoint
+
+    if embed is not None and hasattr(embed, "runtime"):
+        return RUNTIME_EMBEDDING_MODEL if embed.runtime is not None else DEFAULT_EMBEDDING_MODEL
+    if runtime_checkpoint() is not None:
+        return RUNTIME_EMBEDDING_MODEL
+    return DEFAULT_EMBEDDING_MODEL
+
+
+def print_model(item: dict[str, Any]) -> str:
+    """The voice-print space of a bank print (``pyannote`` for prints written before it was recorded)."""
+    return str(item.get("embedding_model") or DEFAULT_EMBEDDING_MODEL)
+
+
+_warned_models: set[tuple[str, str]] = set()
+
+
+def _same_space(prints: list[dict[str, Any]], model: str) -> list[dict[str, Any]]:
+    """The prints of ``model``'s space only (two models' prints are not comparable); a warning once per pair."""
+    kept = [p for p in prints if print_model(p) == model]
+    for other in sorted({print_model(p) for p in prints} - {model}):
+        if (model, other) not in _warned_models:
+            _warned_models.add((model, other))
+            log.warning("voice bank: prints of %s are not compared with %s voice prints (another model)", other, model)
+    return kept
 
 
 def _unit(vector: list[float]) -> np.ndarray:
@@ -572,11 +604,12 @@ class VoiceBank:
     def prints(self) -> list[dict[str, Any]]:
         return self.data["prints"]
 
-    def match(self, embedding: list[float], episode: str) -> list[dict[str, Any]]:
-        """Names of other episodes' named prints, best similarity first (one entry per person)."""
+    def match(self, embedding: list[float], episode: str, embedding_model: str | None = None) -> list[dict[str, Any]]:
+        """Names of other episodes' named prints, best similarity first (one entry per person); only prints of the
+        probe's model (``embedding_model``, default: this process's, ``embedding_model_name``)."""
         probe = _unit(embedding)
         best: list[dict[str, Any]] = []
-        for p in self.prints:
+        for p in _same_space(self.prints, embedding_model or embedding_model_name()):
             if p["episode"] == episode or not p.get("name"):
                 continue
             score = round(float(probe @ _unit(p["embedding"])), 3)
@@ -592,11 +625,13 @@ class VoiceBank:
                 entry.update(score=score, episode=p["episode"], speaker=p["speaker"])
         return sorted(best, key=lambda m: -m["score"])
 
-    def match_identities(self, embedding: list[float], episode: str) -> list[dict[str, Any]]:
-        """Identities of other episodes' prints, best similarity first (one entry per identity)."""
+    def match_identities(self, embedding: list[float], episode: str,
+                         embedding_model: str | None = None) -> list[dict[str, Any]]:
+        """Identities of other episodes' prints, best similarity first (one entry per identity); only prints of the
+        probe's model, like ``match``."""
         probe = _unit(embedding)
         best: dict[str, dict[str, Any]] = {}
-        for p in self.prints:
+        for p in _same_space(self.prints, embedding_model or embedding_model_name()):
             if p["episode"] == episode or p.get("name") or not is_identity(p.get("identity")):
                 continue
             score = round(float(probe @ _unit(p["embedding"])), 3)
@@ -615,7 +650,7 @@ class VoiceBank:
 
     def add_episode(self, episode: str, speakers: list[dict[str, Any]], records: list[dict[str, Any]], *,
                     nonpersons: Collection[str] | None = None, cast: dict[str, Any] | None = None,
-                    keep: Collection[str] = ()) -> int:
+                    keep: Collection[str] = (), embedding_model: str | None = None) -> int:
         """Replace this episode's prints by its named or identified, well-heard speakers; returns their number.
 
         A speaker needs a name (or an identity), an embedding and ``MIN_SPEECH_S`` of speech (the card's, else the length
@@ -623,10 +658,12 @@ class VoiceBank:
         a person of the season voices, or when the LLM was at least ``MIN_CONFIDENCE`` sure; an identity needs no
         confidence. The ids are the ones in ``speakers`` (the current numbering), so run it with the final cards of
         the episode. With ``nonpersons`` (``stt.tribes.nonperson_names``) a name of a tribe or a group ("Kalo") gets no
-        print, except on the cards a person named (``keep``: ids of ``speakers.override.json``).
+        print, except on the cards a person named (``keep``: ids of ``speakers.override.json``). Every print records
+        its ``embedding_model`` (default: this process's, ``embedding_model_name``).
         """
         from stt.tribes import is_nonperson_name
 
+        model = embedding_model or embedding_model_name()
         self.registry  # noqa: B018 - a v1 bank gets its person table before this episode's prints go
         earlier = {p["speaker"]: p for p in self.prints if p["episode"] == episode}
         self.data["prints"] = [p for p in self.prints if p["episode"] != episode]
@@ -648,14 +685,16 @@ class VoiceBank:
                 continue
             s["person_id"] = self.card_person(s, earlier.get(s["id"]), trusted=s["id"] in keep,
                                               aliases=_cast_spellings(s.get("name"), cast))
+            card_model = str(s.get("embedding_model") or model)
             self.prints.append({
                 "episode": episode, "speaker": s["id"], "person_id": s["person_id"],
                 "name": s.get("name") if not identity else None,
                 "identity": identity, "label_ru": s.get("label_ru") if not identity else None,
                 "gender": s.get("gender"), "speech_s": round(speech_s, 2),
                 "source": "identity" if identity else s.get("name_source") or "llm",
-                "confidence": s.get("llm_confidence"), "embedding": s["embedding"],
-                "cues": s.get("cues"), "samples": reference_samples(s["id"], records),
+                "confidence": s.get("llm_confidence"), "embedding": s["embedding"], "embedding_model": card_model,
+                **({"stale": True} if s.get("embedding_stale") else {}),
+                "cues": s.get("cues"), "words": s.get("words"), "samples": reference_samples(s["id"], records),
             })
             added += 1
         printed = {p["speaker"] for p in self.prints if p["episode"] == episode}
@@ -757,7 +796,8 @@ def resolve_identities(speakers: list[dict[str, Any]], bank: VoiceBank, episode:
                 if s.get("cues") and not s.get("name") and s.get("embedding") and not _is_mixed(s)
                 and not (s.get("same_as") and s["same_as"] != s["id"])
                 and print_speech_s(s, records) >= MIN_SPEECH_S]
-    earlier = [p for p in bank.prints if p["episode"] == episode and not p.get("name") and is_identity(p.get("identity"))]
+    earlier = _same_space([p for p in bank.prints if p["episode"] == episode and not p.get("name")
+                           and is_identity(p.get("identity"))], embedding_model_name())
     taken: set[str] = set()
     notes = []
     for s in sorted(eligible, key=lambda c: -print_speech_s(c, records)):
@@ -792,7 +832,7 @@ def recheck(bank: VoiceBank) -> list[dict[str, Any]]:
         probe = _unit(p["embedding"])
         groups: list[dict[str, Any]] = []
         for q in named:
-            if q["episode"] == p["episode"]:
+            if q["episode"] == p["episode"] or print_model(q) != print_model(p):  # other spaces do not compare
                 continue
             score = float(probe @ _unit(q["embedding"]))
             group = next((g for g in groups if same_person(g["name"], q["name"])), None)
@@ -937,6 +977,8 @@ def refresh_episode(bank_path: Path, episode_dir: Path, device: str = "cuda",
                     merge_identities: bool = True) -> int:
     """Rebuild the bank's prints of one episode from its final ``speakers.json`` / ``subs.en.json`` (after the season
     voices stage, which renumbers the speakers and gives every person one speaker). Returns the number of prints.
+    A card marked ``embedding_stale`` (the season voices gave the person other words than its first-pass cluster)
+    gets a print from its own cues as well.
 
     Every named speaker (or speaker with an identity) with enough speech and a sure name gets a print, also the people only the subtitles or the
     season voices name. A speaker without an embedding gets one from its cues' audio (the model loads only then; an
@@ -946,23 +988,42 @@ def refresh_episode(bank_path: Path, episode_dir: Path, device: str = "cuda",
     speakers = json.loads((episode_dir / "speakers.json").read_text(encoding="utf-8"))
     records = json.loads((episode_dir / "subs.en.json").read_text(encoding="utf-8"))
     bank = VoiceBank.load(bank_path, merge_identities=merge_identities)
-    earlier = [p for p in bank.prints if p["episode"] == episode_dir.name]
+    model = embedding_model_name(embed)
+    earlier = [p for p in bank.prints if p["episode"] == episode_dir.name and print_model(p) == model]
     for s in speakers:
         key = person_key(s)
-        if (key is None or s.get("embedding") or not (is_identity(key) or sure_name(s))
-                or print_speech_s(s, records) < MIN_SPEECH_S):
+        stale = bool(s.get("embedding_stale"))
+        card_model = str(s.get("embedding_model") or DEFAULT_EMBEDDING_MODEL)
+        if key is None or not (is_identity(key) or sure_name(s)) or print_speech_s(s, records) < MIN_SPEECH_S:
             continue
-        kept = next((p for p in earlier if p["speaker"] == s["id"] and same_key(person_key(p) or "", key)
-                     and p.get("cues") == s.get("cues")), None)
+        if s.get("embedding") and not stale and card_model == model:
+            s.setdefault("embedding_model", card_model)
+            continue
+        # an earlier print of the same speaker and lines; for a stale card only a fresh one made from these very words
+        kept = next((p for p in earlier if not p.get("stale") and p["speaker"] == s["id"]
+                     and same_key(person_key(p) or "", key) and p.get("cues") == s.get("cues")
+                     and (p.get("words") == s.get("words") if stale else p.get("words") in (None, s.get("words")))),
+                    None)
         if kept is not None:
             s["embedding"] = kept["embedding"]
+            s["embedding_model"] = model
+            s.pop("embedding_stale", None)
             continue
         if embed is None:
             embed = SegmentEmbedder(device)
-        s["embedding"] = person_embedding(episode_dir, s["id"], records, embed)
-        if s["embedding"] is None:
+            model = embedding_model_name(embed)
+        fresh = person_embedding(episode_dir, s["id"], records, embed)
+        if fresh is not None:
+            s["embedding"] = fresh
+            s["embedding_model"] = model
+            s.pop("embedding_stale", None)
+        elif s.get("embedding"):  # stale or another model: keep the old print with its real model so it is not mislabeled
+            s["embedding_model"] = card_model
+            log.warning("%s: no fresh print for %s (no audio or no long cue); the old one stays", episode_dir.name, key)
+        else:
+            s["embedding"] = None
             log.warning("%s: no print for %s (no audio or no long cue)", episode_dir.name, key)
-    added = bank.add_episode(episode_dir.name, speakers, records)
+    added = bank.add_episode(episode_dir.name, speakers, records, embedding_model=model)
     bank.save()
     log.info("voice bank: %d prints from %s, %d in %s", added, episode_dir.name, len(bank.prints), bank.path)
     return added
@@ -1166,6 +1227,8 @@ def reason_text(why: dict[str, int]) -> str:
     """One Russian sentence for a ``missing.json`` entry, e.g. "55 кандидатов: в 40 рядом звучат другие голоса,
     в 15 голос не похож"."""
     stretches = int(why.get("stretches", 0))
+    if why.get("wrong_model"):
+        return "отпечатки голоса в банке от другой модели (нужно обновить отпечатки эпизодов)"
     if not why.get("episodes"):
         return "в банке нет эпизодов с аудио и репликами этого человека"
     if not stretches:
@@ -1390,9 +1453,16 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
             continue
         mine = [p for p in bank.prints if bank.canonical(p.get("person_id")) == pid] if pid else \
             [p for p in bank.prints if same_key(person_key(p) or "", key)]
-        prints = [_unit(p["embedding"]) for p in mine]
+        embed_model = embedding_model_name(embed)
+        prints = [_unit(p["embedding"]) for p in _same_space(mine, embed_model)]
         why = {"episodes": 0, "stretches": 0, "rejected": 0, "other_voices": 0, "low_score": 0, "noisy": 0,
                "quiet": 0, "broken": 0, "unchecked": 0}
+        if not prints:
+            if mine:
+                why["wrong_model"] = len(mine)
+                log.warning("%s: no voice prints in %s space (refresh the episode prints first)", key, embed_model)
+            why_missing[key] = why
+            continue
         looked: set[str] = set()
         searched: set[tuple[str, tuple[str, ...], str]] = set()
         candidates = []

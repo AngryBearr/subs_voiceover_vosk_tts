@@ -723,7 +723,8 @@ def _cast_gender(voices: SeasonVoices, name: str) -> str | None:
 
 def _card_for(label: str, ids: dict[str, str], cues: list[Cue], old: EpisodeData, voices: SeasonVoices,
               labels_of: dict[str, list[str]], card_person: dict[str, str | None],
-              own_labels: dict[str, list[str]] | None = None) -> dict[str, Any]:
+              own_labels: dict[str, list[str]] | None = None, *,
+              words_unchanged: bool | None = None) -> dict[str, Any]:
     """The speaker card of a new speaker (a person "V:<name>" or an unnamed cluster)."""
     own = [c for c in cues if c.speaker == label]
     person = label[len(STATE_PREFIX):] if label.startswith(STATE_PREFIX) else None
@@ -751,6 +752,15 @@ def _card_for(label: str, ids: dict[str, str], cues: list[Cue], old: EpisodeData
         embedding = _weighted_embedding(mine)
         if embedding is not None:
             card["embedding"] = embedding
+        # the print stays (older readers expect one), but it is of other words when the person's words changed:
+        # ``stt.voice_bank.refresh_episode`` computes it again from this card's own lines
+        same_words = (words_unchanged if words_unchanged is not None else
+                      len(mine) == 1 and len(own) == (mine[0].get("cues") or 0)
+                      and sum(len(c.words) for c in own) == (mine[0].get("words") or 0))
+        if same_words:
+            card.pop("embedding_stale", None)
+        else:
+            card["embedding_stale"] = True
     else:
         wanted = [label, *((own_labels or {}).get(label[len(OWN_STATE):], []) if label.startswith(OWN_STATE) else [])]
         base = next((c for c in old.cards if c.get("diarizer_label") in wanted), None)
@@ -765,6 +775,10 @@ def _card_for(label: str, ids: dict[str, str], cues: list[Cue], old: EpisodeData
             gender = _cast_gender(voices, label[len(OWN_STATE):])
             if gender and card.get("gender") not in ("male", "female"):
                 card.update(gender=gender, gender_source="cast")
+        if words_unchanged is False and card.get("embedding"):
+            card["embedding_stale"] = True
+        elif words_unchanged is True:
+            card.pop("embedding_stale", None)
     card.update({
         "id": ids[label], "same_as": None, "cues": len(own), "words": sum(len(c.words) for c in own),
         "first_seen": round(own[0].start + old.offset, 3) if own else None, "sample": own[0].text[:120] if own else None,
@@ -1022,12 +1036,33 @@ def apply_episode(folder: Path, voices: SeasonVoices, *, model: str = "resnet293
     words = smooth_speakers(words, options)
     words = restore_fixed(words, fixed)  # smoothing must not undo a named line
 
+    final = [w.speaker for w in words]
+    # Exact per-word membership compared to each card's original single cluster (catches equal-count word swaps too).
+    old_words_by_card: dict[str, list[int]] = defaultdict(list)
+    for i, raw in enumerate(old.raw_words):
+        if raw.get("speaker") is not None:
+            old_words_by_card[str(raw["speaker"])].append(i)
+    new_words_by_label: dict[str, list[int]] = defaultdict(list)
+    for i, lbl in enumerate(final):
+        if lbl is not None:
+            new_words_by_label[lbl].append(i)
+
+    def _unchanged_words(lbl: str) -> bool:
+        if lbl.startswith(STATE_PREFIX):
+            person = lbl[len(STATE_PREFIX):]
+            mine = [c for c in old.cards if card_person[c["id"]] == person]
+            return len(mine) == 1 and new_words_by_label.get(lbl, []) == old_words_by_card.get(mine[0]["id"], [])
+        wanted = [lbl, *(own_labels.get(lbl[len(OWN_STATE):], []) if lbl.startswith(OWN_STATE) else [])]
+        matched = [c for c in old.cards if c.get("diarizer_label") in wanted]
+        return len(matched) == 1 and new_words_by_label.get(lbl, []) == old_words_by_card.get(matched[0]["id"], [])
+
     cues, ids, records = assemble_cues(words, diarization, options, offset=old.offset, gender_of=gender_of)
-    cards = [_card_for(label, ids, cues, old, voices, labels_of, card_person, own_labels) for label, _ in sorted(ids.items(), key=lambda kv: kv[1])]
+    cards = [_card_for(label, ids, cues, old, voices, labels_of, card_person, own_labels,
+                       words_unchanged=_unchanged_words(label))
+             for label, _ in sorted(ids.items(), key=lambda kv: kv[1])]
     update_records(records, cards)
     _line_genders(records, old.records, cards)
 
-    final = [w.speaker for w in words]
     before, after = _tally(old_state, old.words), _tally(final, words)
     old_majority = _old_cue_states(cues, words, old_state)
     report = {
@@ -1046,6 +1081,7 @@ def apply_episode(folder: Path, voices: SeasonVoices, *, model: str = "resnet293
         **({"not_persons": sorted(set(rejected))} if rejected else {}),
         "per_person": {name: {"before": before.get(name, 0), "after": after.get(name, 0)} for name in sorted({*before, *after})},
     }
+    report["output"] = _output_digest(words, ids, records, cards)
     if _same_as_current(folder, words, ids, records, cards):
         return Result("unchanged", "the transcript is already what the stage gives", report)
     if dry_run:
@@ -1073,11 +1109,51 @@ def _old_cue_states(cues: list[Cue], words: list[Word], old_state: list[str | No
     return out
 
 
+def _output_digest(words: list[Word], ids: dict[str, str], records: list[dict[str, Any]],
+                   cards: list[dict[str, Any]]) -> str:
+    """A fingerprint of what this stage writes (cues, cards, word speakers), kept in its report."""
+    speakers = [ids.get(w.speaker) if w.speaker else None for w in words]
+    text = json.dumps([records, cards, speakers], ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def clear_output_digest(folder: Path) -> None:
+    """Drop the cached ``output`` digest in ``season_voices.json`` (keeping ``written``) so a failed post-step
+    (``line_gender`` / ``subtitles_first``) is retried on the next run instead of returning ``unchanged``."""
+    path = folder / REPORT
+    if not path.exists():
+        return
+    try:
+        report = load_json(path)
+    except (OSError, ValueError):
+        return
+    if isinstance(report, dict) and "output" in report:
+        report.pop("output", None)
+        save_json(path, report)
+
+
 def _same_as_current(folder: Path, words: list[Word], ids: dict[str, str], records: list[dict[str, Any]],
                      cards: list[dict[str, Any]]) -> bool:
-    """Whether the files in the folder already hold exactly this transcript (nothing to write, no marks to touch)."""
+    """Whether the files in the folder already hold exactly this transcript (nothing to write, no marks to touch).
+
+    The stage's own last output counts as current while its words and required outputs are still in place: the steps
+    after it (``stt.line_gender``, ``stt.subtitles_first``) change ``subs.en.json`` and ``speakers.json`` on purpose.
+    Without that record the files are compared; after ``subtitles_first`` the cues are compared with its ASR copy."""
     try:
-        return (load_json(folder / "subs.en.json") == json.loads(json.dumps(records))
+        if (written_by_stage(folder) and (folder / "subs.en.json").exists() and (folder / "speakers.json").exists()
+                and load_json(folder / REPORT).get("output") == _output_digest(words, ids, records, cards)):
+            return True
+    except (OSError, ValueError, AttributeError):
+        pass
+    subs = folder / "subs.en.json"
+    try:
+        asr_copy, first = folder / "subs.en.asr.json", folder / "subtitles_first.json"
+        if first.exists() and asr_copy.exists() and load_json(first).get("used"):
+            subs = asr_copy  # subs.en.json holds the subtitles' cues, the ASR copy the cues this stage wrote
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        return (load_json(subs) == json.loads(json.dumps(records))
                 and load_json(folder / "speakers.json") == json.loads(json.dumps(cards))
                 and [w.get("speaker") for w in load_json(folder / "words.json")]
                 == [ids.get(w.speaker) if w.speaker else None for w in words])

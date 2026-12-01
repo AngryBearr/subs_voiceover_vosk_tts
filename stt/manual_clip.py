@@ -260,7 +260,10 @@ def make_manual_clip(media: Path, ranges: list[tuple[float, float]], out_wav: Pa
         warnings.append(f"Речи всего {duration:.1f} с: клонирование лучше работает на 6-10 секундах, "
                         "добавьте ещё отрезок.")
     similarity: float | None = None
-    mine = [_unit(p["embedding"]) for p in bank.prints if person and same_key(person_key(p) or "", person)] if bank else []
+    same_person_prints = ([p for p in bank.prints if person and same_key(person_key(p) or "", person)]
+                          if bank else [])
+    mine = [_unit(p["embedding"])
+            for p in voice_bank._same_space(same_person_prints, voice_bank.embedding_model_name(models.embedder))]
     if mine:
         vector = models.embedder(soxr.resample(speech, CLONE_RATE, 16_000).astype(np.float32), 16_000)
         similarity = round(max(float(vector @ q) for q in mine), 3)

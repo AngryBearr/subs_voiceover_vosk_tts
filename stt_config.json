@@ -50,6 +50,7 @@
                  "core_roles": ["character", "main", "supporting"], "preserve_non_speech": true, "skip_op_ed": true},
         "modes": {"accurate": {"asr": "whisper-large-v3", "fuse": []}, "fast": {"asr": "whisper-large-v3", "fuse": []}},
         "season_voices": {"enabled": false},
+        "line_gender": {"override": false},
         "voice_bank": {"identities": false, "stitch": false, "merge_identities": false},
         "nonpersons": {"tribes": false},
         "voiceover": {"policy": {"lead_ms": 0}}

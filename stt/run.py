@@ -51,7 +51,7 @@ import subprocess  # noqa: F401 - tests patch stt.run.subprocess.run (the stage 
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -567,12 +567,22 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
         if self.profile.card_kind == "team":
             argv.append("--team-cards")
         speakers.main(argv + self.nonperson_argv())
+        self.run_line_gender()
+
+    def run_line_gender(self) -> None:
+        """The genders of single lines from their voices (``stt.line_gender``): after ``speakers`` and again after the
+        season's voices rebuilt the transcript, whose new cues would otherwise lose ``gender_by_voice``."""
         gender = self.config.get("line_gender", True)  # a bool or {"enabled", "override", "voice_override"}
         gender = gender if isinstance(gender, dict) else {"enabled": bool(gender)}
-        if gender.get("enabled", True):  # unknown speakers: their lines' own voices; known: sure-of-other-gender lines
-            argv = [str(self.out), "--skip-speakers", ",".join(self._host_speakers())]
-            argv += ["--voice-override", str(gender.get("voice_override", 0.9) if gender.get("override", True) else 0)]
-            self._module("line_gender", "stt.line_gender", argv)  # GPU, own process
+        if not gender.get("enabled", True):
+            return
+        if not (self.out / "audio.wav").exists():
+            log.debug("[%s] line gender: no audio.wav, skipped", self.media.stem)
+            return
+        # unknown speakers: their lines' own voices; known: sure-of-other-gender lines
+        argv = [str(self.out), "--skip-speakers", ",".join(self._host_speakers())]
+        argv += ["--voice-override", str(gender.get("voice_override", 0.9) if gender.get("override", True) else 0)]
+        self._module("line_gender", "stt.line_gender", argv)  # GPU, own process
 
     def translate(self) -> None:
         from stt import translate
@@ -591,10 +601,11 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
 
 
 def run_lanes(files: list[Path], out_root: Path, args: argparse.Namespace, config: dict[str, Any],
-              engines: list[str]) -> None:
+              engines: list[str], *, pre_forced: Collection[Path] = ()) -> None:
     """Every episode in every engine (``stt.stage_runner.run_lanes``) with this module's ``Episode`` and
     ``wait_onscreen``."""
-    stage_runner.run_lanes(files, out_root, args, config, engines, episode_cls=Episode, wait_onscreen=wait_onscreen)
+    stage_runner.run_lanes(files, out_root, args, config, engines, episode_cls=Episode, wait_onscreen=wait_onscreen,
+                           pre_forced=pre_forced)
 
 
 
@@ -603,7 +614,15 @@ VIDEO_SUFFIXES = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm", ".ts"}
 
 
 def season_voices_enabled(config: dict[str, Any], args: argparse.Namespace) -> bool:
+    """Season voices on for this (already show-resolved) config and not turned off on the command line."""
     return bool((config.get("season_voices") or {}).get("enabled", False)) and not getattr(args, "no_season_voices", False)
+
+
+def season_voices_files(files: list[Path], config: dict[str, Any], args: argparse.Namespace) -> list[Path]:
+    """The videos whose own show profile (``shows.<name>.settings`` over ``config``) has the season voices on."""
+    forced = getattr(args, "show", None)
+    return [media for media in files
+            if season_voices_enabled(apply_show(config, show_of(config, media, forced)), args)]
 
 
 def season_voices_model(config: dict[str, Any]) -> str:
@@ -643,8 +662,11 @@ def run_season_voices(files: list[Path], out_root: Path, args: argparse.Namespac
 
     if STAGES.index(args.until) < STAGES.index("speakers"):
         return
+    original_count = len(files)
     forced = args.force in STAGES[: STAGES.index("speakers") + 1]
     first = argparse.Namespace(**{**vars(args), "engine": engines[0], "until": "speakers"})
+    if first_pass:  # only the videos whose show has the season voices on (a direct call may pass any)
+        files = season_voices_files(files, config, args)
     episodes = {media: Episode(media, out_root, first, config) for media in files}
     if first_pass:
         for episode in episodes.values():
@@ -653,11 +675,8 @@ def run_season_voices(files: list[Path], out_root: Path, args: argparse.Namespac
         files = [media for media in files if (episodes[media].out / "speakers.json").exists()]
         if not files:
             log.warning("season voices: no episode here has its transcript and names yet, nothing to count")
-    if forced:
-        args.force = None  # done above; the marks make the later stages follow
-    cfg = config.get("season_voices") or {}
-    subtitles = config.get("subtitles") or {}
-    model = season_voices_model(config)
+    if forced and files and len(files) == original_count:
+        args.force = None  # every given episode ran above; the marks make the later stages follow
     seasons: dict[Path, list[Path]] = {}
     for media in files:
         seasons.setdefault(media.parent, []).append(media)
@@ -677,6 +696,15 @@ def run_season_voices(files: list[Path], out_root: Path, args: argparse.Namespac
         targets = [episodes[m].out for m in fresh]
         lead_show = show_of(config, fresh[0], getattr(args, "show", None))  # the season's show overlay, not the base
         lead_config = apply_show(config, lead_show)
+        if getattr(args, "no_season_voices", False):
+            log.info("%s: season voices turned off (--no-season-voices)", folder.name)
+            continue
+        if first_pass and not season_voices_enabled(lead_config, args):
+            log.info("%s: season voices off for show %s", folder.name, lead_show or "(base)")
+            continue
+        cfg = lead_config.get("season_voices") or {}
+        subtitles = lead_config.get("subtitles") or {}
+        model = season_voices_model(lead_config)
         lead = argparse.Namespace(config=lead_config, profile=profile_of(lead_config, lead_show))
         results = season_voices.apply_season(every, targets, episodes[fresh[0]].season_voices, model=model,
                                              min_words=int(cfg.get("min_words", season_voices.MIN_WORDS)),
@@ -695,14 +723,20 @@ def run_season_voices(files: list[Path], out_root: Path, args: argparse.Namespac
             result = results[episode.out.name]
             log.info("[%s] season voices: %s", media.stem, season_voices.summary(episode.out.name, result))
             if result.changed:
-                if lead.profile.subtitles_first:  # the transcript was rebuilt from the words: subtitles again
-                    from stt.subtitles_first import apply_subtitles_first
+                try:
+                    # the new cues and speakers lost the genders heard per line: hear them again before the subtitles
+                    episode.run_line_gender()
+                    if lead.profile.subtitles_first:  # the transcript was rebuilt from the words: subtitles again
+                        from stt.subtitles_first import apply_subtitles_first
 
-                    source = episode.out / "subs.source.en.srt"
-                    apply_subtitles_first(episode.out, source if source.is_file() else None,
-                                          preserve_non_speech=lead.profile.preserve_non_speech)
-                episode.stamp("speakers").parent.mkdir(parents=True, exist_ok=True)
-                episode.stamp("speakers").touch()
+                        source = episode.out / "subs.source.en.srt"
+                        apply_subtitles_first(episode.out, source if source.is_file() else None,
+                                              preserve_non_speech=lead.profile.preserve_non_speech)
+                    episode.stamp("speakers").parent.mkdir(parents=True, exist_ok=True)
+                    episode.stamp("speakers").touch()
+                except BaseException:
+                    season_voices.clear_output_digest(episode.out)
+                    raise
 
 
 _EPISODE_CODE = re.compile(r"S\d{1,2}E\d{1,3}", re.IGNORECASE)
@@ -908,8 +942,14 @@ def log_paid(cost_log: Path) -> None:
 
 def run_all(args: argparse.Namespace, config: dict[str, Any], files: list[Path], out_root: Path) -> None:
     """The run after the arguments are read: voice model, LLM checks, environments, season voices, the lanes."""
-    if args.download_voice_model and (args.season_voices_only or season_voices_enabled(config, args)):
-        fetch_voice_model(config)
+    sv_files = files if args.season_voices_only else season_voices_files(files, config, args)
+    if args.download_voice_model and sv_files:
+        forced = getattr(args, "show", None)
+        shows = dict.fromkeys(show_of(config, media, forced) for media in sv_files)
+        resolved = [apply_show(config, show) for show in shows]
+        configs = {str((c.get("season_voices") or {}).get("model") or ""): c for c in resolved}  # one download per model
+        for model_config in configs.values():
+            fetch_voice_model(model_config)
     if not args.season_voices_only:
         check_paid_steps(config)
         check_subscription(config)
@@ -924,9 +964,16 @@ def run_all(args: argparse.Namespace, config: dict[str, Any], files: list[Path],
     if args.season_voices_only:
         run_season_voices(files, out_root, args, config, engines, first_pass=False)
         return
-    if season_voices_enabled(config, args):
-        run_season_voices(files, out_root, args, config, engines)
-    run_lanes(files, out_root, args, config, engines)
+    sv_forced = getattr(args, "force", None) in STAGES[: STAGES.index("speakers") + 1]
+    if sv_files:
+        run_season_voices(sv_files, out_root, argparse.Namespace(**vars(args)), config, engines)
+    if sv_files and sv_forced and len(sv_files) == len(files):
+        args.force = None
+        run_lanes(files, out_root, args, config, engines)
+    elif sv_files and sv_forced:
+        run_lanes(files, out_root, args, config, engines, pre_forced=sv_files)
+    else:
+        run_lanes(files, out_root, args, config, engines)
     if args.prepare:
         for line in prepare_summary(files, out_root):
             log.info("prepare: %s", line)

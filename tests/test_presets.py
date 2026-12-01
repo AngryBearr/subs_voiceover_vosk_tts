@@ -129,7 +129,7 @@ def test_translated_episodes_stay(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     monkeypatch.setattr(season_voices, "apply_season", apply)
     monkeypatch.setattr(run, "season_voices_model", lambda _: "resnet293")
     args = argparse.Namespace(until="mix", force=force, engine="f5")
-    run.run_season_voices(files, out, args, {"season_voices": {}}, ["f5"])
+    run.run_season_voices(files, out, args, {"season_voices": {"enabled": True}}, ["f5"])
     assert seen == {"every": ["done", "new"], "targets": rewritten}
 
 
@@ -146,7 +146,7 @@ def test_a_season_all_translated_needs_no_voices(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(run, "Episode", FakeEpisode)
     monkeypatch.setattr(season_voices, "apply_season", never)
     monkeypatch.setattr(run, "season_voices_model", lambda _: "resnet293")
-    run.run_season_voices([media], tmp_path / "work", argparse.Namespace(until="mix", force="mix", engine="f5"), {"season_voices": {}}, ["f5"])
+    run.run_season_voices([media], tmp_path / "work", argparse.Namespace(until="mix", force="mix", engine="f5"), {"season_voices": {"enabled": True}}, ["f5"])
 
 
 def test_voice_model_is_downloaded_once_and_a_failure_does_not_stop_the_run(monkeypatch: pytest.MonkeyPatch) -> None:

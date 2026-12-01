@@ -16,7 +16,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
@@ -186,7 +186,8 @@ def lookahead_enabled(files: list[Path], args: argparse.Namespace, config: dict[
 
 
 def run_lanes(files: list[Path], out_root: Path, args: argparse.Namespace, config: dict[str, Any],
-              engines: list[str], *, episode_cls: Callable[..., Any], wait_onscreen: Callable[[], None]) -> None:
+              engines: list[str], *, episode_cls: Callable[..., Any], wait_onscreen: Callable[[], None],
+              pre_forced: Collection[Path] = ()) -> None:
     """Every episode in every engine; the second lane (CPU engines) starts an episode once the first
     has its shared stages, so the GPU-heavy recognition never runs twice at once.
 
@@ -196,7 +197,8 @@ def run_lanes(files: list[Path], out_root: Path, args: argparse.Namespace, confi
     skipped it). An error anywhere is appended to ``errors`` and sets every event, so no thread waits forever.
 
     ``episode_cls`` makes an episode (``stt.run.Episode``) and ``wait_onscreen`` waits for the background on-screen
-    translations (``stt.run.wait_onscreen``); ``stt.run.run_lanes`` passes both."""
+    translations (``stt.run.wait_onscreen``); ``stt.run.run_lanes`` passes both. ``pre_forced`` lists episodes whose
+    forced shared stages already ran (for example in the season-voices first pass of a mixed-show run)."""
     groups = lanes(engines, bool((config.get("voiceover") or {}).get("parallel_cpu", True)))
     locks = {media: threading.Lock() for media in files}
     shared = {media: threading.Event() for media in files}
@@ -205,7 +207,7 @@ def run_lanes(files: list[Path], out_root: Path, args: argparse.Namespace, confi
     errors: list[BaseException] = []
     ahead = lookahead_enabled(files, args, config)
     translate_stage = STAGES[min(STAGES.index(args.until), STAGES.index("translate"))]
-    shared_forced: set[Path] = set()  # episodes whose forced shared stages have run already
+    shared_forced: set[Path] = set(pre_forced)  # episodes whose forced shared stages have run already
     forced_guard = threading.Lock()
     # A forced shared stage up to the translation runs once per episode; the finish marks make every engine's later stages
     # run. The stress check of an engine whose dubbing lines did not change then keeps its result (same lines, same marks).

@@ -254,7 +254,8 @@ def host_speakers(speakers: list[dict[str, Any]]) -> set[str]:
 
 def voice_p_female(cues: list[dict[str, Any]], audio: np.ndarray, offset_ms: float, estimator: Any,
                    device: str) -> dict[int, float]:
-    """p(female) per cue: audeering (raw female share, 6 s centre crop) averaged with the voice-print classifier."""
+    """p(female) per cue: audeering (raw female share on adult voices, 6 s centre crop) averaged with the
+    voice-print classifier; child voices (``p_child >= 0.5``) abstain."""
     from stt.audio import SAMPLE_RATE
     from stt.refine_speakers import WespeakerTorch
 
@@ -282,8 +283,21 @@ def voice_p_female(cues: list[dict[str, Any]], audio: np.ndarray, offset_ms: flo
     out = {}
     for i, p_ours in zip(ids, ours):
         _, probs = estimator.predict(crop(clips[i], n) if len(clips[i]) > n else clips[i])
+        if adult_female_share(probs) is None:  # a child's voice (or nothing usable): no say on the line's gender
+            continue
+        # keep raw probs[0] on adult voices so the Survivor-calibrated 0.9 threshold stays unchanged
         out[i] = (float(p_ours) + float(probs[0])) / 2
     return out
+
+
+def adult_female_share(probs: Any) -> float | None:
+    """Female share among the adult classes of audeering's ``[female, male, child]``; ``None`` when the voice is
+    mostly a child's (>= 0.5) or the adult classes are empty: a child's voice is not a sign of either gender."""
+    female, male, child = float(probs[0]), float(probs[1]), float(probs[2])
+    adult = female + male
+    if child >= 0.5 or adult <= 1e-6:
+        return None
+    return female / adult
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -328,8 +342,9 @@ def main(argv: list[str] | None = None) -> int:
             if len(piece) < SAMPLE_RATE // 2:
                 continue
             _, probs = estimator.predict(piece.astype(np.float32))
-            adult = probs[:2] / max(float(probs[:2].sum()), 1e-9)
-            p_female[cue["index"]] = round(float(adult[0]), 3)
+            if adult_female_share(probs) is None:
+                continue
+            p_female[cue["index"]] = round(float(probs[0]), 3)
     voted, lines = decide(cues, speakers, p_female)
     changed = apply(cues, speakers, voted, lines)
     hosts = set(args.skip_speakers.split(",")) if args.skip_speakers else host_speakers(speakers)
