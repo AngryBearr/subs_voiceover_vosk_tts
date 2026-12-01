@@ -790,6 +790,57 @@ def _tribe_bias(old: EpisodeData, voices: SeasonVoices, prior: float) -> dict[st
     return {STATE_PREFIX + people[name]: vec for name, vec in changes.items()}
 
 
+GENDER_PENALTY = 0.25  # score penalty for moving a confident non-mixed cluster's words to the opposite gender
+GENDER_CONF_MIN = 0.92
+
+
+def _gender_bias(
+    old: EpisodeData,
+    own: list[str | None],
+    states: dict[str, np.ndarray],
+    state_gender: dict[str, str | None],
+    penalty: float = GENDER_PENALTY,
+) -> dict[str, np.ndarray]:
+    """Penalize cross-gender Viterbi moves away from confident non-mixed clusters (speaker/loudspeaker protection)."""
+    if penalty <= 0 or not own or not states:
+        return {}
+    from stt.speakers import _is_mixed
+
+    card_by_lbl: dict[str, dict[str, Any]] = {}
+    for card in old.cards:
+        lbl = str(card.get("diarizer_label"))
+        if lbl not in card_by_lbl or (card.get("words") or 0) > (card_by_lbl[lbl].get("words") or 0):
+            card_by_lbl[lbl] = card
+    src_gender = {
+        lbl: str(card["gender"])
+        for lbl, card in card_by_lbl.items()
+        if card.get("gender") in ("male", "female")
+        and float(card.get("gender_conf") or 0.0) >= GENDER_CONF_MIN
+        and not _is_mixed(card)
+    }
+    if not src_gender:
+        return {}
+    word_g = [src_gender.get(str(lbl)) if lbl is not None else None for lbl in own]
+    out: dict[str, np.ndarray] = {}
+    for st in states:
+        tg = state_gender.get(st)
+        if not tg:
+            continue
+        arr = np.array([-penalty if (wg is not None and wg != tg) else 0.0 for wg in word_g], dtype=np.float32)
+        if np.any(arr):
+            out[st] = arr
+    return out
+
+
+def _merge_bias(a: dict[str, np.ndarray], b: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    if not b:
+        return a
+    out = {k: v.copy() for k, v in a.items()}
+    for k, v in b.items():
+        out[k] = out[k] + v if k in out else v
+    return out
+
+
 def _overlap_s(a: tuple[float, float], b: tuple[float, float]) -> float:
     return min(a[1], b[1]) - max(a[0], b[0])
 
@@ -913,7 +964,7 @@ def apply_episode(folder: Path, voices: SeasonVoices, *, model: str = "resnet293
                                      if not voices.nobody(name) or name in voices.manual}  # voices built without the guard may hold a tribe
     from stt.speakers import _is_mixed
 
-    gone = {str(c["diarizer_label"]) for c in old.cards if not card_person[c["id"]]
+    gone = {str(c["diarizer_label"]) for c in old.cards if not card_person[c["id"]] and not c.get("name")
             and (dissolve == "unnamed" or (dissolve == "mixed" and _is_mixed(c)))}
     states.update({label: vec for label, vec in clusters.items() if label not in named_clusters and label not in gone})
     fixed: dict[int, str] = {}
@@ -948,14 +999,6 @@ def apply_episode(folder: Path, voices: SeasonVoices, *, model: str = "resnet293
     for i in (hints.turns if hints else ()):  # the ">>" marks of captions; the larger bonus where both say so
         turns[i] = max(turns.get(i, 0.0), caption_bonus)
     params = RelabelParams(switch_penalty=SWITCH_PENALTY, turn_bonus=TURN_BONUS)
-    bias = _tribe_bias(old, voices, tribe_prior)
-    path = _viterbi(old.words, [None] * n, old.emb, states, params, fixed=fixed, turns=turns, bias=bias)
-    for i, word in enumerate(old.words):
-        if word.source == "ocr":
-            path[i] = old_state[i]  # on-screen captions keep the speaker they had (the viterbi pass leaves them open)
-    words = [replace(w, speaker=s) for w, s in zip(old.words, path)]
-    words = smooth_speakers(words, options)
-    words = restore_fixed(words, fixed)  # smoothing must not undo a named line
 
     def gender_of(label: str) -> str:
         person = label[len(STATE_PREFIX):] if label.startswith(STATE_PREFIX) else None
@@ -968,6 +1011,16 @@ def apply_episode(folder: Path, voices: SeasonVoices, *, model: str = "resnet293
         if gender not in ("male", "female") and person:
             gender = _cast_gender(voices, person) or gender
         return gender
+
+    state_g = {st: (g if (g := gender_of(st)) in ("male", "female") else None) for st in states}
+    bias = _merge_bias(_tribe_bias(old, voices, tribe_prior), _gender_bias(old, own, states, state_g))
+    path = _viterbi(old.words, [None] * n, old.emb, states, params, fixed=fixed, turns=turns, bias=bias)
+    for i, word in enumerate(old.words):
+        if word.source == "ocr":
+            path[i] = old_state[i]  # on-screen captions keep the speaker they had (the viterbi pass leaves them open)
+    words = [replace(w, speaker=s) for w, s in zip(old.words, path)]
+    words = smooth_speakers(words, options)
+    words = restore_fixed(words, fixed)  # smoothing must not undo a named line
 
     cues, ids, records = assemble_cues(words, diarization, options, offset=old.offset, gender_of=gender_of)
     cards = [_card_for(label, ids, cues, old, voices, labels_of, card_person, own_labels) for label, _ in sorted(ids.items(), key=lambda kv: kv[1])]

@@ -1,0 +1,333 @@
+"""ASR hallucination/music filtering and speech-onset alignment for unaligned word timestamps.
+
+Two problems show up when a show runs without subtitles or without a forced aligner (anime on
+Japanese Whisper, or English ``fast`` mode):
+
+1. ``filter_segments`` drops stock Whisper hallucinations ("Thank you for watching", "by H.",
+   "ご視聴ありがとうございました", "それではまた") when they sit in silence, at the episode edges,
+   or inside music/singing windows (high diarized vocal activity with almost no recognized words,
+   typical of anime OP/ED without chapter markers), plus zero-diarization low-confidence ghosts.
+2. ``snap_words_to_speech`` tightens raw Whisper cross-attention word timestamps against
+   diarization turns and (optionally) audio RMS energy: it repairs words stretched backwards across
+   pauses, trims empty tails, and shifts premature leading words forward to the real speech onset so
+   the Russian voice-over does not start before the character speaks.
+"""
+
+from __future__ import annotations
+
+import bisect
+import re
+from dataclasses import replace
+from typing import Any
+
+import numpy as np
+
+from stt.diarize import Diarization, Turn
+from stt.types import Segment, Word
+
+# Known Whisper boilerplate hallucinations across Japanese, English, and Russian.
+# Never dropped unconditionally: only when isolated (silence / low speech density / video edge).
+_STOCK_PATTERNS = (
+    re.compile(r"ご視聴ありがとうございました"),
+    re.compile(r"チャンネル登録"),
+    re.compile(r"それではまた"),
+    re.compile(r"最後までご視聴"),
+    re.compile(r"高評価"),
+    re.compile(r"お疲れ様でした"),
+    re.compile(r"^\s*字幕"),
+    re.compile(r"^\s*thanks?\s+(?:you\s+)?for\s+watching\b", re.I),
+    re.compile(r"^\s*thank\s+you\s+for\s+watching\b", re.I),
+    re.compile(r"^\s*(?:please\s+)?subscribe\b", re.I),
+    re.compile(r"^\s*(?:subtitles?|captions?|transcribed)\s+by\b", re.I),
+    re.compile(r"^\s*by\s+[a-z]\.?\s*$", re.I),
+    re.compile(r"amara\.org", re.I),
+    re.compile(r"^\s*mbc\b", re.I),
+    re.compile(r"^\s*спасибо\s+за\s+просмотр", re.I),
+    re.compile(r"^\s*подписывайтесь\s+на\s+канал", re.I),
+)
+_STRIP_PUNCT = re.compile(r"[\s.!?,。、！？…「」『』\"'()\[\]—–\-]+")
+
+
+def is_stock_hallucination(text: str) -> bool:
+    """Whether ``text`` matches a well-known Whisper boilerplate hallucination phrase."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    compact = _STRIP_PUNCT.sub("", stripped)
+    return any(p.search(stripped) or (compact and p.search(compact)) for p in _STOCK_PATTERNS)
+
+
+def _overlap_duration(turns: list[Turn], starts: list[float], max_len: float, start: float, end: float) -> float:
+    lo = bisect.bisect_left(starts, start - max_len)
+    hi = bisect.bisect_right(starts, end)
+    total = 0.0
+    for t in turns[lo:hi]:
+        if t.end > start and t.start < end:
+            total += min(end, t.end) - max(start, t.start)
+    return total
+
+
+def filter_segments(
+    segments: list[Segment],
+    diarization: Diarization,
+    duration_s: float,
+    *,
+    window_s: float = 15.0,
+    min_music_diar_s: float = 6.0,
+    max_music_wps: float = 0.55,
+    max_music_words: int = 8,
+    max_ghost_words: int = 3,
+    ghost_score: float = 0.50,
+    edge_s: float = 15.0,
+) -> tuple[list[Segment], list[dict[str, Any]]]:
+    """Drop music/singing fragments and isolated Whisper hallucinations; return ``(kept, dropped_report)``."""
+    turns = sorted(diarization.turns, key=lambda t: t.start)
+    if not segments:
+        return [], []
+    if not turns:
+        # Without diarization we only drop stock phrases sitting at the very start/end of the media.
+        kept_no_diar: list[Segment] = []
+        dropped_no_diar: list[dict[str, Any]] = []
+        for seg in segments:
+            at_edge = seg.start < edge_s or (duration_s > 0 and seg.end > duration_s - edge_s)
+            if is_stock_hallucination(seg.text) and at_edge and len(seg.words) <= 6:
+                dropped_no_diar.append({"start": seg.start, "end": seg.end, "text": seg.text,
+                                        "reason": "stock_hallucination_edge"})
+            else:
+                kept_no_diar.append(seg)
+        return kept_no_diar, dropped_no_diar
+
+    t_starts = [t.start for t in turns]
+    max_len = max((t.end - t.start for t in turns), default=0.0)
+    all_words = sorted((w for s in segments for w in s.words), key=lambda w: w.start)
+    w_starts = [w.start for w in all_words]
+    w_ends = [w.end for w in all_words]
+
+    kept: list[Segment] = []
+    dropped: list[dict[str, Any]] = []
+    for seg in segments:
+        st, en = seg.start, seg.end
+        seg_dur = max(en - st, 1e-3)
+        ov = _overlap_duration(turns, t_starts, max_len, st, en)
+        ov_ratio = ov / seg_dur
+        w0, w1 = max(0.0, st - window_s), en + window_s
+        local_diar_s = _overlap_duration(turns, t_starts, max_len, w0, w1)
+        lo_w = bisect.bisect_left(w_ends, w0)
+        hi_w = bisect.bisect_right(w_starts, w1)
+        local_words = sum(1 for k in range(lo_w, hi_w) if all_words[k].end > w0 and all_words[k].start < w1)
+        wps = local_words / max(local_diar_s, 1.0)
+        scores = [w.score for w in seg.words if w.score is not None]
+        mean_score = float(sum(scores) / len(scores)) if scores else None
+        n_words = len(seg.words) if seg.words else len(seg.text.split())
+        at_edge = st < edge_s or (duration_s > 0 and en > duration_s - edge_s)
+
+        reason: str | None = None
+        if is_stock_hallucination(seg.text) and (
+            ov_ratio < 0.15 or wps < 0.70 or (at_edge and n_words <= 6)
+        ):
+            reason = "stock_hallucination"
+        elif local_diar_s >= min_music_diar_s and wps < max_music_wps and n_words <= max_music_words:
+            reason = "music_singing"
+        elif ov_ratio == 0.0 and n_words <= max_ghost_words and mean_score is not None and mean_score < ghost_score:
+            reason = "no_diar_low_conf"
+
+        if reason is not None:
+            dropped.append({
+                "start": round(st, 3),
+                "end": round(en, 3),
+                "text": seg.text,
+                "reason": reason,
+                "ov_ratio": round(ov_ratio, 3),
+                "local_diar_s": round(local_diar_s, 2),
+                "wps": round(wps, 3),
+                "mean_score": round(mean_score, 3) if mean_score is not None else None,
+            })
+        else:
+            kept.append(seg)
+    return kept, dropped
+
+
+def _energy_onset(audio: np.ndarray, sample_rate: int, start_s: float, end_s: float) -> float:
+    """First time in ``[start_s, end_s]`` where 20 ms RMS energy rises above speech floor (with 40 ms pre-pad)."""
+    i0 = max(0, int(start_s * sample_rate))
+    i1 = min(len(audio), int(end_s * sample_rate))
+    win = max(1, int(0.02 * sample_rate))
+    n = (i1 - i0) // win
+    if n < 2:
+        return start_s
+    frames = audio[i0 : i0 + n * win].reshape(n, win)
+    rms = np.sqrt(np.mean(frames.astype(np.float32) ** 2, axis=1))
+    peak = float(np.percentile(rms, 90))
+    if peak < 1e-4:
+        return end_s
+    floor = max(0.01, peak * 0.15)
+    above = np.where(rms >= floor)[0]
+    if not len(above):
+        return end_s
+    return max(start_s, start_s + int(above[0]) * 0.02 - 0.04)
+
+
+def _overlapping(turns: list[Turn], starts: list[float], max_len: float, start: float, end: float) -> list[Turn]:
+    lo = bisect.bisect_left(starts, start - max_len)
+    hi = bisect.bisect_right(starts, end)
+    return [t for t in turns[lo:hi] if t.end > start and t.start < end]
+
+
+def snap_words_to_speech(
+    words: list[Word],
+    diarization: Diarization,
+    audio: np.ndarray | None = None,
+    *,
+    sample_rate: int = 16000,
+    phrase_gap_s: float = 0.25,
+) -> tuple[list[Word], dict[str, int]]:
+    """Tighten unaligned Whisper word timestamps against diarization turns and audio energy.
+
+    Fixes three common Whisper cross-attention errors:
+    1. A single word stretched across a silent pause (``start`` glued to the previous utterance).
+    2. A trailing word stretched past the end of speech into silence.
+    3. 1–3 leading words of an utterance placed before the real speech onset (``diarization`` / RMS).
+    """
+    turns = sorted(diarization.exclusive or diarization.turns, key=lambda t: t.start)
+    stats = {"words_snapped": 0, "tails_trimmed": 0, "phrases_shifted": 0}
+    if not words or not turns:
+        return list(words), stats
+
+    t_starts = [t.start for t in turns]
+    max_len = max((t.end - t.start for t in turns), default=0.0)
+
+    # Pass 1: tighten individual words stretched across diarization boundaries.
+    snapped: list[Word] = []
+    for w in words:
+        if w.source == "ocr":
+            snapped.append(w)
+            continue
+        s, e = w.start, w.end
+        ov = _overlapping(turns, t_starts, max_len, s, e)
+        if ov:
+            if e - s > 0.45:
+                tail_turns = [t for t in ov if t.end > e - 0.30]
+                if tail_turns and tail_turns[-1].start > s + 0.15:
+                    s = min(tail_turns[-1].start, e - 0.05)
+                    stats["words_snapped"] += 1
+                elif ov[0].start > s + 0.12:
+                    s = min(ov[0].start, e - 0.05)
+                    stats["words_snapped"] += 1
+                if ov[-1].end < e - 0.45 and ov[-1].end > s + 0.02:
+                    e = ov[-1].end + 0.08
+                    stats["tails_trimmed"] += 1
+            elif ov[0].start > s + 0.12 and ov[0].start < e - 0.04:
+                s = ov[0].start
+                stats["words_snapped"] += 1
+        if snapped and s < snapped[-1].end and e > snapped[-1].end:
+            s = snapped[-1].end
+        snapped.append(replace(w, start=round(s, 3), end=round(max(e, s + 0.02), 3)))
+
+    # Pass 2: shift premature leading words of each phrase forward to real speech onset.
+    phrases: list[list[int]] = []
+    for idx, w in enumerate(snapped):
+        if not phrases or w.source == "ocr" or snapped[phrases[-1][-1]].source == "ocr":
+            phrases.append([idx])
+        elif w.start - snapped[phrases[-1][-1]].end > phrase_gap_s:
+            phrases.append([idx])
+        else:
+            phrases[-1].append(idx)
+
+    for idxs in phrases:
+        first_w = snapped[idxs[0]]
+        if first_w.source == "ocr":
+            continue
+        p_start = first_w.start
+        p_end = max(snapped[i].end for i in idxs)
+        ov = _overlapping(turns, t_starts, max_len, p_start, p_end)
+        if not ov:
+            continue
+        d0 = min(t.start for t in ov)
+        d1 = max(t.end for t in ov)
+
+        target_start = p_start
+        if d0 > p_start + 0.12 and d0 < p_end - 0.06:
+            # DiariZen separates speech from background music/noise better than raw RMS energy.
+            target_start = d0
+        if audio is not None and p_end - target_start > 0.25:
+            onset = _energy_onset(audio, sample_rate, target_start, min(p_end, target_start + 1.2))
+            if onset > target_start + 0.18 and onset < p_end - 0.08:
+                target_start = onset
+
+        if target_start > p_start + 0.10:
+            # Find how many leading words sit before target_start and compress them into [target_start, anchor].
+            lead = [i for i in idxs if snapped[i].start < target_start]
+            if lead and len(lead) <= 4:
+                anchor = max(snapped[lead[-1]].end, target_start + 0.04 * len(lead))
+                next_i = lead[-1] + 1
+                if next_i in idxs and snapped[next_i].start >= target_start + 0.04 * len(lead):
+                    anchor = snapped[next_i].start
+                anchor = min(anchor, p_end)
+                if anchor > target_start:
+                    step = (anchor - target_start) / len(lead)
+                    for k, i in enumerate(lead):
+                        ns = round(target_start + k * step, 3)
+                        ne = round(max(ns + 0.02, target_start + (k + 1) * step), 3)
+                        snapped[i] = replace(snapped[i], start=ns, end=ne)
+                    stats["phrases_shifted"] += 1
+
+        # Trim phrase tail if the final word extends far past the last diarization turn.
+        last_i = idxs[-1]
+        if snapped[last_i].end > d1 + 0.45 and d1 > snapped[last_i].start + 0.02:
+            snapped[last_i] = replace(snapped[last_i], end=round(d1 + 0.10, 3))
+            stats["tails_trimmed"] += 1
+
+    # Pass 3: contiguous non-overlapping words sitting inside a diarization gap right before a new turn
+    # (e.g. speaker switch with 0 ASR gap), shifted forward monotonically onto the turn onset.
+    i = 0
+    while i < len(snapped):
+        if snapped[i].source == "ocr" or _overlapping(turns, t_starts, max_len, snapped[i].start, snapped[i].end):
+            i += 1
+            continue
+        pos = bisect.bisect_left(t_starts, snapped[i].start)
+        if pos >= len(turns):
+            i += 1
+            continue
+        nxt = turns[pos]
+        j = i
+        while (
+            j < len(snapped)
+            and j - i < 4
+            and snapped[j].source != "ocr"
+            and snapped[j].end <= nxt.start
+            and not _overlapping(turns, t_starts, max_len, snapped[j].start, snapped[j].end)
+        ):
+            j += 1
+        if (
+            j > i
+            and j < len(snapped)
+            and 0.0 < nxt.start - snapped[i].start <= 0.65
+            and snapped[j].end > nxt.start
+            and snapped[j].start - snapped[j - 1].end <= phrase_gap_s
+        ):
+            anchor = max(snapped[j].start, nxt.start + 0.04 * (j - i))
+            anchor = min(anchor, snapped[j].end)
+            if anchor > nxt.start:
+                step = (anchor - nxt.start) / (j - i)
+                for k in range(i, j):
+                    ns = round(nxt.start + (k - i) * step, 3)
+                    ne = round(max(ns + 0.02, nxt.start + (k - i + 1) * step), 3)
+                    snapped[k] = replace(snapped[k], start=ns, end=ne)
+                if snapped[j].start < snapped[j - 1].end:
+                    snapped[j] = replace(
+                        snapped[j],
+                        start=snapped[j - 1].end,
+                        end=max(snapped[j].end, round(snapped[j - 1].end + 0.02, 3)),
+                    )
+                stats["words_snapped"] += j - i
+            i = j
+        else:
+            i += 1
+
+    # Guarantee non-decreasing starts and valid durations for every non-OCR word.
+    for idx in range(1, len(snapped)):
+        if snapped[idx].start < snapped[idx - 1].start:
+            ns = snapped[idx - 1].start
+            snapped[idx] = replace(snapped[idx], start=ns, end=max(snapped[idx].end, round(ns + 0.02, 3)))
+
+    return snapped, stats

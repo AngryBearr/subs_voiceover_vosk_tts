@@ -112,11 +112,20 @@ class FasterWhisperBackend(AsrBackend):
             batch_size=self.batch_size,
             word_timestamps=True,
             hotwords=self.hotwords,
+            condition_on_previous_text=False,
+            hallucination_silence_threshold=1.5,
         )
         segments: list[Segment] = []
         for seg in raw_segments:
             text = seg.text.strip()
             if not text:
+                continue
+            no_speech = getattr(seg, "no_speech_prob", None)
+            avg_logprob = getattr(seg, "avg_logprob", None)
+            comp_ratio = getattr(seg, "compression_ratio", None)
+            if (no_speech is not None and avg_logprob is not None and no_speech >= 0.85 and avg_logprob < -1.0) or (
+                comp_ratio is not None and comp_ratio > 2.8
+            ):
                 continue
             words = [
                 Word(start=round(w.start, 3), end=round(w.end, 3), text=w.word.strip(), score=round(w.probability, 4))

@@ -12,8 +12,23 @@ from typing import Any
 from stt.diarize import Diarization, Turn
 from stt.types import Segment, Word
 
-_SENTENCE_END = (".", "?", "!", "…")
-_CLAUSE_END = (",", ";", ":", "—", "-")
+_SENTENCE_END = (".", "?", "!", "…", "。", "？", "！")
+_CLAUSE_END = (",", ";", ":", "—", "-", "、", "，", "；", "：")
+_CJK_CHAR = re.compile(r"[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff01-\uff60]")
+
+
+def join_words(words: list[Word]) -> str:
+    """Join word texts without artificial spaces between adjacent CJK tokens (Japanese/Chinese)."""
+    if not words:
+        return ""
+    parts = [words[0].text]
+    for prev, cur in zip(words, words[1:]):
+        a, b = prev.text, cur.text
+        if a and b and _CJK_CHAR.match(a[-1]) and _CJK_CHAR.match(b[0]):
+            parts.append(b)
+        else:
+            parts.append(" " + b)
+    return "".join(parts)
 
 
 @dataclass
@@ -45,7 +60,7 @@ class Cue:
 
     @property
     def text(self) -> str:
-        return " ".join(w.text for w in self.words)
+        return join_words(self.words)
 
 
 class _TurnIndex:

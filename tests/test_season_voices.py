@@ -633,6 +633,20 @@ def test_dissolved_clusters_give_their_words_to_the_people(season: list[Path]) -
     assert set(spoken(season[0])[42:57]) <= {"Alice Smith", "Bob Jones"}
 
 
+def test_dissolve_mixed_keeps_named_guest_clusters(season: list[Path]) -> None:
+    """A named episodic character not in season voices must stay its own cluster even if LLM notes 'mixed'."""
+    voices = sv.build_voices(season, MODEL, 20)
+    sv.apply_episode(season[0], voices, model=MODEL, dry_run=False)
+    cards = load_json(sv.before_path(season[0], "speakers"))
+    for card in cards:
+        if card["diarizer_label"] == "Z":
+            card["name"] = "Takuo"
+            card["role"] = "biker; mixed speaker cluster"
+    save_json(sv.before_path(season[0], "speakers"), cards)
+    sv.apply_episode(season[0], voices, model=MODEL, dissolve="mixed")
+    assert set(spoken(season[0])[42:57]) == {"Takuo"}
+
+
 def test_clean_voices_come_from_cards_and_named_lines(season: list[Path], monkeypatch: pytest.MonkeyPatch) -> None:
     """S02E05: a mixed cluster named after one card made the person's voice an average of several people."""
     monkeypatch.setattr(sv, "subtitle_hints", lambda episode: WordHints(persons={"ALI": list(range(0, 12)) + list(range(20, 30))})

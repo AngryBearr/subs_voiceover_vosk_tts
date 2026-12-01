@@ -149,15 +149,40 @@ def crop(clip: np.ndarray, n: int) -> np.ndarray:
     return np.pad(clip, (0, n - len(clip)))
 
 
+_MONOLOGUE_GAP_MS = 2500  # consecutive lines of one speaker closer than this belong to one monologue
+_CONT_GAP_MS = 800  # continuation of an unfinished sentence by the same speaker
+_SENTENCE_END_CHARS = (".", "?", "!", "…", "。", "？", "！")
+
+
+def _ends_sentence_text(cue: dict[str, Any]) -> bool:
+    raw = " ".join(str(t) for t in (cue.get("text") or [])).strip().rstrip('"\')»」』')
+    return bool(raw) and raw.endswith(_SENTENCE_END_CHARS)
+
+
+def _starts_continuation(cue: dict[str, Any]) -> bool:
+    """True when the cue text begins mid-sentence (lowercase letter or CJK continuation)."""
+    raw = " ".join(str(t) for t in (cue.get("text") or [])).strip().lstrip('"\'«(—–- ')
+    if not raw:
+        return False
+    ch = raw[0]
+    return ch.islower() or "\u3040" <= ch <= "\u9fff"
+
+
 def override(cues: list[dict[str, Any]], speakers: list[dict[str, Any]], p_female: dict[int, float],
-             threshold: float = OVERRIDE_P, skip_speakers: set[str] | frozenset[str] = frozenset()
+             threshold: float = OVERRIDE_P, skip_speakers: set[str] | frozenset[str] = frozenset(),
+             *, smooth_monologue: bool = True,
              ) -> list[dict[str, Any]]:
     """Give a cue of a speaker of known gender the other gender when ``p_female`` is sure of it; returns the changes.
 
     Cues changed before are put back to their speaker's gender first, so a rerun decides afresh. Speakers of unknown
-    gender (``decide`` handles them), ``skip_speakers`` (the host) and caption-only (ocr) cues keep their gender."""
+    gender (``decide`` handles them), ``skip_speakers`` (the host) and caption-only (ocr) cues keep their gender.
+    With ``smooth_monologue`` (default), a single isolated gender flip sandwiched between two non-flipped lines of the
+    same speaker (within ``_MONOLOGUE_GAP_MS``) or continuing an unfinished non-flipped sentence of the same speaker
+    (within ``_CONT_GAP_MS``) is suppressed, preventing mid-monologue male/female jumps on loudspeakers, crying, or
+    voice imitations.
+    """
     known = {s["id"]: s["gender"] for s in speakers if s.get("gender") in ("male", "female")}
-    changes = []
+    raw_flips: dict[int, tuple[str, float]] = {}
     for cue in cues:
         sid = cue.get("speaker")
         if sid not in known:
@@ -167,12 +192,47 @@ def override(cues: list[dict[str, Any]], speakers: list[dict[str, Any]], p_femal
         p = p_female.get(cue["index"])
         if p is None or sid in skip_speakers or cue.get("ocr"):
             continue
-        heard = "female" if p >= threshold - 1e-9 else "male" if p <= 1 - threshold + 1e-9 else None  # exact ends count
-        if heard and heard != known[sid]:
-            cue["gender"] = heard
-            cue["gender_by_voice"] = {"p_female": round(p, 3), "speaker_gender": known[sid]}
-            changes.append({"index": cue["index"], "speaker": sid, "speaker_gender": known[sid], "gender": heard,
-                            "p_female": round(p, 3)})
+        heard_g = "female" if p >= threshold - 1e-9 else "male" if p <= 1 - threshold + 1e-9 else None
+        if heard_g and heard_g != known[sid]:
+            raw_flips[cue["index"]] = (heard_g, p)
+
+    suppressed: set[int] = set()
+    if smooth_monologue and raw_flips:
+        n = len(cues)
+        for i, cue in enumerate(cues):
+            idx = cue["index"]
+            if idx not in raw_flips:
+                continue
+            sid = cue.get("speaker")
+            if not sid:
+                continue
+            prev_same = i > 0 and cues[i - 1].get("speaker") == sid and (cue["start"] - cues[i - 1]["end"]) <= _MONOLOGUE_GAP_MS
+            next_same = i + 1 < n and cues[i + 1].get("speaker") == sid and (cues[i + 1]["start"] - cue["end"]) <= _MONOLOGUE_GAP_MS
+            prev_flip = prev_same and cues[i - 1]["index"] in raw_flips
+            next_flip = next_same and cues[i + 1]["index"] in raw_flips
+            sandwiched = (prev_same and not prev_flip) and (next_same and not next_flip)
+            mid_sentence = (
+                prev_same
+                and not prev_flip
+                and (cue["start"] - cues[i - 1]["end"]) <= _CONT_GAP_MS
+                and not _ends_sentence_text(cues[i - 1])
+                and _starts_continuation(cue)
+                and not next_flip
+            )
+            if sandwiched or mid_sentence:
+                suppressed.add(idx)
+
+    changes = []
+    for cue in cues:
+        idx = cue["index"]
+        if idx not in raw_flips or idx in suppressed:
+            continue
+        sid = cue["speaker"]
+        heard_g, p = raw_flips[idx]
+        cue["gender"] = heard_g
+        cue["gender_by_voice"] = {"p_female": round(p, 3), "speaker_gender": known[sid]}
+        changes.append({"index": idx, "speaker": sid, "speaker_gender": known[sid], "gender": heard_g,
+                        "p_female": round(p, 3)})
     return changes
 
 

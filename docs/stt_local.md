@@ -896,7 +896,20 @@ is not in the video's file or folder name prefixes it (`anime.S01E01`, `anime.Se
 subtitle search keeps the show in its cache key. An unknown show (a `subtitles.imdb` map that names none in the path)
 never gets the Survivor archive. Profiles in `stt_config.json`: `amazing race` (`cast_kind: teams`, `card_kind: team`,
 `core_roles` with racers) and `anime` (Japanese, subtitles first, `cast_scope: show`, `merge_identities: false`,
-non-speech kept, OP/ED skipped, Whisper without fusion in both modes).
+`season_voices.enabled: false`, `voiceover.policy.lead_ms: 0`, non-speech kept, OP/ED skipped, Whisper without fusion
+in both modes).
+
+**Music/hallucination filtering, unaligned timing snap, and speaker/gender guards.** After ASR (`stt.transcribe`),
+`stt.speech_filter.filter_segments` drops isolated Whisper boilerplate hallucinations, zero-diarization low-confidence
+ghosts, and music/singing windows (high diarized vocal activity with almost no recognized words, such as anime OP/ED
+without chapters; reported in `speech_filter.json`). When words come directly from ASR without forced alignment (e.g.
+non-English Whisper or `fast` mode), `snap_words_to_speech` tightens stretched pause words, empty tails, and premature
+leading words against diarization turns and audio RMS energy so dubbing does not start ahead of the speech; CJK words
+join without artificial spaces (`stt.assemble.join_words`). For speaker/gender stability, `stt.season_voices` keeps
+named episodic clusters intact under `dissolve: "mixed"` and penalizes cross-gender Viterbi moves away from confident
+non-mixed clusters (`GENDER_PENALTY = 0.25`), while `stt.line_gender.override` suppresses isolated single-line gender
+flips sandwiched inside a continuous monologue or unfinished sentence of the same speaker (loudspeakers, crying, voice
+imitations).
 
 Own voices (`voiceover.engines.f5.own_voice`) also serve people the season stand-in pool would voice: a named person,
 an identity (`V01`) or a `person_id` without a 5 s bank clip first gets an own-voice sample of their speech in the

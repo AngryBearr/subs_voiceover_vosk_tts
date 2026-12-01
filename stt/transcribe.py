@@ -382,6 +382,7 @@ def _transcribe_steps(args: argparse.Namespace, media: Path, out: Path, logs: Pa
             log.info("[fuse] %s -> %d chunks, %s", ", ".join(hypotheses), len(fused), client.usage.to_dict())
         asr_data = load_json(asr_path)
         fuse_s = asr_data.get("fuse_s")
+    forced_aligned = False
     if asr_data["segments"] and not any(seg.get("words") for seg in asr_data["segments"]):
         # Text-only output (model or fusion): get word times from forced alignment.
         aligned_path = asr_path.with_name(asr_path.stem + f".aligned.{args.aligner}.json")
@@ -393,6 +394,7 @@ def _transcribe_steps(args: argparse.Namespace, media: Path, out: Path, logs: Pa
             aligned_path.exists() and aligned_path.stat().st_mtime < asr_path.stat().st_mtime)  # text changed
         asr_data = run_stage("align", "subs_env" if args.aligner == "ctc" else "stt_qwen_env", align_args,
                              aligned_path, logs, realign)
+        forced_aligned = True
 
     ocr_data: dict[str, Any] | None = ocr_inline() if ocr_inline is not None else None  # one at a time
 
@@ -406,13 +408,30 @@ def _transcribe_steps(args: argparse.Namespace, media: Path, out: Path, logs: Pa
         ocr_data = ocr_job.join()
 
     # ---- assemble
+    from stt.speech_filter import filter_segments, snap_words_to_speech
+
     diarization = Diarization.from_dict(diar_data)
     options = CueOptions(max_gap_s=args.max_gap, max_gap_mid_s=args.max_gap_mid, max_duration_s=args.max_cue_duration,
                          max_chars=args.max_chars, fragment_words=args.fragment_words, max_join_s=args.max_join)
     segments, loop_words = collapse_repeats([Segment.from_dict(s) for s in asr_data["segments"]])
     if loop_words:
         log.info("Repetition guard removed %d looped words", loop_words)
+    segments, dropped_music = filter_segments(segments, diarization, duration)
+    filter_report = out / "speech_filter.json"
+    if dropped_music:
+        save_json(filter_report, {"dropped": dropped_music})
+        log.info("Speech filter dropped %d music/hallucination segment(s): %s", len(dropped_music),
+                 ", ".join(f"{d['reason']}@{d['start']:.1f}s" for d in dropped_music[:6]))
+    elif filter_report.exists():
+        filter_report.unlink()
     words = collect_words(segments)
+    if not forced_aligned and words:
+        from stt.audio import SAMPLE_RATE, read_wav
+
+        wav = read_wav(out / "audio.wav") if (out / "audio.wav").exists() else None
+        words, snap_stats = snap_words_to_speech(words, diarization, wav, sample_rate=SAMPLE_RATE)
+        if any(snap_stats.values()):
+            log.info("[speech-snap] %s", snap_stats)
     screen_items: list[dict[str, Any]] = []
     if ocr_data:
         # rules may have changed since the (slow) scan; the spoken words help to repair the OCR text
