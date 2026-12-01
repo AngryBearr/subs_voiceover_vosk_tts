@@ -109,6 +109,13 @@ class VoiceoverMixin:
                         ref.get("name") or english.stem)
         return english
 
+    def _source_lang(self) -> str:
+        """Language of the original speech (``show.source_lang``), lower case (``"EN"`` is English)."""
+        from stt.shows import ShowProfile
+
+        profile = self.profile if hasattr(self, "profile") else ShowProfile.from_config(self.config)
+        return str(profile.source_lang or "en").strip().lower() or "en"
+
     def _speaker_voices(self) -> Path:
         """{speaker id: voice} of this episode's people (F5 engine): their own clip, else a season stand-in."""
         from stt.shows import ShowProfile
@@ -134,7 +141,9 @@ class VoiceoverMixin:
                         self.media.stem)
         elif language == "ru":  # makes only the missing / stale samples; a failure leaves English clips for those
             try:
-                self._module("ru_samples", "stt.ru_samples", [str(self.references)])
+                source_lang = self._source_lang()  # English keeps the bare call (and its samples' cache)
+                self._module("ru_samples", "stt.ru_samples", [str(self.references)]
+                             + (["--source-lang", source_lang] if source_lang != "en" else []))
             except (Exception, SystemExit) as error:  # noqa: BLE001 - the episode goes on with the English clips
                 log.warning("[%s] Russian samples not made (%s), see logs/ru_samples.log: English clips are used "
                             "for the missing ones", self.media.stem, error)
@@ -216,7 +225,9 @@ class VoiceoverMixin:
         from voiceover.engine_f5 import voice_id
 
         reasons: dict[str, str] = {}
-        samples = build_voices(self.out, todo, settings, reasons=reasons)
+        source_lang = self._source_lang()
+        lang: dict[str, Any] = {"source_lang": source_lang} if source_lang != "en" else {}
+        samples = build_voices(self.out, todo, settings, reasons=reasons, **lang)
         for sid, reason in reasons.items():
             log.info("[%s] no own-voice sample for %s (%s): the generic voice stays", self.media.stem, sid, reason)
         return {sid: voice_id(wav) for sid, wav in samples.items()}

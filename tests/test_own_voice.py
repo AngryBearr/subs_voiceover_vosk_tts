@@ -57,8 +57,29 @@ def test_embedding_pads_short_spans_and_normalises() -> None:
         seen.append(len(piece))
         return np.array([2.0, 0.0])
 
-    vectors = embed_spans(np.ones(16_000 * 5, dtype=np.float32), [(0.0, 0.4), (1.0, 3.0)], embed)
+    spans, vectors = embed_spans(np.ones(16_000 * 5, dtype=np.float32), [(0.0, 0.4), (1.0, 3.0)], embed)
     assert seen == [16_000, 32_000] and np.allclose(np.linalg.norm(vectors, axis=1), 1.0)
+    assert spans == [(0.0, 0.4), (1.0, 3.0)]
+
+
+def test_embedding_cuts_media_time_spans_from_audio_that_starts_at_the_offset() -> None:
+    """words.json is on the media timeline, audio.wav starts ``source.json["start"]`` seconds into the media."""
+    audio = np.zeros(16_000 * 10, dtype=np.float32)
+    audio[16_000:3 * 16_000] = 0.5  # 1-3 s of the audio = 101-103 s of the media
+    seen: list[tuple[int, float]] = []
+
+    def embed(piece: np.ndarray) -> np.ndarray:
+        assert len(piece) > 0  # the embedder never gets an empty piece
+        seen.append((len(piece), float(piece.mean())))
+        return np.array([1.0, 0.0])
+
+    given = [(50.0, 52.0), (99.0, 99.9), (101.0, 103.0), (109.0, 111.0), (130.0, 132.0)]
+    spans, vectors = embed_spans(audio, given, embed, offset=100.0)
+    # before the audio and after its end: left out; a span over the end is clipped (1 s of 2 s is inside)
+    assert spans == [(101.0, 103.0), (109.0, 111.0)] and vectors.shape == (2, 2)
+    assert seen[0][0] == 32_000 and abs(seen[0][1] - 0.5) < 1e-6 and seen[1] == (16_000, 0.0)
+    nothing, empty = embed_spans(audio, [(1.0, 3.0)], embed, offset=100.0)  # relative times are not media times
+    assert nothing == [] and empty.shape == (0, 0)
 
 
 def test_an_outlier_span_is_dropped_and_the_best_are_chosen_up_to_the_limit() -> None:
@@ -120,9 +141,10 @@ def _episode(tmp_path: Path, offset: float = 100.0) -> Path:
     folder = tmp_path / "ep"
     (folder / "own_voice").mkdir(parents=True)
     (folder / "source.json").write_text(json.dumps({"media": "m.mkv", "start": offset}), encoding="utf-8")
-    rows = [{"speaker": "S1", "start": 1000, "end": 4000, "text": ["Это наша первая длинная реплика."]},
-            {"speaker": "S1", "start": 20000, "end": 23000, "text": ["А это совсем другая реплика."]},
-            {"speaker": "S2", "start": 1000, "end": 4000, "text": ["Чужая реплика."]}]
+    ms = int(offset * 1000)  # subs.ru.json is on the media timeline, like the prompt's ranges; audio.wav is not
+    rows = [{"speaker": "S1", "start": ms + 1000, "end": ms + 4000, "text": ["Это наша первая длинная реплика."]},
+            {"speaker": "S1", "start": ms + 20000, "end": ms + 23000, "text": ["А это совсем другая реплика."]},
+            {"speaker": "S2", "start": ms + 1000, "end": ms + 4000, "text": ["Чужая реплика."]}]
     (folder / "subs.ru.json").write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
     sf.write(str(folder / "own_voice" / "S1.wav"), np.full(16000, 0.1, dtype=np.float32), 16000)
     (folder / "own_voice" / "S1.json").write_text(json.dumps({"ranges": [[offset + 1.0, offset + 4.0]]}), encoding="utf-8")
@@ -133,7 +155,8 @@ def _fake_scoring(monkeypatch: Any, cers: dict[int, float]) -> None:
     """Takes scored by their seed (the file stem) from ``cers`` instead of a recognizer; a prompt read as 1 s of sound."""
     from stt import ru_samples
 
-    def score(path: Path, text: str, recognizer: Any, embed: Any, reference_print: np.ndarray) -> dict[str, Any]:
+    def score(path: Path, text: str, recognizer: Any, embed: Any, reference_print: np.ndarray,
+              en_manner: dict[str, float] | None = None, **options: Any) -> dict[str, Any]:
         seed = int(path.stem)
         return {"cer": cers[seed], "speech_s": 5.0, "similarity": 0.5 + seed / 10, "cut_s": 0.0,
                 "audio": np.full(24000, 0.1, dtype=np.float32)}
@@ -164,7 +187,7 @@ def test_the_sample_is_made_from_the_translation_over_the_prompt_ranges_and_the_
                                    run_worker=worker, reasons=reasons)
     assert wav == folder / "own_voice" / "S1.ru.wav" and wav.is_file() and not reasons
     text = (folder / "own_voice" / "S1.ru.txt").read_text(encoding="utf-8").strip()
-    assert text == "Это наша первая длинная реплика."  # the S1 row over 1-4 s of the audio (media 101-104 s, offset 100)
+    assert text == "Это наша первая длинная реплика."  # the S1 row over 101-104 s of the media (offset 100)
     assert [i["seed"] for i in seen[0]] == [0, 1, 2] and all(i["text"] == text for i in seen[0])
     assert seen[0][0]["ref_wav"] == str(prompt.resolve())
     sample = json.loads((folder / "own_voice" / "S1.json").read_text(encoding="utf-8"))["sample"]
@@ -211,8 +234,8 @@ def test_no_russian_text_or_a_missing_xvoice_means_no_sample_with_a_reason(tmp_p
                                     run_worker=never, reasons=reasons) is None
     assert reasons == {"S1": "no Russian text"}
 
-    (folder / "subs.ru.json").write_text('[{"speaker": "S1", "start": 1000, "end": 4000, "text": ["Это наша реплика."]}]',
-                                         encoding="utf-8")
+    (folder / "subs.ru.json").write_text(
+        '[{"speaker": "S1", "start": 101000, "end": 104000, "text": ["Это наша реплика."]}]', encoding="utf-8")
 
     def missing(items: list[dict[str, Any]], tmp: Path) -> list[dict[str, Any]]:
         raise SystemExit("xvoice_env or models/X-Voice missing")
@@ -269,3 +292,369 @@ def test_the_russian_sample_follows_the_person_not_the_bare_speaker_id(tmp_path:
                              embedder=_Embedder(), run_worker=worker)
     assert seen == ["Чужая реплика."]  # P001's row over the prompt, not the current S1's
     assert json.loads(meta.read_text(encoding="utf-8"))["sample"]["person"] == {"person_id": "P001"}
+
+
+# --- acoustic hygiene: radio / echo / shouting never beat clean speech ---
+
+def test_radio_spans_are_left_out_when_the_speaker_has_enough_clean_speech() -> None:
+    spans = [(0.0, 2.0), (10.0, 12.0), (20.0, 22.0), (100.0, 103.0), (110.0, 113.0), (120.0, 123.0)]
+    home, tv = [_vec(1, 0.8), _vec(1, 0.9), _vec(1, 1.0)], [_vec(1, 0.0), _vec(1, 0.1), _vec(1, 0.05)]
+    vectors = np.stack(home + tv)  # 9 s from the TV pull the joint centroid: its spans are the nearest ones (0.88+)
+    radio = [False, False, False, True, True, True]
+    plain = select_spans(spans, vectors, min_s=1.5, max_s=7.0)
+    assert {s for s, _ in plain.kept} <= set(spans[3:]) and plain.degraded is None  # without the marks: the TV wins
+    result = select_spans(spans, vectors, min_s=1.5, max_s=20.0, penalties=[0.0] * 3 + [0.35] * 3, hard_radio=radio)
+    assert result.reason is None and result.degraded is None
+    assert {s for s, _ in result.kept} == set(spans[:3])
+    assert set(spans[3:]) <= {s for s, _ in result.dropped}
+    only_marks = select_spans(spans, vectors, min_s=1.5, max_s=20.0, hard_radio=radio)  # no penalties: the same choice
+    assert {s for s, _ in only_marks.kept} == set(spans[:3])
+
+
+def test_a_speaker_heard_only_through_a_radio_gets_a_degraded_prompt() -> None:
+    spans = [(0.0, 2.0), (10.0, 12.0), (20.0, 22.0)]
+    vectors = np.stack([_vec(1, 0.0), _vec(1, 0.1), _vec(1, 0.2)])
+    result = select_spans(spans, vectors, min_s=1.5, penalties=[0.35, 0.35, 0.3], hard_radio=[True, True, True])
+    assert result.reason is None and len(result.kept) == 3 and result.degraded == "band_limited_radio"
+    # too little clean speech (1 s of 1.5 s): the radio spans stay, the clean span goes first, the prompt is degraded
+    mixed = select_spans(spans + [(30.0, 31.0)], np.stack([*vectors, _vec(1, 0.1)]), min_s=1.5,
+                         penalties=[0.35, 0.35, 0.3, 0.0], hard_radio=[True, True, True, False])
+    assert mixed.kept[0][0] == (30.0, 31.0) and len(mixed.kept) == 4 and mixed.degraded == "band_limited_radio"
+
+
+def test_clean_spans_are_chosen_before_nearer_but_noisy_ones() -> None:
+    spans = [(0.0, 3.0), (100.0, 103.0), (200.0, 203.0)]
+    vectors = np.stack([_vec(1, 0.0), _vec(1, 0.05), _vec(1, 0.5)])
+    plain = select_spans(spans, vectors, min_s=1.5, max_s=3.0)
+    assert [s for s, _ in plain.kept] != [(200.0, 203.0)]  # by the cosine alone the last span is the farthest
+    result = select_spans(spans, vectors, min_s=1.5, max_s=3.0, penalties=[0.4, 0.4, 0.0])
+    assert [s for s, _ in result.kept] == [(200.0, 203.0)] and result.degraded is None  # echo / shouting: not radio
+    try:
+        select_spans(spans, vectors, penalties=[0.0])
+    except ValueError as error:
+        assert "penalties" in str(error)
+    else:
+        raise AssertionError("a wrong number of penalties was accepted")
+
+
+def test_span_penalties_read_the_acoustic_profiles_of_the_speakers_cues() -> None:
+    cues = [{"index": 1, "speaker": "S1", "start": 1000, "end": 4000},
+            {"index": 2, "speaker": "S1", "start": 10000, "end": 13000},
+            {"index": 3, "speaker": "S2", "start": 10000, "end": 13000}]
+    tag = {"active": True, "score": 0.95, "status": "ok"}
+    data = {"cues": {"1": {"tags": {}}, "2": {"tags": {"band_limited_radio": tag}}, "3": {"tags": {}}}}
+    marks = own_voice.span_penalties(data, cues, [(1.5, 3.5), (10.5, 12.5)], "S1")
+    assert [m["hard_radio"] for m in marks] == [False, True] and marks[0]["total"] == 0.0 < marks[1]["total"]
+    assert marks[1]["flags"] == ["band_limited_radio"]
+    assert own_voice.span_penalties(None, cues, [(1.5, 3.5)], "S1") == []  # no acoustic.json: the plain selection
+
+
+def test_a_sample_from_a_weak_take_is_kept_and_marked_degraded(tmp_path: Path, monkeypatch: Any) -> None:
+    import json
+
+    from stt import ru_samples
+
+    def worker(items: list[dict[str, Any]], tmp: Path) -> list[dict[str, Any]]:
+        import soundfile as sf
+
+        for item in items:
+            sf.write(item["out_wav"], np.zeros(24000, dtype=np.float32), 24000)
+        return [{"out_wav": item["out_wav"]} for item in items]
+
+    def sample_of(take: dict[str, Any], **extra: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        seen: dict[str, Any] = {}
+
+        def score(path: Path, text: str, recognizer: Any, embed: Any, reference_print: np.ndarray,
+                  en_manner: dict[str, float] | None = None, **options: Any) -> dict[str, Any]:
+            assert en_manner is not None  # the prompt's manner always reaches the scoring
+            seen.update(options)
+            return {"similarity": 0.6, "cut_s": 0.0, "audio": np.full(24000, 0.1, dtype=np.float32), **take}
+
+        folder = _episode(tmp_path / str(len(list(tmp_path.iterdir()))))
+        monkeypatch.setattr(ru_samples, "score_take", score)
+        monkeypatch.setattr(ru_samples, "_read_mono", lambda path, rate: np.full(rate, 0.1, dtype=np.float32))
+        assert own_voice.russian_sample(folder, "S1", folder / "own_voice" / "S1.wav", takes=1, recognizer=None,
+                                        embedder=_Embedder(), run_worker=worker, **extra) is not None
+        return json.loads((folder / "own_voice" / "S1.json").read_text(encoding="utf-8"))["sample"], seen
+
+    clean, options = sample_of({"cer": 0.01, "speech_s": 5.0, "audio_flags": []})
+    assert "degraded" not in clean and "degraded_reasons" not in clean and options == {}
+    errors, _ = sample_of({"cer": 0.3, "speech_s": 2.0})
+    assert errors["degraded"] is True and errors["degraded_reasons"] == ["high_cer", "too_short"]
+    noisy, options = sample_of({"cer": 0.01, "speech_s": 5.0, "audio_flags": ["tail_noise"]}, source_lang="ja")
+    assert noisy["degraded"] is True and noisy["degraded_reasons"] == ["audio:tail_noise"]
+    assert options == {"source_lang": "ja"}  # only a non-English source is passed on to the scoring
+
+
+# --- review fixes: the media timeline, mixed voices with penalties, the prompt cache, the source language ---
+
+def _speech(seconds: float, rate: int) -> np.ndarray:
+    t = np.arange(int(seconds * rate)) / rate
+    envelope = 0.65 + 0.35 * np.abs(np.sin(2 * np.pi * 2 * t))
+    return (0.15 * envelope * np.sin(2 * np.pi * 140 * t)).astype(np.float32)
+
+
+class _SpanEmbedder(_Embedder):
+    """Embeds a piece of audio.wav as (1, its mean level): the level tells which stretch of the audio was read."""
+
+    def __init__(self) -> None:
+        self.levels: list[float] = []
+
+    def __call__(self, piece: np.ndarray) -> np.ndarray:
+        assert len(piece) > 0
+        self.levels.append(round(float(np.mean(piece)), 3))
+        return np.array([1.0, float(np.mean(piece))])
+
+
+def _prompt_episode(tmp_path: Path, monkeypatch: Any, words: list[dict[str, Any]], cues: list[dict[str, Any]],
+                    loud: list[tuple[float, float]], offset: float = 100.0) -> tuple[Path, list[list[tuple[float, float]]]]:
+    """An episode as ``stt.run`` leaves it for a run with ``--start offset``: words and cues on the media timeline,
+    ``audio.wav`` from 0 (20 s, level 0.5 inside ``loud`` given in audio seconds). The vocal separation is faked:
+    the ranges it was asked to cut are returned."""
+    import json
+    import types
+
+    import soundfile as sf
+
+    from stt import manual_clip
+
+    folder = tmp_path / "ep"
+    folder.mkdir(parents=True)
+    (folder / "source.json").write_text(json.dumps({"media": "m.mkv", "start": offset}), encoding="utf-8")
+    (folder / "words.json").write_text(json.dumps(words), encoding="utf-8")
+    (folder / "subs.en.json").write_text(json.dumps(cues), encoding="utf-8")
+    audio = np.zeros(20 * 16_000, dtype=np.float32)
+    for a, b in loud:
+        audio[int(a * 16_000):int(b * 16_000)] = 0.5
+    sf.write(str(folder / "audio.wav"), audio, 16_000, subtype="FLOAT")
+    cut: list[list[tuple[float, float]]] = []
+
+    def make(media: Path, ranges: list[tuple[float, float]], out_wav: Path, **options: Any) -> Any:
+        cut.append([tuple(r) for r in ranges])
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(out_wav), _speech(3.0, 24_000), 24_000, subtype="PCM_16")
+        return types.SimpleNamespace(warnings=[])
+
+    monkeypatch.setattr(manual_clip, "make_manual_clip", make)
+    monkeypatch.setattr(manual_clip, "ClipModels", lambda device: object())
+    return folder, cut
+
+
+def _said(text: str, start: float, speaker: str = "S1", step: float = 0.55) -> list[dict[str, Any]]:
+    """Words of a line said from ``start`` (seconds), 0.5 s each, close enough to make one span."""
+    return [_w(word, round(start + i * step, 3), round(start + i * step + 0.5, 3), speaker)
+            for i, word in enumerate(text.split())]
+
+
+def test_a_partial_run_reads_the_right_audio_and_keeps_media_times(tmp_path: Path, monkeypatch: Any) -> None:
+    """--start 100: words / cues / subs.ru.json are media times (101 s), audio.wav starts at 0 (1 s)."""
+    import json
+
+    words = (_said("hello there my friend", 101.0) + _said("it was fine today", 110.0)
+             + _said("before the piece began", 50.0) + _said("after the piece ended", 130.0))
+    cues = [{"index": i, "speaker": "S1", "start": int(a * 1000), "end": int(b * 1000)}
+            for i, (a, b) in enumerate([(100.9, 103.3), (109.9, 112.3), (49.9, 52.3), (129.9, 132.3)])]
+    folder, cut = _prompt_episode(tmp_path, monkeypatch, words, cues, loud=[(1.0, 3.15), (10.0, 12.15)])
+    embedder = _SpanEmbedder()
+    reasons: dict[str, str] = {}
+    config = {"min_s": 1.5, "max_s": 10.0}
+    prompts = own_voice.build_prompts(folder, ["S1"], config, "cpu", reasons, embedder)
+    assert prompts == {"S1": folder / "own_voice" / "S1.wav"} and not reasons
+    # the two spans inside the audio were read where the speech is (1-3 s and 10-12 s of audio.wav); the spans at
+    # 50 s and 130 s of the media are outside the 20 s of audio and never reach the embedder
+    assert embedder.levels == [0.5, 0.5]
+    meta = json.loads((folder / "own_voice" / "S1.json").read_text(encoding="utf-8"))
+    assert meta["ranges"] == [[100.95, 103.2], [109.95, 112.2]]  # media times: the offset is not added again
+    assert cut == [[(100.95, 103.2), (109.95, 112.2)]]  # ... and that is what is cut from the media file
+    assert meta["version"] == own_voice.FILE_VERSION == 2 and meta["spans_total"] == 2
+    assert meta["text"] == "hello there my friend it was fine today"
+    assert meta["degraded"] is None and "band_limited_radio" not in meta["acoustic_flags"]
+
+    rows = [{"speaker": "S1", "start": 100900, "end": 103300, "text": ["Привет, мой дорогой друг."]},
+            {"speaker": "S1", "start": 109900, "end": 112300, "text": ["Сегодня всё было хорошо."]},
+            {"speaker": "S1", "start": 900, "end": 3300, "text": ["Строка по времени аудио, а не медиа."]},
+            {"speaker": "S1", "start": 200900, "end": 203300, "text": ["Строка с двойным сдвигом."]}]
+    (folder / "subs.ru.json").write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    _fake_scoring(monkeypatch, {0: 0.01})
+    texts: list[str] = []
+
+    def worker(items: list[dict[str, Any]], tmp: Path) -> list[dict[str, Any]]:
+        import soundfile as sf
+
+        texts.extend(item["text"] for item in items)
+        for item in items:
+            sf.write(item["out_wav"], np.zeros(24000, dtype=np.float32), 24000)
+        return [{"out_wav": item["out_wav"]} for item in items]
+
+    sample = own_voice.russian_sample(folder, "S1", prompts["S1"], takes=1, recognizer=None, embedder=embedder,
+                                      run_worker=worker, reasons=reasons)
+    assert sample is not None and not reasons
+    assert texts == ["Привет, мой дорогой друг. Сегодня всё было хорошо."]  # found by media time
+
+
+def test_a_cached_prompt_is_reused_with_its_own_length_and_an_old_version_is_cut_again(
+        tmp_path: Path, monkeypatch: Any, caplog: Any) -> None:
+    import json
+    import logging
+
+    words = _said("hello there my friend", 101.0) + _said("it was fine today", 110.0)
+    cues = [{"index": 0, "speaker": "S1", "start": 100900, "end": 103300},
+            {"index": 1, "speaker": "S1", "start": 109900, "end": 112300}]
+    folder, cut = _prompt_episode(tmp_path, monkeypatch, words, cues, loud=[(1.0, 3.15), (10.0, 12.15)])
+    config = {"min_s": 1.5, "max_s": 10.0}
+    own_voice.build_prompts(folder, ["S1"], config, "cpu", {}, _SpanEmbedder())
+    meta_path = folder / "own_voice" / "S1.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert len(cut) == 1 and 2.9 < meta["seconds"] < 3.2  # the 3 s the separation left of 4.3 s of spans
+    with caplog.at_level(logging.INFO, logger="stt.own_voice"):
+        own_voice.build_prompts(folder, ["S1"], config, "cpu", {}, _SpanEmbedder())
+    assert len(cut) == 1  # reused: nothing cut
+    line = next(r.getMessage() for r in caplog.records if "own-voice prompt S1" in r.getMessage())
+    assert "(reused)" in line and f"{meta['seconds']:.1f} s" in line  # the cached length, not the spans' 4.3 s
+    assert "0 dropped as another voice, 0 left out as radio" in line
+    meta_path.write_text(json.dumps({**meta, "version": 1}), encoding="utf-8")  # made before the acoustic checks
+    own_voice.build_prompts(folder, ["S1"], config, "cpu", {}, _SpanEmbedder())
+    assert len(cut) == 2 and json.loads(meta_path.read_text(encoding="utf-8"))["version"] == own_voice.FILE_VERSION
+
+
+def test_a_long_span_cut_to_the_limit_keeps_its_acoustic_flags(tmp_path: Path, monkeypatch: Any) -> None:
+    import json
+
+    result = select_spans([(101.0, 130.0)], np.stack([_vec(1, 0)]), min_s=1.5, max_s=10.0, penalties=[0.2])
+    assert result.kept[0][0] == (101.0, 111.0) and result.chosen == [0]  # the tuple changed, the index did not
+
+    words = _said(" ".join(["hello"] * 30), 101.0, step=0.5)  # one span of 15 s
+    cues = [{"index": 0, "speaker": "S1", "start": 100900, "end": 116500}]
+    folder, cut = _prompt_episode(tmp_path, monkeypatch, words, cues, loud=[(1.0, 16.0)])
+    tag = {"active": True, "score": 0.9, "status": "ok"}
+    monkeypatch.setattr(own_voice, "_episode_acoustic", lambda folder, cues: {"cues": {"0": {"tags": {"scream_cry": tag}}}})
+    monkeypatch.setattr(own_voice, "_prompt_acoustic", lambda wav: None)  # only the marks of the spans count here
+    own_voice.build_prompts(folder, ["S1"], {"min_s": 1.5, "max_s": 10.0}, "cpu", {}, _SpanEmbedder())
+    meta = json.loads((folder / "own_voice" / "S1.json").read_text(encoding="utf-8"))
+    assert cut == [[(100.95, 111.05)]]  # cut to max_s
+    assert meta["acoustic_flags"] == ["scream_cry"]  # the flags of the whole span stay with its cut part
+
+
+def test_the_prompt_itself_is_never_judged_as_radio_after_the_separation(tmp_path: Path, monkeypatch: Any) -> None:
+    """The vocal separator narrows the band: a separated prompt is checked for echo and shouting only."""
+    import soundfile as sf
+
+    from stt import acoustic
+
+    def tag(active: bool, score: float) -> acoustic.TagScore:
+        return acoustic.TagScore(active=active, score=score, status="ok", details={})
+
+    seen: dict[str, Any] = {}
+
+    def analyze(audio: np.ndarray, rate: int, **options: Any) -> Any:
+        seen.update(options)
+        return acoustic.AcousticProfile(duration_s=3.0, speech_s=3.0, metrics={}, distorted=True, tags={
+            "band_limited_radio": tag(True, 0.99), "reverb_proxy": tag(True, 0.9), "scream_cry": tag(False, 0.1)})
+
+    monkeypatch.setattr(acoustic, "analyze_clip", analyze)
+    wav = tmp_path / "S1.wav"
+    sf.write(str(wav), _speech(3.0, 24_000), 24_000)
+    heard = own_voice._prompt_acoustic(wav)
+    assert seen == {"baseline": None, "separated_vocals": True}
+    assert heard is not None and heard["flags"] == ["reverb_proxy"] and heard["hard_radio"] is False
+    assert heard["radio"] == 0.0 and heard["total"] == heard["reverb"] > 0
+
+
+def test_a_long_line_of_another_voice_among_short_own_ones_gives_no_prompt_with_penalties() -> None:
+    own, other = _vec(1, 0.0), _vec(0.25, 1.0)  # two people (cosine ~0.24)
+    for count in (3, 4):  # all in one 60 s scene: 1.6 s lines of the speaker and one 9 s line of somebody else
+        spans = [(float(4 * i), 4 * i + 1.6) for i in range(count)] + [(30.0, 39.0)]
+        vectors = np.stack([own] * count + [other])
+        for penalties in ([0.0] * (count + 1), [0.1] * count + [0.0]):
+            result = select_spans(spans, vectors, min_s=1.5, max_s=10.0, penalties=penalties)
+            assert result.reason is not None and "mixed voices" in result.reason, (count, penalties)
+            assert result.kept == [] and result.chosen == []  # never the 9 s of the other person
+        plain = select_spans(spans, vectors, min_s=1.5, max_s=10.0)
+        assert plain.reason is not None and plain.kept == []  # as without penalties
+    # a clear majority of the speaker: the other voice is dropped, as without penalties
+    spans = [(float(4 * i), 4 * i + 2.0) for i in range(6)]
+    vectors = np.stack([own] * 4 + [other] * 2)
+    major = select_spans(spans, vectors, min_s=1.5, max_s=20.0, penalties=[0.0] * 6)
+    assert major.reason is None and {s for s, _ in major.kept} == set(spans[:4])
+    assert major.dropped_voice == spans[4:] and major.dropped_radio == []
+
+
+def test_cosines_are_made_again_from_the_spans_left_when_penalties_are_given() -> None:
+    a, c = np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0])
+    b = np.array([0.48, float(np.sqrt(1 - 0.48 ** 2)), 0.0])  # near enough to pass the centroid test, a second voice
+    spans = [(0.0, 2.0), (3.0, 5.0), (6.0, 8.0), (9.0, 11.0), (12.0, 14.0), (15.0, 17.0), (18.0, 19.0)]
+    vectors = np.stack([a, a, a, a, b, b, c])  # the 1 s outlier hides the two voices from the first look at all spans
+    for penalties in (None, [0.0] * 7):
+        result = select_spans(spans, vectors, min_s=1.5, max_s=20.0, penalties=penalties)
+        assert result.reason is None and {s for s, _ in result.kept} == set(spans[:4]), penalties
+        # against the centroid of the main voice alone (1.0), not the one mixed with the dropped voice (< 0.97)
+        assert all(abs(cosine - 1.0) < 1e-6 for _, cosine in result.kept), penalties
+        assert set(result.dropped_voice) == set(spans[4:])
+    # radio spans left out of a pool that has enough clean speech: the cosines are to the clean spans' centroid
+    home, tv = _vec(1, 0.8), _vec(1, 0.0)
+    spans = [(0.0, 2.0), (3.0, 5.0), (6.0, 8.0), (9.0, 12.0), (13.0, 16.0)]
+    vectors = np.stack([home, home, home, tv, tv])
+    weights = np.array([b - a for a, b in spans])
+    radio = np.array([False, False, False, True, True])
+    result = own_voice._select(spans, vectors, weights, np.ones(5, dtype=bool), np.array([0.0, 0.0, 0.0, 0.35, 0.35]),
+                               radio, min_s=1.5, max_s=20.0, min_cosine=own_voice.MIN_COSINE,
+                               scene_bucket_s=own_voice.SCENE_BUCKET_S)
+    assert result.reason is None and {s for s, _ in result.kept} == set(spans[:3]) and result.degraded is None
+    assert all(abs(cosine - 1.0) < 1e-6 for _, cosine in result.kept)
+    assert result.dropped_radio == spans[3:] and result.dropped_voice == []  # radio, not another voice
+
+
+def test_the_source_language_reaches_the_manner_and_a_change_makes_the_sample_again(
+        tmp_path: Path, monkeypatch: Any) -> None:
+    import json
+
+    from stt import ru_samples
+
+    folder = _episode(tmp_path)
+    meta_path = folder / "own_voice" / "S1.json"
+    meta_path.write_text(json.dumps({"ranges": [[101.0, 104.0]], "text": "hello there my friend"}), encoding="utf-8")
+    calls: list[dict[str, Any]] = []
+    texts: list[str] = []
+
+    def manner(audio: np.ndarray, rate: int, text: str = "") -> dict[str, float]:
+        texts.append(text)
+        return {"syllables_per_sec": float(len(text))}
+
+    def score(path: Path, text: str, recognizer: Any, embed: Any, reference_print: np.ndarray,
+              en_manner: dict[str, float] | None = None, **options: Any) -> dict[str, Any]:
+        calls.append({"en_manner": en_manner, **options})
+        return {"cer": 0.01, "speech_s": 5.0, "similarity": 0.6, "cut_s": 0.0, "manner_similarity": 0.8,
+                "audio": np.full(24000, 0.1, dtype=np.float32)}
+
+    def worker(items: list[dict[str, Any]], tmp: Path) -> list[dict[str, Any]]:
+        import soundfile as sf
+
+        for item in items:
+            sf.write(item["out_wav"], np.zeros(24000, dtype=np.float32), 24000)
+        return [{"out_wav": item["out_wav"]} for item in items]
+
+    monkeypatch.setattr(own_voice, "measure_speech_manner", manner)
+    monkeypatch.setattr(ru_samples, "score_take", score)
+    monkeypatch.setattr(ru_samples, "_read_mono", lambda path, rate: np.full(rate, 0.1, dtype=np.float32))
+
+    def sample(lang: str) -> dict[str, Any]:
+        assert own_voice.russian_sample(folder, "S1", folder / "own_voice" / "S1.wav", takes=1, recognizer=None,
+                                        embedder=_Embedder(), run_worker=worker, source_lang=lang) is not None
+        return json.loads(meta_path.read_text(encoding="utf-8"))["sample"]
+
+    first = sample("EN")  # "EN" is English: the prompt's text gives its tempo, nothing extra goes to the scoring
+    assert texts == ["hello there my friend"] and calls == [{"en_manner": {"syllables_per_sec": 21.0}}]
+    assert first["source_lang"] == "en" and first["manner_similarity"] == 0.8
+    sample("en")
+    assert len(calls) == 1  # the same language: reused
+    japanese = sample(" JA ")  # another language: made again, no text (hence no tempo) for the prompt's manner
+    assert texts[1:] == [""] and calls[1:] == [{"en_manner": {"syllables_per_sec": 0.0}, "source_lang": "ja"}]
+    assert japanese["source_lang"] == "ja"
+    sample("ja")
+    assert len(calls) == 2
+    assert sample("en")["source_lang"] == "en" and len(calls) == 3  # and back
+    old = json.loads(meta_path.read_text(encoding="utf-8"))  # a sample made before the language was recorded: English
+    del old["sample"]["source_lang"]
+    meta_path.write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
+    sample("en")
+    assert len(calls) == 3

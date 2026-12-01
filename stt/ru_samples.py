@@ -6,7 +6,7 @@ an English clip. A blind listening test (19.11) preferred a cloning from a Russi
 said in the clip, in the person's voice. This module makes those samples:
 
     subs_env/bin/python -m stt.ru_samples <season>.references [--takes 6] [--only Name ...] [--force]
-                                        [--season-dir PATH]
+                                        [--season-dir PATH] [--source-lang ja]
 
 Per person: the Russian text is taken from the episode's ``subs.ru.json`` (rows over the clip's span, trimmed to about
 40 syllables, extended with the person's neighbouring rows when it is too short); X-Voice makes ``--takes`` takes in one
@@ -19,6 +19,15 @@ dynamics, tempo; ``MANNER_WEIGHT``), among those without an acoustic defect when
 the English clip and ``ru_samples.json`` lists them; ``references.json`` is not touched (``stt.run`` watches its time).
 A person without a usable take or Russian text is remembered in the index (``failed``) and skipped on later runs
 until ``--force`` / ``--only`` or a changed English clip (``clip``: episode, span, hash of the wav).
+A clip stitched from several episodes (``piece_sources`` of its reference) takes its text from each of them
+(``russian_text_for_ref``); its identity also lists the episodes translated so far (``text_episodes``), so the sample
+is made again when another of them gets its translation, and while some are not translated a missing text is not
+remembered as a failure. A best take outside the clean gates is still written, marked ``degraded`` with its
+``degraded_reasons`` in the index. ``--source-lang`` (``show.source_lang``) other than ``en`` leaves the tempo out
+of the manner comparison: the syllable rate of e.g. Japanese says nothing about the Russian one.
+With the season's voice bank beside the folder (``<Season>.voices.json``) the takes are compared with the person's clean
+centroid (``stt.ref_quality.clean_cloning_centroid`` over the person's prints, the voice the English clip was chosen
+for: ``centroid_sha1``), else with the English clip itself.
 The engine takes them with the setting ``voiceover.engines.f5.reference_language: "ru"``.
 X-Voice weights are CC-BY-NC: non-commercial use only.
 """
@@ -33,11 +42,11 @@ import re
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import numpy as np
 
-from stt.ref_quality import manner_similarity, measure_speech_manner
+from stt.ref_quality import clean_cloning_centroid, manner_similarity, measure_speech_manner
 from stt.runner import ENV_WORKERS, REPO_ROOT, load_json, run_worker as launch_worker
 from utils.atomic_io import write_text_atomic
 from voiceover.text import syllables
@@ -133,6 +142,89 @@ def russian_text(rows: list[dict[str, Any]], ref: dict[str, Any]) -> str:
     return cut_sentences(_clean(chosen))
 
 
+def ref_episodes(ref: Mapping[str, Any]) -> list[str]:
+    """The episodes a reference clip was cut from: its own, then those of its ``piece_sources``, each once."""
+    names = [ref.get("episode"), *(p.get("episode") for p in ref.get("piece_sources") or [] if isinstance(p, dict))]
+    return list(dict.fromkeys(str(n) for n in names if n))
+
+
+def russian_text_for_ref(season_dir: Path, ref: dict[str, Any],
+                         cache: dict[str, list[dict[str, Any]] | None] | None = None) -> str:
+    """Russian text of a reference clip from the season's ``<episode>/subs.ru.json`` files.
+
+    A plain clip is read from its own episode (``russian_text``). A clip stitched across episodes names where each
+    piece came from in ``piece_sources`` (``{"episode", "start", "end", "speaker"?}``): the person's rows over each
+    piece are taken from that piece's episode, in the order of the pieces; then it is cut to ``MAX_SYLLABLES``.
+    Under ``MIN_SYLLABLES`` the text of one episode is extended with the person's neighbouring rows there: the
+    clip's own episode when it is translated, else the first translated one of the pieces. The longer text stands
+    where that episode's pieces stood (after the others when the episode gave no piece), around its own pieces, or
+    around the middle of the person's rows when it has none (the clip's ``start`` / ``end`` may be another
+    episode's). Episodes not translated yet are left out; empty when nothing is found. ``cache`` keeps the loaded
+    files between calls."""
+    loaded = cache if cache is not None else {}
+
+    def rows_of(episode: Any) -> list[dict[str, Any]] | None:
+        name = str(episode or "")
+        if name not in loaded:
+            path = season_dir / name / "subs.ru.json"
+            loaded[name] = load_json(path) if name and path.is_file() else None
+        return loaded[name]
+
+    primary = str(ref.get("episode") or "")
+    sources = [p for p in ref.get("piece_sources") or [] if isinstance(p, dict) and p.get("episode")]
+    if not sources:
+        rows = rows_of(primary)
+        return russian_text(rows, ref) if rows else ""
+    chunks: list[tuple[str, str]] = []  # (episode, text) in the order of the pieces
+    seen: set[tuple[str, int]] = set()
+    timed = [p for p in sources if p.get("start") is not None and p.get("end") is not None]
+    for piece in sources:
+        episode, rows = str(piece["episode"]), rows_of(piece["episode"])
+        if not rows or piece.get("start") is None or piece.get("end") is None:
+            continue
+        own = person_rows(rows, {**ref, "speaker": piece.get("speaker") or ref.get("speaker")})
+        found = [r for r in _overlapping(own, [(float(piece["start"]), float(piece["end"]))])
+                 if (episode, id(r)) not in seen]
+        seen.update((episode, id(r)) for r in found)
+        if text := _clean(found):
+            chunks.append((episode, text))
+    if syllables(" ".join(text for _, text in chunks)) < MIN_SYLLABLES:
+        # too short: one translated episode gives its pieces again, extended with the person's neighbouring rows
+        target = primary if rows_of(primary) else next((str(p["episode"]) for p in sources if rows_of(p["episode"])), "")
+        rows = rows_of(target) if target else None
+        if rows:
+            mine = [p for p in timed if str(p["episode"]) == target]
+            speaker = next((p["speaker"] for p in mine if p.get("speaker")),
+                           ref.get("speaker") if target == primary else None)
+            local = {k: v for k, v in ref.items() if k not in ("pieces", "piece_sources", "speaker", "start", "end")}
+            local.update({"speaker": speaker} if speaker else {})
+            spans = [[float(p["start"]), float(p["end"])] for p in mine]
+            if not spans and (own := person_rows(rows, local)):  # no piece here: around the middle of the person's rows
+                middle = sorted(own, key=lambda r: r["start"])[len(own) // 2]
+                spans = [[middle["start"] / 1000, middle["end"] / 1000]]
+            extended = russian_text(rows, {**local, "pieces": spans}) if spans else ""
+            if extended:
+                first = {str(p["episode"]): i for i, p in reversed(list(enumerate(sources)))}  # episode -> first piece
+                place = next((i for i, c in enumerate(chunks) if c[0] == target),  # where its pieces stood, else
+                             sum(first[c[0]] < first[target] for c in chunks) if target in first else len(chunks))
+                chunks = chunks[:place] + [(target, extended)] + [c for c in chunks[place:] if c[0] != target]
+    return cut_sentences(" ".join(text for _, text in chunks))
+
+
+def degraded_reasons(take: Mapping[str, Any]) -> list[str]:
+    """Why a take is not a clean sample: ``"high_cer"`` (over ``MAX_CER``), ``"too_short"`` / ``"too_long"`` (outside
+    ``MIN_SPEECH_S``-``MAX_SPEECH_S``) and ``"audio:<flag>"`` per acoustic defect; empty for a clean take."""
+    reasons: list[str] = []
+    error, speech_s = take.get("cer"), take.get("speech_s")
+    if error is not None and float(error) > MAX_CER:
+        reasons.append("high_cer")
+    if speech_s is not None and float(speech_s) < MIN_SPEECH_S:
+        reasons.append("too_short")
+    if speech_s is not None and float(speech_s) > MAX_SPEECH_S:
+        reasons.append("too_long")
+    return reasons + [f"audio:{flag}" for flag in take.get("audio_flags") or []]
+
+
 def take_rank(take: dict[str, Any], manner_weight: float = MANNER_WEIGHT, use_manner: bool = True) -> float:
     """Rank of a take inside the gates: ``similarity + manner_weight * manner_similarity`` (only the similarity
     when ``use_manner`` is off or the take has no ``manner_similarity``)."""
@@ -209,16 +301,18 @@ def run_worker(items: list[dict[str, Any]], tmp: Path) -> list[dict[str, Any]]:
 
 
 def score_take(path: Path, text: str, recognizer: Any, embed: Any, reference_print: np.ndarray,
-               en_manner: dict[str, float] | None = None) -> dict[str, Any] | None:
+               en_manner: dict[str, float] | None = None, source_lang: str = "en") -> dict[str, Any] | None:
     """Trim, hear and compare one take; ``{"cer", "speech_s", "similarity", "audio" (24 kHz speech), "cut_s",
     "audio_flags", "manner"}`` (``audio_flags``: the acoustic defects worth avoiding found in the trimmed speech;
     ``manner``: ``stt.ref_quality.measure_speech_manner`` of it). With ``en_manner`` (the English clip's manner) also
-    ``manner_similarity`` (0..1)."""
+    ``manner_similarity`` (0..1); its tempo part assumes ``RU_TEMPO_RATIO``, measured on English clips, so for another
+    ``source_lang`` (any case, ``"EN"`` is English) the tempo is left out."""
     import librosa
 
     from voiceover.audio_quality import check_audio_quality
     from voiceover.speech_check import leading_extra
 
+    source_lang = normal_lang(source_lang)
     wav = _read_mono(path, RATE)
     if not np.isfinite(wav).all():  # a broken take (NaN from the model) is dropped, not trimmed
         return None
@@ -236,28 +330,94 @@ def score_take(path: Path, text: str, recognizer: Any, embed: Any, reference_pri
     speech16 = librosa.resample(speech, orig_sr=RATE, target_sr=16_000)
     vector = embed.batch(_windows(speech16)).mean(axis=0)
     manner = measure_speech_manner(speech16, 16_000, text)
+    tempo_ratio = RU_TEMPO_RATIO if source_lang == "en" else None
     return {"cer": round(error, 4), "speech_s": round(len(speech) / RATE, 2), "cut_s": round(cut, 2),
             "similarity": round(float(vector @ reference_print / np.linalg.norm(vector)), 4), "audio": speech,
             "audio_flags": check_audio_quality(speech, RATE).retry_flags, "manner": manner,
-            **({"manner_similarity": manner_similarity(en_manner, manner, RU_TEMPO_RATIO)}
+            **({"manner_similarity": manner_similarity(en_manner, manner, tempo_ratio)}
                if en_manner is not None else {})}
 
 
-def clip_id(wav: Path, ref: dict[str, Any]) -> dict[str, Any]:
-    """Identity of an English clip: its episode and span plus a hash of the wav (voice_bank may replace it in place)."""
+def normal_lang(source_lang: str | None) -> str:
+    """A source language as the code compares it: lower case, no spaces, ``"en"`` when not given."""
+    return (source_lang or "en").strip().lower() or "en"
+
+
+def translated_episodes(season_dir: Path, ref: Mapping[str, Any]) -> list[str]:
+    """The episodes of a reference clip (``ref_episodes``) that have a ``subs.ru.json`` in the season, sorted."""
+    return sorted(name for name in ref_episodes(ref) if (season_dir / name / "subs.ru.json").is_file())
+
+
+def clip_id(wav: Path, ref: dict[str, Any], source_lang: str = "en", season_dir: Path | None = None) -> dict[str, Any]:
+    """Identity of an English clip: its episode and span plus a hash of the wav (voice_bank may replace it in place).
+    Also the person's clean centroid (``centroid_sha1`` of the reference, when it has one) and a non-English
+    ``source_lang``: a sample made for another centroid or scored as English speech is stale. For a clip stitched
+    across episodes (``piece_sources``) with ``season_dir`` also ``text_episodes``, its episodes translated so far: the
+    sample's text grows when another one is translated. Without them the identity is the same as before."""
     digest = hashlib.sha256(wav.read_bytes()).hexdigest()[:12] if wav.is_file() else ""
-    return {"episode": ref.get("episode"), "start": ref.get("start"), "end": ref.get("end"), "sha": digest}
+    source_lang = normal_lang(source_lang)
+    return {"episode": ref.get("episode"), "start": ref.get("start"), "end": ref.get("end"), "sha": digest,
+            **({"centroid_sha1": ref["centroid_sha1"]} if ref.get("centroid_sha1") else {}),
+            **({"source_lang": source_lang} if source_lang != "en" else {}),
+            **({"text_episodes": translated_episodes(season_dir, ref)}
+               if season_dir is not None and ref.get("piece_sources") else {})}
+
+
+def season_bank(references: Path) -> Any:
+    """The season's voice bank beside its references folder (``<Season>.voices.json`` next to
+    ``<Season>.references``), None when the folder is named otherwise or the bank is missing or unreadable."""
+    from stt.voice_bank import VoiceBank
+
+    if not references.name.endswith(".references"):
+        return None
+    path = references.parent / f"{references.name.removesuffix('.references')}.voices.json"
+    if not path.is_file():
+        return None
+    try:
+        return VoiceBank.load(path)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        log.warning("%s: not read (%s): the takes are compared with the English clips", path.name, error)
+        return None
+
+
+def bank_centroid(bank: Any, ref: Mapping[str, Any], model: str = SIMILARITY_MODEL) -> np.ndarray | None:
+    """The clean cloning centroid of a reference's person from the bank's prints of ``model``'s space (as
+    ``stt.voice_bank.export_references`` makes it: weights by speech, one scene per episode); None without a bank
+    or such prints."""
+    from stt.voice_bank import print_model
+
+    if bank is None:
+        return None
+    try:
+        key = str(ref.get("name") or ref.get("identity") or "")
+        mine = [p for p in bank.person_entries(ref.get("person_id"), key)
+                if print_model(p) == model and p.get("embedding")]
+        if not mine:
+            return None
+        centroid, _ = clean_cloning_centroid(
+            [np.asarray(p["embedding"], dtype=np.float64) for p in mine],
+            weights=[max(1.0, float(p.get("speech_s") or 0.0)) for p in mine],
+            scenes=[str(p.get("episode") or "") for p in mine])
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        log.warning("%s: no centroid from the voice bank (%s)", ref.get("name") or ref.get("wav"), error)
+        return None
+    centroid = np.asarray(centroid, dtype=np.float64)
+    norm = float(np.linalg.norm(centroid))
+    return centroid / norm if np.isfinite(centroid).all() and norm > 0 else None
 
 
 def make_samples(references: Path, takes: int = 6, only: list[str] | None = None, force: bool = False,
-                 device: str = "cuda", season_dir: Path | None = None) -> dict[str, Any]:
+                 device: str = "cuda", season_dir: Path | None = None, source_lang: str = "en") -> dict[str, Any]:
     """Make the Russian samples of the references folder; return (and write) the ``ru_samples.json`` content.
 
     ``season_dir`` holds the episode folders with ``subs.ru.json`` (default: the parent of ``references``); the
-    outputs always go next to ``references``."""
+    outputs always go next to ``references``. ``source_lang`` is the language of the clips (``show.source_lang``,
+    any case). The takes are compared with the person's clean centroid from the season's voice bank when it is there
+    (``season_bank``, ``bank_centroid``), else with the English clip."""
     import librosa
     import soundfile as sf
 
+    source_lang = normal_lang(source_lang)
     season = (season_dir or references.resolve().parent)
     refs = load_json(references / "references.json")
     index_path = references / INDEX
@@ -277,6 +437,8 @@ def make_samples(references: Path, takes: int = 6, only: list[str] | None = None
 
     todo: list[tuple[dict[str, Any], str, str, dict[str, Any]]] = []  # (reference, stem, text, clip id)
     person: dict[str, str] = {}  # stem -> the clip's permanent person id (stt.voice_bank), when it has one
+    subs_cache: dict[str, list[dict[str, Any]] | None] = {}  # episode -> its subs.ru.json rows
+    lang: dict[str, Any] = {} if source_lang == "en" else {"source_lang": source_lang}
     for ref in refs:
         stem = Path(ref["wav"]).stem
         if ref.get("person_id"):
@@ -284,7 +446,7 @@ def make_samples(references: Path, takes: int = 6, only: list[str] | None = None
         if wanted and not wanted & {str(ref.get("name") or "").lower(), stem.lower(),
                                     str(ref.get("person_id") or "").lower(), str(ref.get("identity") or "").lower()}:
             continue
-        clip = clip_id(references / ref["wav"], ref)
+        clip = clip_id(references / ref["wav"], ref, source_lang, season)  # a stitched clip: + translated episodes
         entry = index.get(stem) or {}
         explicit = force or bool(wanted)
         sample = references / f"{stem}.ru.wav"
@@ -297,15 +459,19 @@ def make_samples(references: Path, takes: int = 6, only: list[str] | None = None
                 continue
         if sample.exists() and not explicit:
             log.info("%s: the English clip changed, the sample is made again", stem)
-        if not (season / str(ref.get("episode", ""))).is_dir():
+        here = [name for name in ref_episodes(ref) if (season / name).is_dir()]  # a stitched clip has several
+        if not here:
             fail(stem, clip, "clip from another season")
             continue
-        subs = season / str(ref.get("episode", "")) / "subs.ru.json"
-        if not subs.exists():
-            log.warning("%s: no %s, skipped", stem, subs)
+        if not any((season / name / "subs.ru.json").exists() for name in here):
+            log.warning("%s: no %s, skipped", stem, season / here[0] / "subs.ru.json")
             continue
-        text = russian_text(load_json(subs), ref)
+        text = russian_text_for_ref(season, ref, subs_cache)
         if not text:
+            waiting = [name for name in here if not (season / name / "subs.ru.json").is_file()]
+            if ref.get("piece_sources") and waiting:  # the text may come with the translation of the other episodes
+                log.warning("%s: no Russian rows yet, %s not translated: skipped until then", stem, ", ".join(waiting))
+                continue
             fail(stem, clip, f"no Russian rows over the clip {ref['start']:.1f}-{ref['end']:.1f} s")
             continue
         todo.append((ref, stem, text, clip))
@@ -328,15 +494,20 @@ def make_samples(references: Path, takes: int = 6, only: list[str] | None = None
         from voiceover.speech_check import Recognizer
 
         recognizer, embed = Recognizer(device), make_embedder(SIMILARITY_MODEL, device)
+        bank = season_bank(references.resolve())  # read once; None: the English clip is the voice to compare with
         for ref, stem, text, clip in todo:
             english, _ = librosa.effects.trim(_read_mono(references / ref["wav"], 16_000), top_db=40)
-            reference_print = embed.batch(_windows(english)).mean(axis=0)
-            reference_print = reference_print / np.linalg.norm(reference_print)
-            en_manner = measure_speech_manner(english, 16_000, str(ref.get("text") or ""))
+            reference_print = bank_centroid(bank, ref)  # the voice the English clip itself was chosen for
+            if reference_print is None:
+                reference_print = embed.batch(_windows(english)).mean(axis=0)
+                reference_print = reference_print / np.linalg.norm(reference_print)
+            # the syllable count is English: another language gets no text, hence no tempo
+            en_manner = measure_speech_manner(english, 16_000, str(ref.get("text") or "") if source_lang == "en" else "")
             scored: list[dict[str, Any]] = []
             for seed in range(takes):
                 path = tmp / f"{stem}_{seed}.wav"
-                if path.exists() and (one := score_take(path, text, recognizer, embed, reference_print, en_manner)):
+                if path.exists() and (one := score_take(path, text, recognizer, embed, reference_print, en_manner,
+                                                           **lang)):
                     scored.append({"take": seed, **one})
             best = select_take(scored)
             if best is None:
@@ -345,6 +516,7 @@ def make_samples(references: Path, takes: int = 6, only: list[str] | None = None
                 fail(stem, clip, "no usable take")
                 save()
                 continue
+            weak = degraded_reasons(best)
             sf.write(str(references / f"{stem}.ru.wav"), finish(best.pop("audio")), RATE, subtype="PCM_16")
             write_text_atomic(references / f"{stem}.ru.txt", text + "\n")
             index[stem] = {"text": text, "take": best["take"], "cer": best["cer"], "similarity": best["similarity"],
@@ -353,7 +525,10 @@ def make_samples(references: Path, takes: int = 6, only: list[str] | None = None
                            "made_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                            **({"manner_similarity": best["manner_similarity"]}
                               if best.get("manner_similarity") is not None else {}),
-                           **({"audio_flags": best["audio_flags"]} if best.get("audio_flags") else {})}
+                           **({"audio_flags": best["audio_flags"]} if best.get("audio_flags") else {}),
+                           **({"degraded": True, "degraded_reasons": weak} if weak else {})}
+            if weak:
+                log.warning("%s: no clean take, a degraded one is kept (%s)", stem, ", ".join(weak))
             made += 1
             log.info("%s: take %d, CER %.1f%%, similarity %.3f, %.1f s: %s", stem, best["take"], 100 * best["cer"],
                      best["similarity"], best["speech_s"], text)
@@ -372,10 +547,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--force", action="store_true", help="make samples that exist again")
     parser.add_argument("--season-dir", type=Path, help="folder of the episode folders with subs.ru.json "
                         "(default: the parent of the references folder)")
+    parser.add_argument("--source-lang", default="en", type=normal_lang,
+                        help="language of the original speech (show.source_lang; any case)")
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    make_samples(args.references, args.takes, args.only, args.force, args.device, args.season_dir)
+    make_samples(args.references, args.takes, args.only, args.force, args.device, args.season_dir, args.source_lang)
     return 0
 
 

@@ -351,3 +351,388 @@ def test_only_matches_a_person_id_and_the_index_keeps_it(tmp_path: Path) -> None
             assert str(error) == "made"
         else:
             raise AssertionError("--only P004 did not pick the clip")
+
+
+# --- clips stitched across episodes, degraded takes, the source language ---
+
+def test_text_of_a_stitched_clip_comes_from_the_episodes_of_its_pieces(tmp_path: Path) -> None:
+    for name, rows in {
+        "E01": [_named(0, 4, "Первая реплика из первой серии.", "S1", "Amy", "P1"),
+                _named(0, 4, "Чужая реплика.", "S2", "Bob", "P2"),
+                _named(50, 54, "Ещё одна её реплика в первой серии.", "S1", "Amy", "P1")],
+        "E02": [_named(10, 14, "А это уже вторая серия.", "S7", "Amy", "P1"),
+                _named(10, 14, "Тут говорит другой человек.", "S1", "Bob", "P2")],
+    }.items():
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "subs.ru.json").write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    ref = {"name": "Amy", "person_id": "P1", "speaker": "S1", "episode": "E01", "start": 0.0, "end": 4.0,
+           "piece_sources": [{"episode": "E02", "speaker": "S7", "start": 10.0, "end": 14.0},
+                             {"episode": "E01", "start": 0.0, "end": 4.0},
+                             {"episode": "E09", "start": 0.0, "end": 4.0}]}  # E09 is not translated: left out
+    assert ru_samples.russian_text_for_ref(tmp_path, ref) == "А это уже вторая серия. Первая реплика из первой серии."
+    assert ru_samples.ref_episodes(ref) == ["E01", "E02", "E09"]
+    plain = {k: v for k, v in ref.items() if k != "piece_sources"}  # a plain clip: exactly russian_text
+    assert ru_samples.russian_text_for_ref(tmp_path, plain) == \
+        ru_samples.russian_text(json.loads((tmp_path / "E01" / "subs.ru.json").read_text(encoding="utf-8")), plain)
+    # too short over the pieces: extended with the person's rows of the clip's own episode. It gave no piece, so
+    # its rows are taken around the middle of the person's lines there (the clip's start / end are not trusted)
+    short = {**ref, "piece_sources": [{"episode": "E02", "speaker": "S7", "start": 10.0, "end": 10.5}]}
+    (tmp_path / "E02" / "subs.ru.json").write_text(json.dumps(
+        [_named(10, 14, "Да.", "S7", "Amy", "P1")], ensure_ascii=False), encoding="utf-8")
+    text = ru_samples.russian_text_for_ref(tmp_path, short)
+    assert text == "Да. Ещё одна её реплика в первой серии." and "Чужая" not in text
+    assert ru_samples.russian_text_for_ref(tmp_path, {**ref, "episode": "E09", "piece_sources": []}) == ""
+
+
+def test_a_stitched_clip_is_of_this_season_when_any_of_its_episodes_is(tmp_path: Path) -> None:
+    from unittest import mock
+
+    refs, season = _season(tmp_path)
+    ref = {"name": "Amy", "wav": "Amy.wav", "episode": "S51E01", "start": 0.0, "end": 6.0,
+           "piece_sources": [{"episode": "E01", "start": 0.0, "end": 6.0}]}
+    (refs / "references.json").write_text(json.dumps([ref]), encoding="utf-8")
+    with mock.patch.object(ru_samples, "run_worker", side_effect=RuntimeError("reached the worker")) as worker:
+        try:
+            ru_samples.make_samples(refs, season_dir=season)
+        except RuntimeError:
+            pass
+    assert worker.call_args.args[0][0]["text"] == "Это достаточно длинная русская реплика."
+    assert not (refs / "ru_samples.json").exists()  # not remembered as a clip from another season
+    (season / "E01" / "subs.ru.json").unlink()  # not translated yet: skipped, nothing remembered
+    with mock.patch.object(ru_samples, "run_worker", side_effect=AssertionError("must not run")):
+        ru_samples.make_samples(refs, season_dir=season)
+    assert not (refs / "ru_samples.json").exists()
+
+
+def test_clip_id_follows_the_clean_centroid_and_a_non_english_source(tmp_path: Path) -> None:
+    wav = tmp_path / "Amy.wav"
+    wav.write_bytes(b"english")
+    ref = {"episode": "E01", "start": 1.0, "end": 6.0}
+    plain = ru_samples.clip_id(wav, ref)
+    assert set(plain) == {"episode", "start", "end", "sha"}  # as before: old index entries stay current
+    assert ru_samples.clip_id(wav, {**ref, "centroid_sha1": None}) == plain
+    assert ru_samples.clip_id(wav, ref, "en") == plain
+    assert ru_samples.clip_id(wav, {**ref, "centroid_sha1": "abc123"}) == {**plain, "centroid_sha1": "abc123"}
+    assert ru_samples.clip_id(wav, ref, "ja") == {**plain, "source_lang": "ja"}
+
+
+def test_score_take_leaves_the_tempo_out_for_a_non_english_source(tmp_path: Path) -> None:
+    import soundfile as sf
+    from unittest import mock
+
+    from stt.ref_quality import measure_speech_manner
+
+    rate = ru_samples.RATE
+    embed = type("Embed", (), {"batch": staticmethod(lambda windows: np.ones((len(windows), 4)))})()
+    recognizer = lambda audio, rate: ("привет", [("привет", 0.1, 0.6)])  # noqa: E731
+    sf.write(str(tmp_path / "take.wav"), np.concatenate([_voiced(4.0, 132.0, rate), np.zeros(rate, np.float32)]), rate)
+    english = {**measure_speech_manner(_voiced(4.0, 130.0, 16_000), 16_000), "syllables_per_sec": 9.0}
+    ratios: list[float | None] = []
+    real = ru_samples.manner_similarity
+
+    def spy(ref: dict[str, Any], cand: dict[str, Any], tempo_ratio: float | None = 1.0) -> float:
+        ratios.append(tempo_ratio)
+        return real(ref, cand, tempo_ratio)
+
+    with mock.patch.object(ru_samples, "manner_similarity", side_effect=spy):
+        args = (tmp_path / "take.wav", "Привет", recognizer, embed, np.ones(4) / 2, english)
+        as_english = ru_samples.score_take(*args)
+        as_japanese = ru_samples.score_take(*args, source_lang="ja")
+    assert ratios == [ru_samples.RU_TEMPO_RATIO, None]
+    assert as_english is not None and as_japanese is not None
+    # 9 syllables a second in the clip against one word in 4 s: a tempo mismatch only when the clip is English
+    assert as_japanese["manner_similarity"] > as_english["manner_similarity"]
+
+
+def test_degraded_reasons_name_what_is_wrong_with_a_take() -> None:
+    assert ru_samples.degraded_reasons(_take(0.01, 5.0, 0.6)) == []
+    assert ru_samples.degraded_reasons(_take(0.2, 5.0, 0.6)) == ["high_cer"]
+    assert ru_samples.degraded_reasons(_take(0.01, 2.0, 0.6)) == ["too_short"]
+    assert ru_samples.degraded_reasons({**_take(0.01, 20.0, 0.6), "audio_flags": ["click", "tail_noise"]}) == \
+        ["too_long", "audio:click", "audio:tail_noise"]
+
+
+def test_make_samples_marks_a_fallback_take_as_degraded(tmp_path: Path) -> None:
+    from unittest import mock
+
+    import soundfile as sf
+
+    def made(take: dict[str, Any], **extra: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        folder = tmp_path / str(len(list(tmp_path.iterdir())))
+        folder.mkdir()
+        refs, season = _season(folder)
+        seen: dict[str, Any] = {}
+
+        def worker(items: list[dict[str, Any]], tmp: Path) -> list[dict[str, Any]]:
+            for item in items:
+                sf.write(item["out_wav"], np.zeros(24000, dtype=np.float32), 24000)
+            return [{"out_wav": item["out_wav"]} for item in items]
+
+        def score(path: Path, text: str, recognizer: Any, embed: Any, reference_print: np.ndarray,
+                  en_manner: dict[str, float] | None = None, **options: Any) -> dict[str, Any]:
+            seen.update(options)
+            return {"similarity": 0.6, "cut_s": 0.0, "audio": np.full(24000, 0.1, dtype=np.float32), **take}
+
+        embed = type("Embed", (), {"batch": staticmethod(lambda windows: np.ones((len(windows), 4)))})()
+        with mock.patch.object(ru_samples, "run_worker", side_effect=worker), \
+                mock.patch.object(ru_samples, "score_take", side_effect=score), \
+                mock.patch.object(ru_samples, "_read_mono", side_effect=lambda p, rate: np.full(rate, 0.1, np.float32)), \
+                mock.patch("voiceover.speech_check.Recognizer"), \
+                mock.patch("stt.refine_speakers.make_embedder", return_value=embed):
+            index = ru_samples.make_samples(refs, takes=1, season_dir=season, **extra)
+        assert (refs / "Amy.ru.wav").is_file()  # a degraded take is still the person's sample
+        assert json.loads((refs / "ru_samples.json").read_text(encoding="utf-8")) == index
+        return index["Amy"], seen
+
+    clean, options = made({"cer": 0.01, "speech_s": 5.0, "audio_flags": []})
+    assert "degraded" not in clean and "source_lang" not in clean["clip"] and options == {}
+    errors, _ = made({"cer": 0.4, "speech_s": 5.0})
+    assert errors["degraded"] is True and errors["degraded_reasons"] == ["high_cer"]
+    noisy, options = made({"cer": 0.01, "speech_s": 5.0, "audio_flags": ["tail_noise"]}, source_lang="ja")
+    assert noisy["degraded"] is True and noisy["degraded_reasons"] == ["audio:tail_noise"]
+    assert noisy["clip"]["source_lang"] == "ja" and options == {"source_lang": "ja"}
+
+
+def test_the_source_language_reaches_the_samples_only_when_it_is_not_english(tmp_path: Path) -> None:
+    from unittest import mock
+
+    from stt.shows import ShowProfile
+
+    (tmp_path / "xvoice_env" / "bin").mkdir(parents=True)
+    (tmp_path / "xvoice_env" / "bin" / "python").write_text("")
+
+    def argv(profile: ShowProfile | None) -> list[str]:
+        episode = _episode(tmp_path)
+        episode.config = {"voiceover": {"engines": {"f5": {"reference_language": "ru"}}}}
+        if profile is not None:
+            episode.profile = profile
+        episode.out = tmp_path / "ep"
+        episode.out.mkdir(exist_ok=True)
+        (episode.out / "speakers.json").write_text("[]", encoding="utf-8")
+        with mock.patch("stt.run.REPO_ROOT", tmp_path), mock.patch.object(Episode, "_module") as module:
+            episode._speaker_voices()
+        return list(module.call_args.args[2])
+
+    references = str(_episode(tmp_path).references)
+    assert argv(None) == [references]  # the default profile is English: the bare call, as before
+    assert argv(ShowProfile(source_lang="en")) == [references]
+    assert argv(ShowProfile(source_lang="ja")) == [references, "--source-lang", "ja"]
+
+
+def test_own_voices_get_the_source_language_only_when_it_is_not_english(tmp_path: Path) -> None:
+    from unittest import mock
+
+    from stt.shows import ShowProfile
+
+    def options(lang: str) -> dict[str, Any]:
+        episode = _episode(tmp_path)
+        episode.config = {"voiceover": {"engines": {"f5": {"own_voice": {"enabled": True}}}}}
+        episode.profile = ShowProfile(source_lang=lang)
+        episode.out = tmp_path / "ep"
+        with mock.patch("stt.own_voice.build_voices", return_value={}) as build:
+            assert episode._own_voice_mapping({"S1": "male"}) == {}
+        return {k: v for k, v in build.call_args.kwargs.items() if k != "reasons"}
+
+    assert options("en") == {} and options("ja") == {"source_lang": "ja"}
+    assert options("EN") == {} and options(" JA ") == {"source_lang": "ja"}  # a profile built by hand, any case
+
+
+# --- review fixes: partly translated stitched clips, the clean centroid of the season's bank, the language's case ---
+
+class _Pipeline:
+    """``make_samples`` with X-Voice, the recognizer and the embedder faked; keeps what the scoring was given."""
+
+    def __init__(self) -> None:
+        self.texts: list[str] = []  # the text of every X-Voice run
+        self.prints: list[np.ndarray] = []  # the voice every take was compared with
+        self.options: list[dict[str, Any]] = []
+
+    def run(self, refs: Path, season: Path, **extra: Any) -> dict[str, Any]:
+        from unittest import mock
+
+        import soundfile as sf
+
+        def worker(items: list[dict[str, Any]], tmp: Path) -> list[dict[str, Any]]:
+            self.texts.extend(item["text"] for item in items)
+            for item in items:
+                sf.write(item["out_wav"], np.zeros(24000, dtype=np.float32), 24000)
+            return [{"out_wav": item["out_wav"]} for item in items]
+
+        def score(path: Path, text: str, recognizer: Any, embed: Any, reference_print: np.ndarray,
+                  en_manner: dict[str, float] | None = None, **options: Any) -> dict[str, Any]:
+            self.prints.append(np.asarray(reference_print, dtype=np.float64))
+            self.options.append(options)
+            return {"cer": 0.01, "speech_s": 5.0, "similarity": 0.6, "cut_s": 0.0, "audio_flags": [],
+                    "audio": np.full(24000, 0.1, dtype=np.float32)}
+
+        embed = type("Embed", (), {"batch": staticmethod(lambda windows: np.ones((len(windows), 4)))})()
+        with mock.patch.object(ru_samples, "run_worker", side_effect=worker), \
+                mock.patch.object(ru_samples, "score_take", side_effect=score), \
+                mock.patch.object(ru_samples, "_read_mono", side_effect=lambda p, rate: np.full(rate, 0.1, np.float32)), \
+                mock.patch("voiceover.speech_check.Recognizer"), \
+                mock.patch("stt.refine_speakers.make_embedder", return_value=embed):
+            return ru_samples.make_samples(refs, takes=1, season_dir=season, **extra)
+
+
+def _stitched_season(tmp_path: Path, first: list[dict[str, Any]]) -> tuple[Path, Path]:
+    """A season whose only clip is stitched from E01 (translated: ``first``) and E02 (a folder without a translation)."""
+    refs, season = _season(tmp_path)
+    (season / "E01" / "subs.ru.json").write_text(json.dumps(first, ensure_ascii=False), encoding="utf-8")
+    (season / "E02").mkdir()
+    ref = {"name": "Amy", "person_id": "P1", "wav": "Amy.wav", "episode": "E01", "start": 0.0, "end": 6.0,
+           "piece_sources": [{"episode": "E01", "speaker": "S1", "start": 0.0, "end": 6.0},
+                             {"episode": "E02", "speaker": "S4", "start": 10.0, "end": 14.0}]}
+    (refs / "references.json").write_text(json.dumps([ref]), encoding="utf-8")
+    return refs, season
+
+
+def _translate_second(season: Path) -> None:
+    (season / "E02" / "subs.ru.json").write_text(json.dumps(
+        [_named(10, 14, "А это её реплика из второй серии.", "S4", "Amy", "P1")], ensure_ascii=False), encoding="utf-8")
+
+
+def test_a_stitched_clip_without_text_waits_for_the_other_episodes_translation(tmp_path: Path) -> None:
+    # E01 is translated but has none of Amy's rows; E02 is not translated yet
+    refs, season = _stitched_season(tmp_path, [_named(0, 6, "Реплика совсем другого человека.", "S1", "Bob", "P2")])
+    pipeline = _Pipeline()
+    pipeline.run(refs, season)
+    assert pipeline.texts == [] and not (refs / "ru_samples.json").exists()  # skipped, not remembered as failed
+    _translate_second(season)
+    index = pipeline.run(refs, season)
+    assert pipeline.texts == ["А это её реплика из второй серии."] and (refs / "Amy.ru.wav").is_file()
+    assert "failed" not in index["Amy"] and index["Amy"]["clip"]["text_episodes"] == ["E01", "E02"]
+    # every episode translated and still no text: now it is a failure worth remembering
+    for name in ("E01", "E02"):
+        (season / name / "subs.ru.json").write_text("[]", encoding="utf-8")
+    (refs / "Amy.wav").write_bytes(b"another clip")
+    assert "no Russian rows" in pipeline.run(refs, season)["Amy"]["failed"]
+
+
+def test_a_stitched_clips_sample_is_made_again_when_another_episode_is_translated(tmp_path: Path) -> None:
+    refs, season = _stitched_season(tmp_path, [_named(0, 6, "Это достаточно длинная русская реплика.", "S1", "Amy", "P1")])
+    pipeline = _Pipeline()
+    index = pipeline.run(refs, season)
+    assert pipeline.texts == ["Это достаточно длинная русская реплика."]
+    assert index["Amy"]["clip"]["text_episodes"] == ["E01"]
+    pipeline.run(refs, season)
+    assert len(pipeline.texts) == 1  # nothing new: kept
+    _translate_second(season)
+    index = pipeline.run(refs, season)
+    assert pipeline.texts[1:] == ["Это достаточно длинная русская реплика. А это её реплика из второй серии."]
+    assert index["Amy"]["text"] == pipeline.texts[-1] and index["Amy"]["clip"]["text_episodes"] == ["E01", "E02"]
+    pipeline.run(refs, season)
+    assert len(pipeline.texts) == 2
+    # a plain clip's identity does not change: no "text_episodes", with or without the season folder
+    plain = {"episode": "E01", "start": 0.0, "end": 6.0}
+    assert ru_samples.clip_id(refs / "Amy.wav", plain, "en", season) == ru_samples.clip_id(refs / "Amy.wav", plain)
+    assert ru_samples.translated_episodes(season, {"episode": "E01", "piece_sources": [{"episode": "E02"},
+                                                                                       {"episode": "E07"}]}) == ["E01", "E02"]
+
+
+def test_a_short_stitched_text_is_extended_in_place_and_without_a_translated_own_episode(tmp_path: Path) -> None:
+    for name, rows in {
+        "E01": [_named(0, 2, "Да.", "S1", "Amy", "P1"), _named(3, 6, "Сразу после этого она говорит ещё.", "S1", "Amy", "P1"),
+                _named(3, 6, "Чужая реплика.", "S2", "Bob", "P2")],
+        "E02": [_named(10, 12, "Нет.", "S7", "Amy", "P1"), _named(13, 16, "И ещё немного слов во второй серии.", "S7", "Amy", "P1"),
+                _named(13, 16, "Здесь говорит Боб.", "S1", "Bob", "P2")],
+    }.items():
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "subs.ru.json").write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    ref = {"name": "Amy", "person_id": "P1", "speaker": "S1", "episode": "E01", "start": 0.0, "end": 2.0,
+           "piece_sources": [{"episode": "E01", "start": 0.0, "end": 2.0},
+                             {"episode": "E02", "speaker": "S7", "start": 10.0, "end": 12.0}]}
+    # "Да. Нет." is too short: the clip's own episode is extended where its piece stood, E02's piece stays after it
+    assert ru_samples.russian_text_for_ref(tmp_path, ref) == "Да. Сразу после этого она говорит ещё. Нет."
+    swapped = {**ref, "piece_sources": ref["piece_sources"][::-1]}
+    assert ru_samples.russian_text_for_ref(tmp_path, swapped) == "Нет. Да. Сразу после этого она говорит ещё."
+    # the clip's own episode is not translated: the first translated episode of the pieces is extended instead
+    # (its speaker id there is the piece's S7, not the clip's S1, who is Bob in E02)
+    away = {**ref, "episode": "E09", "start": 500.0, "end": 502.0,
+            "piece_sources": [{"episode": "E09", "start": 500.0, "end": 502.0},
+                              {"episode": "E02", "speaker": "S7", "start": 10.0, "end": 12.0}]}
+    text = ru_samples.russian_text_for_ref(tmp_path, away)
+    assert text == "Нет. И ещё немного слов во второй серии." and syllables(text) >= ru_samples.MIN_SYLLABLES
+    legacy = {k: v for k, v in away.items() if k != "person_id"}  # found by the name, never by the clip's S1
+    assert "Боб" not in ru_samples.russian_text_for_ref(tmp_path, legacy)
+
+
+def _bank(path: Path, prints: list[dict[str, Any]]) -> None:
+    from stt.voice_bank import SCHEMA
+
+    path.write_text(json.dumps({"schema": SCHEMA, "prints": prints, "conflicts": []}), encoding="utf-8")
+
+
+def test_takes_are_compared_with_the_clean_centroid_of_the_seasons_bank(tmp_path: Path) -> None:
+    def compared(prints: list[dict[str, Any]] | None, broken: bool = False) -> np.ndarray:
+        folder = tmp_path / str(len(list(tmp_path.iterdir())))
+        folder.mkdir()
+        refs, season = _season(folder)
+        if prints is not None:
+            _bank(folder / "S.voices.json", prints)
+        if broken:
+            (folder / "S.voices.json").write_text("{not json", encoding="utf-8")
+        pipeline = _Pipeline()
+        pipeline.run(refs, season)
+        assert len(pipeline.prints) == 1
+        return pipeline.prints[0]
+
+    def one(vector: list[float], episode: str, name: str = "Amy", model: str | None = "resnet293-ft") -> dict[str, Any]:
+        return {"name": name, "episode": episode, "speaker": "S1", "embedding": vector, "speech_s": 30.0,
+                **({"embedding_model": model} if model else {})}
+
+    clip = np.full(4, 0.5)  # the fake embedder: the English clip's own print
+    assert np.allclose(compared(None), clip)  # no bank beside the folder: the clip, as before
+    amy = [one([0.0, 3.0, 0.0, 0.0], "E01"), one([0.0, 2.0, 0.2, 0.0], "E02"), one([5.0, 0.0, 0.0, 0.0], "E01", "Bob")]
+    voice = compared(amy)
+    assert abs(np.linalg.norm(voice) - 1.0) < 1e-9 and voice[1] > 0.99 and voice[0] == 0.0  # Amy's prints, not Bob's
+    assert not np.allclose(voice, clip)
+    assert np.allclose(compared([one([0.0, 1.0, 0.0, 0.0], "E01", model=None)]), clip)  # pyannote prints: another space
+    assert np.allclose(compared([one([0.0, 1.0, 0.0, 0.0], "E01", "Bob")]), clip)  # nobody of this name
+    assert np.allclose(compared(None, broken=True), clip)  # an unreadable bank does not stop the samples
+    assert ru_samples.season_bank(tmp_path / "plain_folder") is None  # not a "<Season>.references" folder
+
+
+def test_the_source_language_is_compared_in_lower_case(tmp_path: Path) -> None:
+    from unittest import mock
+
+    wav = tmp_path / "Amy.wav"
+    wav.write_bytes(b"english")
+    ref = {"episode": "E01", "start": 1.0, "end": 6.0}
+    assert ru_samples.clip_id(wav, ref, "EN") == ru_samples.clip_id(wav, ref) == ru_samples.clip_id(wav, ref, " en ")
+    assert ru_samples.clip_id(wav, ref, "JA") == ru_samples.clip_id(wav, ref, "ja")
+    assert ru_samples.clip_id(wav, ref, " Ja ")["source_lang"] == "ja"
+    refs, season = _season(tmp_path)
+    english, japanese = _Pipeline(), _Pipeline()
+    index = english.run(refs, season, source_lang="EN")
+    assert english.options == [{}] and "source_lang" not in index["Amy"]["clip"]  # as the bare English call
+    english.run(refs, season, source_lang="en")
+    assert len(english.options) == 1  # the same language: the sample is current
+    index = japanese.run(refs, season, source_lang="JA")
+    assert japanese.options == [{"source_lang": "ja"}] and index["Amy"]["clip"]["source_lang"] == "ja"
+    japanese.run(refs, season, source_lang="ja")
+    assert len(japanese.options) == 1
+    with mock.patch.object(ru_samples, "make_samples") as make:
+        ru_samples.main([str(refs), "--source-lang", "JA"])
+        ru_samples.main([str(refs), "--source-lang", "EN"])
+    assert [call.args[-1] for call in make.call_args_list] == ["ja", "en"]
+
+
+def test_score_take_takes_the_language_in_any_case(tmp_path: Path) -> None:
+    import soundfile as sf
+    from unittest import mock
+
+    rate = ru_samples.RATE
+    embed = type("Embed", (), {"batch": staticmethod(lambda windows: np.ones((len(windows), 4)))})()
+    recognizer = lambda audio, rate: ("привет", [("привет", 0.1, 0.6)])  # noqa: E731
+    sf.write(str(tmp_path / "take.wav"), np.concatenate([_voiced(4.0, 132.0, rate), np.zeros(rate, np.float32)]), rate)
+    ratios: list[float | None] = []
+
+    def spy(ref: dict[str, Any], cand: dict[str, Any], tempo_ratio: float | None = 1.0) -> float:
+        ratios.append(tempo_ratio)
+        return 0.5
+
+    with mock.patch.object(ru_samples, "manner_similarity", side_effect=spy):
+        for lang in ("EN", " en ", "JA", "ja"):
+            assert ru_samples.score_take(tmp_path / "take.wav", "Привет", recognizer, embed, np.ones(4) / 2,
+                                         {"f0_median_hz": 130.0}, source_lang=lang) is not None
+    assert ratios == [ru_samples.RU_TEMPO_RATIO, ru_samples.RU_TEMPO_RATIO, None, None]
