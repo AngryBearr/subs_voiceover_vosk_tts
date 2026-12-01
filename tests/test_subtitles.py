@@ -565,3 +565,27 @@ def test_tribe_labels_name_nobody_only_with_the_guard() -> None:
     assert not names_person("KALO", names, cast) and not names_person("KALO TRIBE", names, cast)
     assert names_person("COACH", names, cast) and names_person("DR. JOE", names, cast) and names_person("BARRY", names, cast)
     assert not names_person("ALL", names, cast)
+
+
+def test_sidecar_ass_is_found_preserved_and_readable_by_srt_consumers(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt.subtitles_first import is_ass
+
+    monkeypatch.setattr(subs, "embedded_candidates", lambda media, **k: [])
+    videos, out = tmp_path / "videos", tmp_path / "out"
+    videos.mkdir()
+    media = videos / "Anime.S01E01.mkv"
+    media.write_bytes(b"")
+    events = [f"Dialogue: 0,0:00:{i:02d}.00,0:00:{i:02d}.80,Default,Light,0,0,0,,I think that you and we are in the game {i}"
+              for i in range(1, 23)]
+    events.append("Dialogue: 0,0:00:00.00,0:01:30.00,OP,,0,0,0,,la la la")
+    ass_text = ("[Script Info]\nTitle: Anime\n\n[Events]\n"
+                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                + "\n".join(events) + "\n")
+    (videos / "Anime.S01E01.ass").write_text(ass_text, encoding="utf-8")
+    found = subs.find_subtitles(media, out, {})
+    assert found is not None and found["origin"] == "sidecar" and found["kind"] == "labels" and found["cues"] == 22
+    saved = (out / subs.SOURCE_SRT).read_text(encoding="utf-8")
+    assert is_ass(saved)  # raw ASS kept for subtitles_first (styles and actors intact)
+    pieces = subs.read_pieces(out / subs.SOURCE_SRT)
+    assert len(pieces) == 22 and all(p.person == "LIGHT" for p in pieces)

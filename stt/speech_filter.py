@@ -58,12 +58,32 @@ def is_stock_hallucination(text: str) -> bool:
 
 
 def _overlap_duration(turns: list[Turn], starts: list[float], max_len: float, start: float, end: float) -> float:
+    """Seconds of ``[start, end]`` covered by at least one turn (``turns`` sorted by start, ``starts`` their starts).
+
+    The union, not the sum: two people talking at once count once, so the result never exceeds ``end - start``.
+    """
+    if end <= start:
+        return 0.0
     lo = bisect.bisect_left(starts, start - max_len)
     hi = bisect.bisect_right(starts, end)
     total = 0.0
-    for t in turns[lo:hi]:
-        if t.end > start and t.start < end:
-            total += min(end, t.end) - max(start, t.start)
+    span_start: float | None = None
+    span_end = 0.0
+    for t in turns[lo:hi]:  # sorted by start, so the clipped spans come sorted too
+        if t.end <= start or t.start >= end:
+            continue
+        s, e = max(start, t.start), min(end, t.end)
+        if e <= s:
+            continue
+        if span_start is None:
+            span_start, span_end = s, e
+        elif s <= span_end:
+            span_end = max(span_end, e)
+        else:
+            total += span_end - span_start
+            span_start, span_end = s, e
+    if span_start is not None:
+        total += span_end - span_start
     return total
 
 

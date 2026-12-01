@@ -109,7 +109,11 @@ def parse_cues(path: Path) -> list[tuple[float, float, list[str]]]:
 
 
 def parse_cue_text(text: str) -> list[tuple[float, float, list[str]]]:
-    """``parse_cues`` for text that is already in memory."""
+    """``parse_cues`` for text that is already in memory (SRT, WebVTT or native ASS / SSA)."""
+    from stt.subtitles_first import is_ass
+
+    if is_ass(text) or text.lstrip("\ufeff \n").startswith("WEBVTT"):
+        text = to_srt_text(text)
     cues: list[tuple[float, float, list[str]]] = []
     start: float | None = None
     end = 0.0
@@ -343,7 +347,7 @@ _KIND_RANK = {"labels": 2, "turns": 1, "plain": 0}
 _EPISODE_CODES = (re.compile(r"(?<![a-z0-9])s(\d{1,2})[\s._-]?e(\d{1,3})(?!\d)", re.I),
                   re.compile(r"(?<![a-z0-9])(\d{1,2})x(\d{2,3})(?!\d)", re.I))
 _TEXT_CODECS = {"subrip", "srt", "mov_text", "ass", "ssa", "webvtt"}
-_SIDECAR_SUFFIXES = {".srt", ".vtt"}
+_SIDECAR_SUFFIXES = {".srt", ".vtt", ".ass", ".ssa"}
 _SUBS_FOLDERS = {"subs", "sub", "subtitles"}
 _OUR_PRODUCTS = re.compile(r"(?<![a-z])ru(?![a-z])|translated|whisperx|_edit|_synced|^subs\.")
 _STREAM = re.compile(r"^\s*Stream #(\d+:\d+)(?:\[[^\]]*\])?(?:\((\w+)\))?[^:]*:\s*Subtitle:\s*(\w+)(.*)$")
@@ -382,9 +386,23 @@ def decode_subtitle(raw: bytes) -> str:
     return raw.decode("latin-1")
 
 
+def _srt_timestamp(seconds: float) -> str:
+    ms = max(0, int(round(seconds * 1000)))
+    return f"{ms // 3_600_000:02d}:{ms // 60_000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
+
+
 def to_srt_text(text: str) -> str:
-    """WebVTT with short times (mm:ss.mmm) as SRT-like text that ``parse_cue_text`` reads; SRT stays as it is."""
-    if not text.lstrip("﻿ \n").startswith("WEBVTT"):
+    """WebVTT with short times (mm:ss.mmm) or native ASS / SSA as SRT-like text that ``parse_cue_text`` reads;
+    SRT stays as it is."""
+    from stt.subtitles_first import is_ass, parse_subtitle_entries
+
+    if is_ass(text):
+        blocks = []
+        for n, entry in enumerate(parse_subtitle_entries(text), start=1):
+            body = f"{entry.actor}: {entry.text}" if entry.actor else entry.text
+            blocks.append(f"{n}\n{_srt_timestamp(entry.start)} --> {_srt_timestamp(entry.end)}\n{body}\n")
+        return "\n".join(blocks)
+    if not text.lstrip("\ufeff \n").startswith("WEBVTT"):
         return text
     return _VTT_SHORT.sub(lambda m: f"00:{m.group(1)}:{m.group(2)},{m.group(3)}{m.group(4)}00:{m.group(5)}:{m.group(6)},{m.group(7)}", text)
 
@@ -447,12 +465,16 @@ class Candidate:
 
 
 def _candidate(origin: str, where: str, text: str, lang: str = "en") -> Candidate | None:
-    """A usable subtitle text in ``lang`` (English by default), else None (not subtitles, Russian, other language)."""
-    text = to_srt_text(text)
-    if len(text) < 200 or "-->" not in text or not looks_language(text, lang):
+    """A usable subtitle text in ``lang`` (English by default), else None (not subtitles, Russian, other language).
+    Native ASS / SSA stays raw in ``Candidate.text`` so ``subtitles_first`` keeps styles and actor names."""
+    from stt.subtitles_first import is_ass
+
+    native_ass = is_ass(text)
+    srt_text = to_srt_text(text)
+    if len(srt_text) < 200 or "-->" not in srt_text or not looks_language(srt_text, lang):
         return None
-    info = describe_text(text)
-    return Candidate(origin, where, text, info) if info["cues"] >= 10 else None
+    info = describe_text(srt_text)
+    return Candidate(origin, where, text if native_ass else srt_text, info) if info["cues"] >= 10 else None
 
 
 def _best(found: Sequence[Candidate | None]) -> Candidate | None:
@@ -517,11 +539,14 @@ def embedded_candidates(media: Path, max_streams: int = 4, timeout_s: float = 90
         with tempfile.TemporaryDirectory(prefix="subs_embedded_") as tmp:
             command = [exe, "-v", "error", "-y", "-i", str(media)]
             for k, s in enumerate(streams):
-                command += ["-map", s["index"], "-c:s", "srt", str(Path(tmp) / f"{k}.srt")]
+                ext = "ass" if s["codec"] in ("ass", "ssa") else "srt"
+                codec = "copy" if s["codec"] == "ass" else "ass" if s["codec"] == "ssa" else "srt"
+                command += ["-map", s["index"], "-c:s", codec, str(Path(tmp) / f"{k}.{ext}")]
             subprocess.run(command, capture_output=True, timeout=timeout_s)
             found = []
             for k, s in enumerate(streams):
-                path = Path(tmp) / f"{k}.srt"
+                ext = "ass" if s["codec"] in ("ass", "ssa") else "srt"
+                path = Path(tmp) / f"{k}.{ext}"
                 if path.is_file():
                     found.append(_candidate("embedded", f"{media.name}#{s['index']}", decode_subtitle(path.read_bytes()),
                                             lang))

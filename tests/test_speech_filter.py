@@ -14,7 +14,7 @@ from stt.assemble import Cue, CueOptions, join_words, smooth_speakers
 from stt.diarize import Diarization, Turn
 from stt.line_gender import override as line_gender_override
 from stt.season_voices import GENDER_PENALTY, _gender_bias, _merge_bias
-from stt.speech_filter import filter_segments, is_stock_hallucination, snap_words_to_speech
+from stt.speech_filter import _overlap_duration, filter_segments, is_stock_hallucination, snap_words_to_speech
 from stt.subtitles import GENERIC_LABELS
 from stt.types import Segment, Word
 
@@ -264,3 +264,34 @@ def test_filter_segments_uses_reference_whisper_scores_for_aligned_survivor_runs
     )
     assert [s.text for s in kept] == ["Go grab it"]
     assert {d["text"]: d["reason"] for d in dropped} == {"la la": "music_singing", "Thank you.": "no_diar_low_conf"}
+
+
+def _overlap(turns: list[Turn], start: float, end: float) -> float:
+    ordered = sorted(turns, key=lambda t: t.start)
+    return _overlap_duration(ordered, [t.start for t in ordered], max(t.end - t.start for t in ordered), start, end)
+
+
+def test_overlap_duration_is_the_union_of_overlapping_turns() -> None:
+    turns = [Turn(0.0, 10.0, "S01"), Turn(2.0, 6.0, "S02"), Turn(8.0, 14.0, "S03"), Turn(20.0, 22.0, "S01")]
+    assert _overlap(turns, 0.0, 10.0) == pytest.approx(10.0)  # the sum would be 16
+    assert _overlap(turns, 1.0, 5.0) == pytest.approx(4.0)  # never more than end - start
+    assert _overlap(turns, 0.0, 30.0) == pytest.approx(16.0)  # 0..14 merged, plus the separate 20..22
+    assert _overlap(turns, 15.0, 19.0) == 0.0
+    assert _overlap([Turn(0.0, 5.0, "S01"), Turn(5.0, 9.0, "S02")], 0.0, 10.0) == pytest.approx(9.0)  # touching
+    assert _overlap([Turn(1.0, 2.0, "S01"), Turn(4.0, 5.0, "S02")], 0.0, 10.0) == pytest.approx(2.0)  # disjoint
+    assert _overlap(turns, 5.0, 5.0) == 0.0 and _overlap(turns, 8.0, 4.0) == 0.0  # empty or inverted query
+    assert _overlap([Turn(5.0, 3.0, "S01"), Turn(1.0, 4.0, "S02")], 0.0, 10.0) == pytest.approx(3.0)  # inverted turn
+
+
+def test_filter_segments_keeps_short_lines_of_overlapping_dialogue() -> None:
+    # three people talk over each other for 30 s: the summed turns (78 s in the window) made the scene look like
+    # singing (few words per "second of speech"); the union (26 s) gives the real density
+    diar = Diarization(turns=[Turn(0.0, 30.0, "S01"), Turn(0.0, 30.0, "S02"), Turn(0.0, 30.0, "S03")])
+    segs = [_seg(2.0 + 5.0 * i, 3.5 + 5.0 * i, "no wait stop it", [0.5] * 4) for i in range(5)]
+    kept, dropped = filter_segments(segs, diar, duration_s=600.0)
+    assert dropped == [] and len(kept) == 5
+
+    # real singing (one long vocal span, a couple of low-confidence words) is still dropped
+    song = Diarization(turns=[Turn(100.0, 130.0, "S11")])
+    kept, dropped = filter_segments([_seg(112.0, 113.0, "la la", [0.3, 0.3])], song, duration_s=600.0)
+    assert kept == [] and dropped[0]["reason"] == "music_singing" and dropped[0]["local_diar_s"] <= 30.0
