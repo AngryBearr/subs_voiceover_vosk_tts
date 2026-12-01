@@ -7,6 +7,8 @@ Japanese Whisper, or English ``fast`` mode):
    "ご視聴ありがとうございました", "それではまた") when they sit in silence, at the episode edges,
    or inside music/singing windows (high diarized vocal activity with almost no recognized words,
    typical of anime OP/ED without chapter markers), plus zero-diarization low-confidence ghosts.
+   With audio-tagger scores (``audio_tags``, see ``stt.acoustic.AudioTagger``) sung lines are confirmed by
+   the audio itself (``singing_only``) and speech over loud music is protected from the music rule.
 2. ``snap_words_to_speech`` tightens raw Whisper cross-attention word timestamps against
    diarization turns and (optionally) audio RMS energy: it repairs words stretched backwards across
    pauses, trims empty tails, and shifts premature leading words forward to the real speech onset so
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import bisect
 import re
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -45,6 +48,13 @@ _STOCK_PATTERNS = (
     re.compile(r"^\s*спасибо\s+за\s+просмотр", re.I),
     re.compile(r"^\s*подписывайтесь\s+на\s+канал", re.I),
 )
+# Audio-tagger thresholds (AudioSet probabilities of the 6-10 s clip around a segment).
+TAG_SPEECH_PROTECT = 0.25  # at least this much speech: never dropped as music (speech over music)
+TAG_SPEECH_ABSENT = 0.20  # at most this much speech: a sung line can be confirmed
+TAG_MUSIC_MIN = 0.45
+TAG_SINGING_MIN = 0.05
+MUSIC_CANDIDATE_WPS = 0.75  # recognized words per second of diarized voice below which a segment may be a song
+
 _STRIP_PUNCT = re.compile(r"[\s.!?,。、！？…「」『』\"'()\[\]—–\-]+")
 
 
@@ -87,6 +97,51 @@ def _overlap_duration(turns: list[Turn], starts: list[float], max_len: float, st
     return total
 
 
+def _local_density(segments: Sequence[Segment], turns: list[Turn], window_s: float,
+                   ) -> Callable[[Segment], tuple[float, float]]:
+    """Function giving ``(local_diar_s, wps)`` of a segment: seconds of diarized voice within ``window_s`` around it
+    and recognized words per such second (``turns`` sorted by start)."""
+    t_starts = [t.start for t in turns]
+    max_len = max((t.end - t.start for t in turns), default=0.0)
+    all_words = sorted((w for s in segments for w in s.words), key=lambda w: w.start)
+    w_starts = [w.start for w in all_words]
+    w_max_len = max((w.end - w.start for w in all_words), default=0.0)
+
+    def density(seg: Segment) -> tuple[float, float]:
+        w0, w1 = max(0.0, seg.start - window_s), seg.end + window_s
+        local_diar_s = _overlap_duration(turns, t_starts, max_len, w0, w1)
+        lo_w = bisect.bisect_left(w_starts, w0 - w_max_len)
+        hi_w = bisect.bisect_right(w_starts, w1)
+        local_words = sum(1 for k in range(lo_w, hi_w) if all_words[k].end > w0 and all_words[k].start < w1)
+        return local_diar_s, local_words / max(local_diar_s, 1.0)
+
+    return density
+
+
+def music_candidate_indices(
+    segments: Sequence[Segment],
+    diarization: Diarization,
+    *,
+    window_s: float = 15.0,
+    min_music_diar_s: float = 8.0,
+    max_candidate_wps: float = MUSIC_CANDIDATE_WPS,
+) -> list[int]:
+    """Positions in ``segments`` that may be singing: a long diarized vocal span with few recognized words.
+
+    These are the only segments worth sending to the audio tagger; ``filter_segments`` measures them the same way.
+    """
+    turns = sorted(diarization.turns, key=lambda t: t.start)
+    if not segments or not turns:
+        return []
+    density = _local_density(segments, turns, window_s)
+    found: list[int] = []
+    for idx, seg in enumerate(segments):
+        local_diar_s, wps = density(seg)
+        if local_diar_s >= min_music_diar_s and wps < max_candidate_wps:
+            found.append(idx)
+    return found
+
+
 def filter_segments(
     segments: list[Segment],
     diarization: Diarization,
@@ -94,6 +149,7 @@ def filter_segments(
     *,
     allow_music: bool = True,
     reference_segments: list[Segment] | None = None,
+    audio_tags: Mapping[int, Mapping[str, float]] | None = None,
     window_s: float = 15.0,
     min_music_diar_s: float = 8.0,
     max_music_wps: float = 0.45,
@@ -111,6 +167,12 @@ def filter_segments(
     When ``segments`` come from forced alignment (no per-word ASR scores), pass ``reference_segments``
     from Whisper so confidence is still measured accurately (allowing safe music/ghost filtering on
     Survivor/TAR ``accurate`` runs too).
+
+    ``audio_tags[i]`` holds the audio-tagger scores of ``segments[i]`` (``speech``, ``music``, ``singing``, ...).
+    A tagged segment with ``speech >= 0.25`` is never dropped as music (dialogue over a soundtrack); one without
+    speech but with music is dropped as ``singing_only`` even when the ASR was confident about the lyrics. Other
+    tagger classes (``radio_tv``, ``scream``, ``crowd``) never drop anything. Untagged segments keep the
+    ``music_singing`` heuristic unchanged.
     """
     turns = sorted(diarization.turns, key=lambda t: t.start)
     if not segments:
@@ -130,9 +192,7 @@ def filter_segments(
 
     t_starts = [t.start for t in turns]
     max_len = max((t.end - t.start for t in turns), default=0.0)
-    all_words = sorted((w for s in segments for w in s.words), key=lambda w: w.start)
-    w_starts = [w.start for w in all_words]
-    w_max_len = max((w.end - w.start for w in all_words), default=0.0)
+    density = _local_density(segments, turns, window_s)
 
     ref_words = sorted(
         (w for s in (reference_segments or ()) for w in s.words if w.score is not None),
@@ -143,17 +203,12 @@ def filter_segments(
 
     kept: list[Segment] = []
     dropped: list[dict[str, Any]] = []
-    for seg in segments:
+    for idx, seg in enumerate(segments):
         st, en = seg.start, seg.end
         seg_dur = max(en - st, 1e-3)
         ov = _overlap_duration(turns, t_starts, max_len, st, en)
         ov_ratio = ov / seg_dur
-        w0, w1 = max(0.0, st - window_s), en + window_s
-        local_diar_s = _overlap_duration(turns, t_starts, max_len, w0, w1)
-        lo_w = bisect.bisect_left(w_starts, w0 - w_max_len)
-        hi_w = bisect.bisect_right(w_starts, w1)
-        local_words = sum(1 for k in range(lo_w, hi_w) if all_words[k].end > w0 and all_words[k].start < w1)
-        wps = local_words / max(local_diar_s, 1.0)
+        local_diar_s, wps = density(seg)
         scores = [w.score for w in seg.words if w.score is not None]
         if not scores and ref_words:
             lo_r = bisect.bisect_left(ref_starts, st - ref_max_len)
@@ -164,20 +219,43 @@ def filter_segments(
         n_words = len(seg.words) if seg.words else len(seg.text.split())
         at_edge = st < edge_s or (duration_s > 0 and en > duration_s - edge_s)
 
-        reason: str | None = None
-        if is_stock_hallucination(seg.text) and (
-            ov_ratio < 0.15 or wps < 0.70 or (at_edge and n_words <= 6)
-        ):
-            reason = "stock_hallucination"
-        elif (
+        music_heuristic = (
             allow_music
             and local_diar_s >= min_music_diar_s
             and wps < max_music_wps
             and n_words <= max_music_words
             and mean_score is not None
             and mean_score < music_max_score
+        )
+        tags = audio_tags.get(idx) if audio_tags and allow_music else None
+        tag_report: dict[str, float] = {}
+        music_reason: str | None = "music_singing" if music_heuristic else None
+        if tags is not None:
+            p_speech = float(tags.get("speech") or 0.0)
+            p_music = float(tags.get("music") or 0.0)
+            p_singing = float(tags.get("singing") or 0.0)
+            p_scream = float(tags.get("scream") or 0.0)
+            tag_report = {"ast_speech": round(p_speech, 3), "ast_music": round(p_music, 3),
+                          "ast_singing": round(p_singing, 3)}
+            if p_speech >= TAG_SPEECH_PROTECT:
+                music_reason = None  # speech over music: the tagger hears talking, the line stays
+            elif (
+                local_diar_s >= min_music_diar_s
+                and wps < MUSIC_CANDIDATE_WPS
+                and p_speech <= TAG_SPEECH_ABSENT
+                and p_scream < 0.25
+                and ((p_music >= TAG_MUSIC_MIN and p_singing >= TAG_SINGING_MIN) or p_singing >= 0.25)
+            ):
+                music_reason = "singing_only"
+            # otherwise the tagger is unsure or hears no singing: only the unchanged heuristic may drop the line
+
+        reason: str | None = None
+        if is_stock_hallucination(seg.text) and (
+            ov_ratio < 0.15 or wps < 0.70 or (at_edge and n_words <= 6)
         ):
-            reason = "music_singing"
+            reason = "stock_hallucination"
+        elif music_reason is not None:
+            reason = music_reason
         elif ov_ratio == 0.0 and n_words <= max_ghost_words and mean_score is not None and mean_score < ghost_score:
             reason = "no_diar_low_conf"
 
@@ -191,6 +269,7 @@ def filter_segments(
                 "local_diar_s": round(local_diar_s, 2),
                 "wps": round(wps, 3),
                 "mean_score": round(mean_score, 3) if mean_score is not None else None,
+                **(tag_report if reason in ("singing_only", "music_singing") else {}),
             })
         else:
             kept.append(seg)

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
 import json
+import sys
+import threading
+import types
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +18,8 @@ from stt.assemble import Cue, CueOptions, join_words, smooth_speakers
 from stt.diarize import Diarization, Turn
 from stt.line_gender import override as line_gender_override
 from stt.season_voices import GENDER_PENALTY, _gender_bias, _merge_bias
-from stt.speech_filter import _overlap_duration, filter_segments, is_stock_hallucination, snap_words_to_speech
+from stt.speech_filter import (_overlap_duration, filter_segments, is_stock_hallucination, music_candidate_indices,
+                               snap_words_to_speech)
 from stt.subtitles import GENERIC_LABELS
 from stt.types import Segment, Word
 
@@ -295,3 +300,251 @@ def test_filter_segments_keeps_short_lines_of_overlapping_dialogue() -> None:
     song = Diarization(turns=[Turn(100.0, 130.0, "S11")])
     kept, dropped = filter_segments([_seg(112.0, 113.0, "la la", [0.3, 0.3])], song, duration_s=600.0)
     assert kept == [] and dropped[0]["reason"] == "music_singing" and dropped[0]["local_diar_s"] <= 30.0
+
+
+def _music_scene() -> tuple[list[Segment], Diarization]:
+    """A 60 s song (voice all the time, three short lines) followed by 30 s of dense dialogue."""
+    diar = Diarization(turns=[Turn(0.0, 60.0, "SPEAKER_00"), Turn(100.0, 130.0, "SPEAKER_01")])
+    song = [
+        _seg(20.0, 23.0, "we are running through the endless night", [0.72] * 7),  # confident, 7 words
+        _seg(30.0, 30.4, "la la", [0.30, 0.30]),
+        _seg(40.0, 42.0, "you have to dig deep", [0.50] * 5),
+    ]
+    talk = [_seg(100.0 + 3 * i, 102.8 + 3 * i, "this is a perfectly normal line of dialogue") for i in range(10)]
+    return song + talk, diar
+
+
+SINGING = {"speech": 0.10, "music": 0.56, "singing": 0.10, "radio_tv": 0.0, "scream": 0.0, "crowd": 0.0}
+SPEECH_OVER_MUSIC = {"speech": 0.58, "music": 0.61, "singing": 0.00, "radio_tv": 0.0, "scream": 0.0, "crowd": 0.0}
+
+
+def test_music_candidate_indices_finds_sparse_lines_in_long_vocal_spans() -> None:
+    segments, diar = _music_scene()
+    assert music_candidate_indices(segments, diar) == [0, 1, 2]  # the song, never the dense dialogue
+    assert music_candidate_indices([], diar) == []
+    assert music_candidate_indices(segments, Diarization(turns=[])) == []
+    # a short vocal span is no music candidate, however few words it has
+    short = Diarization(turns=[Turn(19.0, 24.0, "SPEAKER_00")])
+    assert music_candidate_indices(segments[:1], short) == []
+
+
+def test_filter_segments_singing_only_drops_confident_lyrics() -> None:
+    segments, diar = _music_scene()
+    # without the tagger the 7-word line with score 0.72 survives (too many words, too confident)
+    kept, dropped = filter_segments(segments, diar, 140.0)
+    assert segments[0] in kept and {d["reason"] for d in dropped} == {"music_singing"}
+
+    kept, dropped = filter_segments(segments, diar, 140.0, audio_tags={0: SINGING, 1: SINGING, 2: SINGING})
+    assert [s.text for s in kept] == [s.text for s in segments[3:]]
+    assert [d["reason"] for d in dropped] == ["singing_only"] * 3
+    assert dropped[0]["ast_speech"] == 0.1 and dropped[0]["ast_music"] == 0.56 and dropped[0]["ast_singing"] == 0.1
+    # forced-aligned runs without Whisper scores (allow_music=False) ignore the tags too
+    kept, dropped = filter_segments(segments, diar, 140.0, allow_music=False, audio_tags={0: SINGING})
+    assert segments[0] in kept and not dropped
+
+
+def test_filter_segments_protects_speech_over_music() -> None:
+    segments, diar = _music_scene()
+    # "you have to dig deep" at score 0.50 is dropped as music by the heuristic alone ...
+    _, dropped = filter_segments(segments, diar, 140.0)
+    assert "you have to dig deep" in [d["text"] for d in dropped]
+    # ... and kept when the tagger hears speech over the soundtrack (host over the theme, challenge music)
+    kept, dropped = filter_segments(segments, diar, 140.0, audio_tags={1: SPEECH_OVER_MUSIC, 2: SPEECH_OVER_MUSIC})
+    assert segments[1] in kept and segments[2] in kept and not dropped
+
+
+def test_filter_segments_unsure_tagger_needs_the_heuristic_too() -> None:
+    segments, diar = _music_scene()
+    unsure = {"speech": 0.22, "music": 0.60, "singing": 0.20}
+    kept, dropped = filter_segments(segments, diar, 140.0, audio_tags={0: unsure, 2: unsure})
+    assert segments[0] in kept  # confident 7 words: the heuristic does not fire, so nothing drops it
+    assert {d["text"]: d["reason"] for d in dropped}["you have to dig deep"] == "music_singing"
+
+
+@pytest.mark.parametrize("klass", ["radio_tv", "scream", "crowd"])
+def test_filter_segments_never_drops_on_other_tagger_classes(klass: str) -> None:
+    segments, diar = _music_scene()
+    tags = {"speech": 0.30, "music": 0.10, "singing": 0.0, "radio_tv": 0.0, "scream": 0.0, "crowd": 0.0, klass: 0.95}
+    kept, dropped = filter_segments(segments, diar, 140.0, audio_tags={i: tags for i in range(len(segments))})
+    assert kept == segments and not dropped
+    # no speech heard and no music either: the class alone still drops nothing the heuristic would keep
+    quiet = {**tags, "speech": 0.05}
+    kept, _ = filter_segments(segments, diar, 140.0, audio_tags={0: quiet})
+    assert segments[0] in kept
+
+
+def test_filter_segments_scream_over_loud_music_not_dropped_as_singing_only() -> None:
+    segments, diar = _music_scene()
+    scream_music = {"speech": 0.10, "music": 0.80, "singing": 0.0, "scream": 0.95}
+    kept, dropped = filter_segments(segments, diar, 140.0, audio_tags={0: scream_music})
+    assert segments[0] in kept and all(d["reason"] != "singing_only" for d in dropped)
+    # None values in JSON tags never crash with TypeError
+    nulls = {"speech": None, "music": None, "singing": None, "scream": None}
+    kept, _ = filter_segments(segments, diar, 140.0, audio_tags={0: nulls})  # type: ignore[dict-item]
+    assert segments[0] in kept
+
+
+def test_filter_segments_without_tags_keeps_the_old_behaviour() -> None:
+    segments, diar = _music_scene()
+    plain = filter_segments(segments, diar, 140.0)
+    assert filter_segments(segments, diar, 140.0, audio_tags=None) == plain
+    assert filter_segments(segments, diar, 140.0, audio_tags={}) == plain
+    assert all("ast_speech" not in d for d in plain[1])
+
+
+@pytest.mark.parametrize("acoustic, present, absent", [
+    (None, [], ["--no-acoustic", "--audio-tagger", "--tagger-model"]),
+    ({"enabled": False}, ["--no-acoustic"], ["--audio-tagger"]),
+    ({"enabled": False, "audio_tagger": True}, ["--no-acoustic"], ["--audio-tagger"]),
+    ({"enabled": True, "audio_tagger": True, "tagger_model": "some/model"},
+     ["--audio-tagger", "--tagger-model", "some/model"], ["--no-acoustic"]),
+    ({"audio_tagger": True}, ["--audio-tagger"], ["--tagger-model", "--no-acoustic"]),
+])
+def test_run_passes_the_acoustic_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                       acoustic: dict[str, Any] | None, present: list[str],
+                                       absent: list[str]) -> None:
+    from stt import run, transcribe
+
+    args = argparse.Namespace(season_glossary=None, force=None, until="mix", engine="f5", start=None, duration=None,
+                              planned_engines=["f5"], mode="fast")
+    config: dict[str, Any] = {"mix": {}, "voiceover": {"engines": {"f5": {}}}, "gpu": {"parallel": "off"},
+                              "ocr": {"enabled": False}, "modes": {"fast": {"asr": "w", "fuse": []}}, "diarizer": "x",
+                              "fill": {"enabled": False}}
+    if acoustic is not None:
+        config["acoustic"] = acoustic
+    episode = run.Episode(tmp_path / "S" / "ep01.mkv", tmp_path / "out", args, config, lock=threading.Lock())
+    monkeypatch.setattr(episode, "subtitle_source", lambda: None)
+    seen: list[list[str]] = []
+    monkeypatch.setattr(transcribe, "main", lambda argv: seen.append(argv))
+    episode.transcribe()
+    joined = " ".join(seen[0])
+    assert " ".join(present) in joined
+    assert not any(flag in seen[0] for flag in absent)
+
+
+def test_write_acoustic_real_integration_and_stale_cleanup(tmp_path: Path) -> None:
+    from stt import acoustic, run, transcribe
+    from stt.audio import SAMPLE_RATE, save_wav
+
+    t = np.arange(3 * SAMPLE_RATE, dtype=np.float32) / SAMPLE_RATE
+    tone = (0.2 * np.sin(2 * np.pi * 220 * t) + 0.1 * np.sin(2 * np.pi * 880 * t)).astype(np.float32)
+    records = [{"index": 1, "start": 10_500, "end": 12_500, "text": ["Hello there."]}]
+
+    assert transcribe.write_acoustic(tmp_path, records, 10.0) is False  # no audio.wav
+    save_wav(tmp_path / "audio.wav", tone)
+    assert transcribe.write_acoustic(tmp_path, [], 10.0) is False  # no cues
+    assert not (tmp_path / "acoustic.json").exists()
+    assert transcribe.write_acoustic(tmp_path, records, 10.0, tagger_by_index={1: SPEECH_OVER_MUSIC}) is True
+    saved = acoustic.load_acoustic(tmp_path / "acoustic.json", cues=records)
+    assert saved is not None and "1" in saved["cues"]
+    assert saved["cues"]["1"]["tags"]["speech_over_music"]["active"] is True
+    assert saved["cues"]["1"]["duration_s"] == pytest.approx(2.0, abs=0.05)
+
+    # refresh_acoustic reads offset from source.json even when start=None
+    (tmp_path / "subs.en.json").write_text(json.dumps(records), encoding="utf-8")
+    (tmp_path / "source.json").write_text(json.dumps({"start": 10.0}), encoding="utf-8")
+    run.refresh_acoustic(tmp_path, {"acoustic": {"enabled": True}})
+    refreshed = acoustic.load_acoustic(tmp_path / "acoustic.json", cues=records)
+    assert refreshed is not None and refreshed["cues"]["1"]["duration_s"] == pytest.approx(2.0, abs=0.05)
+
+    # Disabling acoustic or unreadable audio removes any stale acoustic.json
+    run.refresh_acoustic(tmp_path, {"acoustic": {"enabled": False}})
+    assert not (tmp_path / "acoustic.json").exists()
+
+    (tmp_path / "acoustic.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "audio.wav").write_bytes(b"not audio")
+    assert transcribe.write_acoustic(tmp_path, records, 0.0) is False
+    assert not (tmp_path / "acoustic.json").exists()
+
+
+def test_tag_music_candidates_cache_checks_model_spans_and_availability(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from stt import transcribe
+
+    segments, diar = _music_scene()
+    runs: list[tuple[str, str]] = []
+
+    def fake_stage(name: str, env: str, argv: list[str], out_path: Path, logs: Path, force: bool) -> dict[str, Any]:
+        model = argv[argv.index("--model") + 1]
+        spans_path = Path(argv[argv.index("--spans") + 1])
+        import hashlib
+
+        sha = hashlib.sha1(spans_path.read_bytes()).hexdigest()[:12]
+        runs.append((model, sha))
+        payload = {"model": model, "spans_sha1": sha, "available": model != "offline/model",
+                   "scores": {"0": SINGING} if model != "offline/model" else {}}
+        out_path.write_text(json.dumps(payload), encoding="utf-8")
+        return payload
+
+    monkeypatch.setattr(transcribe, "run_stage", fake_stage)
+    args = argparse.Namespace(tagger_model="m1", device="cpu")
+    logs = tmp_path / "logs"
+
+    # First run populates cache; second run with identical model & spans hits cache
+    assert transcribe.tag_music_candidates(args, tmp_path, logs, "a.wav", segments, diar, False) == {0: SINGING}
+    assert transcribe.tag_music_candidates(args, tmp_path, logs, "a.wav", segments, diar, False) == {0: SINGING}
+    assert len(runs) == 1
+
+    # Model change invalidates cache
+    args.tagger_model = "m2"
+    assert transcribe.tag_music_candidates(args, tmp_path, logs, "a.wav", segments, diar, False) == {0: SINGING}
+    assert len(runs) == 2
+
+    # available=False is never permanently cached
+    args.tagger_model = "offline/model"
+    assert transcribe.tag_music_candidates(args, tmp_path, logs, "a.wav", segments, diar, False) is None
+    assert transcribe.tag_music_candidates(args, tmp_path, logs, "a.wav", segments, diar, False) is None
+    assert len(runs) == 4  # retried both times
+
+
+def test_config_audio_tagger_off_in_base_and_on_in_anime() -> None:
+    from stt.config import apply_show
+
+    repo = Path(__file__).resolve().parents[1]
+    cfg = json.loads((repo / "stt_config.json").read_text(encoding="utf-8"))
+    assert cfg["acoustic"]["enabled"] is True
+    assert cfg["acoustic"]["audio_tagger"] is False
+    assert apply_show(cfg, "anime")["acoustic"]["audio_tagger"] is True
+
+
+def test_worker_context_clip_widens_short_spans_and_crops_long_ones() -> None:
+    from stt.worker import context_clip
+
+    assert context_clip(30.0, 30.4, 100.0) == pytest.approx((27.2, 33.2))  # 6 s around a lyric fragment
+    assert context_clip(1.0, 1.4, 100.0) == pytest.approx((0.0, 6.0))  # shifted inward at the start of the audio
+    assert context_clip(98.0, 99.0, 100.0) == pytest.approx((94.0, 100.0))  # shifted inward at the end
+    assert context_clip(120.0, 125.0, 100.0) == pytest.approx((94.0, 100.0))  # past end stays valid (start <= end)
+    assert context_clip(1.0, 2.0, 4.0) == pytest.approx((0.0, 4.0))  # clip shorter than min_s: whole audio
+    assert context_clip(10.0, 18.0, 100.0) == pytest.approx((10.0, 18.0))  # 6..10 s: as it is
+    assert context_clip(10.0, 30.0, 100.0) == pytest.approx((15.0, 25.0))  # centre 10 s
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_worker_acoustic_tag_writes_scores_or_marks_the_model_unavailable(monkeypatch: pytest.MonkeyPatch,
+                                                                          tmp_path: Path, available: bool) -> None:
+    from stt import worker
+    from stt.audio import SAMPLE_RATE, save_wav
+
+    lengths: list[float] = []
+
+    class FakeTagger:
+        def __init__(self, model_id: str = "m", device: str = "cuda", *, strict: bool = False) -> None:
+            assert strict is False
+
+        def predict_batch(self, clips: Any, sample_rate: int = 16_000, batch_size: int = 16) -> Any:
+            lengths.extend(len(c) / sample_rate for c in clips)
+            return [dict(SINGING) for _ in clips] if available else None
+
+    from stt import acoustic
+
+    monkeypatch.setattr(acoustic, "AudioTagger", FakeTagger)
+    save_wav(tmp_path / "audio.wav", np.zeros(20 * SAMPLE_RATE, dtype=np.float32))
+    spans = [{"id": 4, "start": 10.0, "end": 10.4}, {"id": 9, "start": 2.0, "end": 19.0}]
+    (tmp_path / "spans.json").write_text(json.dumps(spans), encoding="utf-8")
+
+    worker.main(["acoustic-tag", "--audio", str(tmp_path / "audio.wav"), "--spans", str(tmp_path / "spans.json"),
+                 "--out", str(tmp_path / "tag.json"), "--model", "some/model", "--device", "cpu"])
+    data = json.loads((tmp_path / "tag.json").read_text(encoding="utf-8"))
+    assert lengths == pytest.approx([6.0, 10.0], abs=0.01)
+    assert data["model"] == "some/model" and data["available"] is available
+    assert data["scores"] == ({"4": SINGING, "9": SINGING} if available else {})

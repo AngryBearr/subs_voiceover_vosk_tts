@@ -51,6 +51,7 @@
         "modes": {"accurate": {"asr": "whisper-large-v3", "fuse": []}, "fast": {"asr": "whisper-large-v3", "fuse": []}},
         "season_voices": {"enabled": false},
         "line_gender": {"override": false},
+        "acoustic": {"audio_tagger": true},
         "voice_bank": {"identities": false, "stitch": false, "merge_identities": false},
         "nonpersons": {"tribes": false},
         "voiceover": {"policy": {"lead_ms": 0}}
@@ -84,6 +85,7 @@
   "dub": {
     "interjections": "overlap"
   },
+  "acoustic": {"enabled": true, "audio_tagger": false, "tagger_model": "MIT/ast-finetuned-audioset-10-10-0.4593"},
   "fill": {"enabled": true, "model": "whisper-large-v3", "min_s": 1.0, "min_score": 0.7, "subtitles": true, "edges": true, "voice": "speaker"},
   "voiceover": {
     "config": "voiceover_config.json",

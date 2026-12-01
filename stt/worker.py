@@ -146,6 +146,69 @@ def run_voice(audio_path: Path, diarization_path: Path, out: Path, device: str, 
     )
 
 
+def context_clip(start: float, end: float, duration: float, *, min_s: float = 6.0, max_s: float = 10.0,
+                 ) -> tuple[float, float]:
+    """Window of ``min_s``..``max_s`` seconds centred on ``[start, end]`` shifted inside ``[0, duration]``.
+
+    A 0.4 s lyric fragment says little to an audio tagger; 6 s around it show the music it sits in.
+    """
+    duration = max(0.0, float(duration))
+    start = max(0.0, min(duration, float(start)))
+    end = max(start, min(duration, float(end)))
+    mid = (start + end) / 2.0
+    length = end - start
+    if length < min_s:
+        if duration <= min_s:
+            return 0.0, duration
+        start = max(0.0, min(duration - min_s, mid - min_s / 2.0))
+        end = start + min_s
+    elif length > max_s:
+        start, end = mid - max_s / 2.0, mid + max_s / 2.0
+    return max(0.0, min(duration, start)), max(0.0, min(duration, end))
+
+
+def run_acoustic_tag(audio_path: Path, spans_path: Path, out: Path, model_id: str, device: str) -> None:
+    """Audio-tagger scores (speech / singing / music / ...) of the spans in ``spans_path`` (``id``, ``start``, ``end``).
+
+    Without the model (offline, not downloaded) the result says ``available: false`` and the caller keeps its
+    heuristics: this stage never stops the pipeline.
+    """
+    import hashlib
+    import json
+
+    from stt.acoustic import AudioTagger
+    from stt.audio import SAMPLE_RATE, read_wav
+    from stt.gpu import VramPeak
+
+    raw_spans = spans_path.read_bytes()
+    spans_sha1 = hashlib.sha1(raw_spans).hexdigest()[:12]
+    spans: list[dict[str, Any]] = json.loads(raw_spans.decode("utf-8"))
+    audio = read_wav(audio_path)
+    duration = len(audio) / SAMPLE_RATE
+    clips = []
+    for item in spans:
+        start, end = context_clip(float(item["start"]), float(item["end"]), duration)
+        i0 = min(int(start * SAMPLE_RATE), max(len(audio) - 1, 0))
+        clips.append(audio[i0:max(int(end * SAMPLE_RATE), i0 + 1)])
+    tagger = AudioTagger(model_id=model_id, device=device, strict=False)
+    with VramPeak() as vram:
+        t0 = time.perf_counter()
+        scores = tagger.predict_batch(clips, SAMPLE_RATE) if clips else []
+        elapsed = time.perf_counter() - t0
+    if scores is None:
+        log.warning("Audio tagger %s is not available; music filtering keeps its heuristics", model_id)
+        save_json(out, {"model": model_id, "spans_sha1": spans_sha1, "available": False, "scores": {}})
+        return
+    save_json(out, {
+        "model": model_id,
+        "spans_sha1": spans_sha1,
+        "available": True,
+        "scores": {str(item["id"]): score for item, score in zip(spans, scores)},
+        "tag_s": round(elapsed, 2),
+        "peak_vram_mb": _vram(vram.peak_mb),
+    })
+
+
 def run_refine(audio_path: Path, diarization_path: Path, out: Path, model: str, margin: float, device: str) -> None:
     """Re-assign diarized turns that sound clearly like another speaker (stt.refine_speakers)."""
     from stt.audio import read_wav
@@ -324,6 +387,15 @@ def main(argv: list[str] | None = None) -> None:
     p_ocr.add_argument("--duration", type=float, default=None)
     p_ocr.add_argument("--fps", type=float, default=2.0)
 
+    from stt.acoustic import DEFAULT_TAGGER_MODEL
+
+    p_tag = sub.add_parser("acoustic-tag")
+    p_tag.add_argument("--audio", required=True)
+    p_tag.add_argument("--spans", required=True, help="JSON list of {id, start, end} on the audio timeline")
+    p_tag.add_argument("--out", required=True)
+    p_tag.add_argument("--model", default=DEFAULT_TAGGER_MODEL)
+    p_tag.add_argument("--device", default="cuda")
+
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
     if args.command == "asr":
@@ -349,6 +421,8 @@ def main(argv: list[str] | None = None) -> None:
         run_prints(Path(args.audio), Path(args.diarization), Path(args.out), args.device)
     elif args.command == "refine":
         run_refine(Path(args.audio), Path(args.diarization), Path(args.out), args.model, args.margin, args.device)
+    elif args.command == "acoustic-tag":
+        run_acoustic_tag(Path(args.audio), Path(args.spans), Path(args.out), args.model, args.device)
     elif args.command == "voice":
         run_voice(Path(args.audio), Path(args.diarization), Path(args.out), args.device, args.threshold)
 

@@ -93,6 +93,107 @@ def write_transcript(out: Path, records: list[dict[str, Any]], words: list[Word]
     )
 
 
+def _tagger_for_records(records: list[dict[str, Any]], offset: float,
+                        tagged_spans: list[tuple[float, float, dict[str, float]]] | None) -> dict[int, dict[str, float]] | None:
+    """Map segment-level AudioTagger scores onto assembled cue indices by largest temporal overlap."""
+    if not tagged_spans:
+        return None
+    by_index: dict[int, dict[str, float]] = {}
+    for rec in records:
+        idx = rec.get("index")
+        if idx is None:
+            continue
+        c_start = float(rec["start"]) / 1000.0 - offset
+        c_end = float(rec["end"]) / 1000.0 - offset
+        best_ov = 0.0
+        best_scores: dict[str, float] | None = None
+        for s_start, s_end, scores in tagged_spans:
+            ov = min(c_end, s_end) - max(c_start, s_start)
+            if ov > best_ov:
+                best_ov = ov
+                best_scores = scores
+        if best_scores is not None:
+            by_index[int(idx)] = best_scores
+    return by_index or None
+
+
+def write_acoustic(out: Path, records: list[dict[str, Any]], offset: float, audio: Any = None,
+                   tagger_by_index: dict[int, dict[str, float]] | None = None) -> bool:
+    """``acoustic.json``: the acoustic profile of every cue of ``records`` (fast CPU measurements, ``stt.acoustic``).
+
+    ``records`` are the cues of ``subs.en.json`` (media time, ms); ``audio.wav`` of ``out`` starts at ``offset``
+    seconds. ``audio`` is that file when the caller has it in memory. Removes any stale ``acoustic.json`` if the
+    file cannot be written so downstream consumers never read outdated cue indices.
+    """
+    acoustic_path = out / "acoustic.json"
+    audio_path = out / "audio.wav"
+    if not records or not audio_path.is_file():
+        acoustic_path.unlink(missing_ok=True)
+        return False
+    try:
+        from stt import acoustic
+        from stt.audio import SAMPLE_RATE, read_wav
+
+        if audio is None:
+            audio = read_wav(audio_path)
+        data = acoustic.analyze_cues(audio, SAMPLE_RATE, records, offset_s=offset,
+                                     tagger_by_index=tagger_by_index)
+        acoustic.save_acoustic(acoustic_path, data)
+    except Exception as exc:  # noqa: BLE001 - optional metadata stage must never break transcribe or season_voices
+        acoustic_path.unlink(missing_ok=True)
+        log.warning("acoustic.json not written: %s", exc)
+        return False
+    return True
+
+
+def tag_music_candidates(args: argparse.Namespace, out: Path, logs: Path, audio: str, segments: list[Any],
+                         diarization: Diarization, force: bool) -> dict[int, dict[str, float]] | None:
+    """Audio-tagger scores for the segments that may be singing, by position in ``segments`` (None: no scores).
+
+    Validates cached ``acoustic_tag.json`` against ``model``, ``spans_sha1`` and ``available: true`` (so a model
+    change, a failed/offline earlier run, or a corrupted JSON always triggers a clean retry without stale scores)."""
+    import hashlib
+    import json as _json
+
+    from stt.speech_filter import music_candidate_indices
+
+    spans_path, tag_path = out / "acoustic_tag.spans.json", out / "acoustic_tag.json"
+    cand_idxs = music_candidate_indices(segments, diarization)
+    if not cand_idxs:
+        tag_path.unlink(missing_ok=True)
+        spans_path.unlink(missing_ok=True)
+        return None
+    spans = [{"id": i, "start": segments[i].start, "end": segments[i].end} for i in cand_idxs]
+    raw_spans = (_json.dumps(spans, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    spans_sha1 = hashlib.sha1(raw_spans).hexdigest()[:12]
+    if not force and tag_path.is_file():
+        try:
+            cached = load_json(tag_path)
+            if (isinstance(cached, dict) and cached.get("available") is True
+                    and cached.get("model") == args.tagger_model
+                    and cached.get("spans_sha1") == spans_sha1
+                    and isinstance(cached.get("scores"), dict)):
+                return {int(k): v for k, v in cached["scores"].items()}
+        except (OSError, ValueError, TypeError):
+            pass
+    # Remove any previous tag output BEFORE writing updated spans so a worker crash never leaves mismatched cache
+    tag_path.unlink(missing_ok=True)
+    spans_path.parent.mkdir(parents=True, exist_ok=True)
+    spans_path.write_bytes(raw_spans)
+    tag_args = ["acoustic-tag", "--audio", audio, "--spans", str(spans_path), "--out", str(tag_path),
+                "--model", args.tagger_model, "--device", args.device]
+    try:
+        tag_data = run_stage("acoustic_tag", "subs_env", tag_args, tag_path, logs, True)
+    except RuntimeError as exc:  # the tagger is a refinement: without it the heuristics decide alone
+        tag_path.unlink(missing_ok=True)
+        log.warning("Audio tagger failed, music filtering keeps its heuristics: %s", exc)
+        return None
+    if not isinstance(tag_data, dict) or not tag_data.get("available", False):
+        log.warning("Audio tagger %s is not available, music filtering keeps its heuristics", args.tagger_model)
+        return None
+    return {int(k): v for k, v in (tag_data.get("scores") or {}).items()}
+
+
 def prepare_audio(media: Path, out: Path, start: float, duration: float | None, force: bool) -> tuple[float, bool]:
     """Decode the media interval to audio.wav and compute VAD chunks.
 
@@ -419,12 +520,22 @@ def _transcribe_steps(args: argparse.Namespace, media: Path, out: Path, logs: Pa
     ref_segments: list[Segment] | None = None
     if forced_aligned and reference_path is not None and reference_path.exists():
         ref_segments = [Segment.from_dict(s) for s in load_json(reference_path).get("segments") or []]
+    allow_music = not forced_aligned or bool(ref_segments)
+    audio_tags: dict[int, dict[str, float]] | None = None
+    tagged_spans: list[tuple[float, float, dict[str, float]]] | None = None
+    if getattr(args, "audio_tagger", False) and allow_music:
+        audio_tags = tag_music_candidates(args, out, logs, audio, segments, diarization,
+                                          all_forced or "acoustic" in stages)
+        if audio_tags:
+            tagged_spans = [(segments[i].start, segments[i].end, sc)
+                            for i, sc in audio_tags.items() if 0 <= i < len(segments)]
     segments, dropped_music = filter_segments(
         segments,
         diarization,
         duration,
-        allow_music=not forced_aligned or bool(ref_segments),
+        allow_music=allow_music,
         reference_segments=ref_segments,
+        audio_tags=audio_tags,
         music_max_score=0.40 if forced_aligned else 0.65,
         ghost_score=0.25 if forced_aligned else 0.50,
     )
@@ -436,10 +547,12 @@ def _transcribe_steps(args: argparse.Namespace, media: Path, out: Path, logs: Pa
     elif filter_report.exists():
         filter_report.unlink()
     words = collect_words(segments)
+    loaded_audio: Any = None  # audio.wav when a step below has read it, reused for acoustic.json
     if not forced_aligned and words:
         from stt.audio import SAMPLE_RATE, read_wav
 
         wav = read_wav(out / "audio.wav") if (out / "audio.wav").exists() else None
+        loaded_audio = wav
         words, snap_stats = snap_words_to_speech(words, diarization, wav, sample_rate=SAMPLE_RATE)
         if any(snap_stats.values()):
             log.info("[speech-snap] %s", snap_stats)
@@ -578,6 +691,11 @@ def _transcribe_steps(args: argparse.Namespace, media: Path, out: Path, logs: Pa
             }
         )
     save_json(out / "speakers.json", speakers)
+    if getattr(args, "acoustic", True):
+        write_acoustic(out, records, offset, loaded_audio,
+                       tagger_by_index=_tagger_for_records(records, offset, tagged_spans))
+    else:
+        (out / "acoustic.json").unlink(missing_ok=True)
 
     ocr_s = ocr_data.get("ocr_s") if ocr_data else None
     transcribe_s = [m["transcribe_s"] for m in asr_models.values() if m["transcribe_s"] is not None]
@@ -692,10 +810,18 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--max-join", type=float, default=4.0, help="Longest pause (s) --fragment-words bridges")
     parser.add_argument("--max-cue-duration", type=float, default=7.0)
     parser.add_argument("--max-chars", type=int, default=120)
+    from stt.acoustic import DEFAULT_TAGGER_MODEL
+
+    parser.add_argument("--no-acoustic", dest="acoustic", action="store_false",
+                        help="Do not write acoustic.json (acoustic profile of every cue, fast CPU measurements)")
+    parser.add_argument("--audio-tagger", action="store_true",
+                        help="Confirm sung lines and protect speech over music with an audio tagger (AST)")
+    parser.add_argument("--tagger-model", default=DEFAULT_TAGGER_MODEL,
+                        help="Hugging Face model for --audio-tagger")
     parser.add_argument(
         "--force",
         nargs="*",
-        choices=["all", "audio", "diarize", "asr", "fuse", "align", "ocr", "voice", "fill"],
+        choices=["all", "audio", "diarize", "asr", "fuse", "align", "ocr", "voice", "fill", "acoustic"],
         help="Recompute these cached stages (bare --force: all)",
     )
     from stt.tribes import add_guard_args

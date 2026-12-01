@@ -422,6 +422,13 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
             argv.append("--fill-subtitles")  # has an effect only with --subtitles below
             if fill.get("edges", True):
                 argv.append("--fill-edges")
+        acoustic = self.config.get("acoustic") or {}
+        if not acoustic.get("enabled", True):
+            argv.append("--no-acoustic")
+        elif acoustic.get("audio_tagger", False):
+            argv.append("--audio-tagger")
+            if acoustic.get("tagger_model"):
+                argv += ["--tagger-model", str(acoustic["tagger_model"])]
         found = self.subtitle_source()
         subtitles = found if found and found.get("kind") in ("labels", "turns") else None  # who speaks
         if subtitles:
@@ -445,9 +452,10 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
         if self.profile.subtitles_first:
             from stt.subtitles_first import apply_subtitles_first
 
-            apply_subtitles_first(self.out, self.out / "subs.source.en.srt" if found else None,
-                                  preserve_non_speech=self.profile.preserve_non_speech,
-                                  start=self.args.start, duration=self.args.duration)
+            if apply_subtitles_first(self.out, self.out / "subs.source.en.srt" if found else None,
+                                     preserve_non_speech=self.profile.preserve_non_speech,
+                                     start=self.args.start, duration=self.args.duration):
+                refresh_acoustic(self.out, self.config, self.args.start)
         self.subtitle_stamp.parent.mkdir(parents=True, exist_ok=True)
         self.subtitle_stamp.write_text(self.subtitle_key() + "\n", encoding="utf-8")
 
@@ -555,6 +563,7 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
 
         if season_voices.restore_first_pass(self.out):  # else the season voices would start from the old names
             log.info("[%s] speakers: named again from the first pass; the season voices follow", self.media.stem)
+            refresh_acoustic(self.out, self.config)
         argv =[str(self.out), "--glossary", str(self.out / "glossary.txt"), "--model", self.llm("speakers")]
         if (self.config.get("voice_bank") or {}).get("enabled", True):
             argv += ["--voice-bank", str(self.voice_bank)]
@@ -732,11 +741,42 @@ def run_season_voices(files: list[Path], out_root: Path, args: argparse.Namespac
                         source = episode.out / "subs.source.en.srt"
                         apply_subtitles_first(episode.out, source if source.is_file() else None,
                                               preserve_non_speech=lead.profile.preserve_non_speech)
+                    # the cues were renumbered
+                    refresh_acoustic(episode.out, lead_config, getattr(getattr(episode, "args", None), "start", None))
                     episode.stamp("speakers").parent.mkdir(parents=True, exist_ok=True)
                     episode.stamp("speakers").touch()
                 except BaseException:
                     season_voices.clear_output_digest(episode.out)
                     raise
+
+
+def refresh_acoustic(out: Path, config: dict[str, Any], start: float | None = None) -> None:
+    """Write ``acoustic.json`` again after ``subs.en.json`` of ``out`` was rebuilt, so both number the cues alike.
+
+    Reads the real audio offset from ``out / "source.json"`` when present (falling back to ``start``, else 0.0) so
+    partial runs (``--start``) never drift on later passes; removes any stale ``acoustic.json`` when disabled or missing."""
+    acoustic_path = out / "acoustic.json"
+    if not (config.get("acoustic") or {}).get("enabled", True):
+        acoustic_path.unlink(missing_ok=True)
+        return
+    subs_path = out / "subs.en.json"
+    if not subs_path.is_file() or not (out / "audio.wav").is_file():
+        acoustic_path.unlink(missing_ok=True)
+        return
+    offset: float | None = None
+    source_path = out / "source.json"
+    if source_path.is_file():
+        try:
+            meta = load_json(source_path)
+            if isinstance(meta, dict) and meta.get("start") is not None:
+                offset = float(meta["start"])
+        except (OSError, ValueError, TypeError):
+            offset = None
+    if offset is None:
+        offset = float(start or 0.0)
+    from stt.transcribe import write_acoustic
+
+    write_acoustic(out, load_json(subs_path), offset)
 
 
 _EPISODE_CODE = re.compile(r"S\d{1,2}E\d{1,3}", re.IGNORECASE)
