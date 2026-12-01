@@ -194,3 +194,40 @@ def test_generic_labels_and_anime_config_defaults() -> None:
     anime = cfg["shows"]["anime"]["settings"]
     assert anime["season_voices"]["enabled"] is False
     assert anime["voiceover"]["policy"]["lead_ms"] == 0
+
+
+def test_filter_segments_keeps_slow_high_confidence_dialogue_and_respects_allow_music() -> None:
+    diar = Diarization(turns=[Turn(100.0, 112.0, "S01")])
+    slow_dialogue = [
+        _seg(101.0, 103.0, "take your time", [0.99, 0.99, 0.99]),
+        _seg(108.0, 110.0, "do not rush", [0.99, 0.99, 0.99]),
+    ]
+    kept, dropped = filter_segments(slow_dialogue, diar, duration_s=600.0)
+    assert len(kept) == 2 and not dropped
+    # Low-confidence music fragment is dropped when allow_music=True, kept when allow_music=False (forced aligned)
+    singing = [_seg(105.0, 106.0, "la la", [0.25, 0.25])]
+    assert len(filter_segments(singing, diar, duration_s=600.0, allow_music=True)[0]) == 0
+    assert len(filter_segments(singing, diar, duration_s=600.0, allow_music=False)[0]) == 1
+
+
+def test_snap_words_to_speech_never_mutates_ocr_word_times() -> None:
+    diar = Diarization(turns=[Turn(1.9, 3.0, "A")])
+    words = [
+        Word(1.2, 2.1, "hello"),
+        Word(1.6, 1.8, "SIGN", source="ocr", caption=True),
+        Word(2.1, 2.8, "world"),
+    ]
+    snapped, _ = snap_words_to_speech(words, diar)
+    ocr = next(w for w in snapped if w.source == "ocr")
+    assert (ocr.start, ocr.end) == (1.6, 1.8)
+
+
+def test_line_gender_override_handles_cues_without_timestamps() -> None:
+    speakers = [{"id": "S01", "gender": "male"}]
+    cues = [
+        {"index": 1, "speaker": "S01", "gender": "male", "text": ["Hello"]},
+        {"index": 2, "speaker": "S01", "gender": "male", "text": ["Voice flip"]},
+    ]
+    changes = line_gender_override(cues, speakers, {1: 0.05, 2: 0.96}, threshold=0.9)
+    assert [c["index"] for c in changes] == [2]
+    assert cues[1]["gender"] == "female"

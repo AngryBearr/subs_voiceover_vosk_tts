@@ -168,6 +168,14 @@ def _starts_continuation(cue: dict[str, Any]) -> bool:
     return ch.islower() or "\u3040" <= ch <= "\u9fff"
 
 
+def _gap_ms(prev_cue: dict[str, Any], cur_cue: dict[str, Any]) -> int | None:
+    """Gap in ms between two cues, or None when either cue lacks ``start``/``end`` timestamps."""
+    p_end, c_start = prev_cue.get("end"), cur_cue.get("start")
+    if p_end is None or c_start is None:
+        return None
+    return int(c_start) - int(p_end)
+
+
 def override(cues: list[dict[str, Any]], speakers: list[dict[str, Any]], p_female: dict[int, float],
              threshold: float = OVERRIDE_P, skip_speakers: set[str] | frozenset[str] = frozenset(),
              *, smooth_monologue: bool = True,
@@ -206,15 +214,18 @@ def override(cues: list[dict[str, Any]], speakers: list[dict[str, Any]], p_femal
             sid = cue.get("speaker")
             if not sid:
                 continue
-            prev_same = i > 0 and cues[i - 1].get("speaker") == sid and (cue["start"] - cues[i - 1]["end"]) <= _MONOLOGUE_GAP_MS
-            next_same = i + 1 < n and cues[i + 1].get("speaker") == sid and (cues[i + 1]["start"] - cue["end"]) <= _MONOLOGUE_GAP_MS
+            prev_gap = _gap_ms(cues[i - 1], cue) if i > 0 and cues[i - 1].get("speaker") == sid else None
+            next_gap = _gap_ms(cue, cues[i + 1]) if i + 1 < n and cues[i + 1].get("speaker") == sid else None
+            prev_same = prev_gap is not None and prev_gap <= _MONOLOGUE_GAP_MS
+            next_same = next_gap is not None and next_gap <= _MONOLOGUE_GAP_MS
             prev_flip = prev_same and cues[i - 1]["index"] in raw_flips
             next_flip = next_same and cues[i + 1]["index"] in raw_flips
             sandwiched = (prev_same and not prev_flip) and (next_same and not next_flip)
             mid_sentence = (
                 prev_same
                 and not prev_flip
-                and (cue["start"] - cues[i - 1]["end"]) <= _CONT_GAP_MS
+                and prev_gap is not None
+                and prev_gap <= _CONT_GAP_MS
                 and not _ends_sentence_text(cues[i - 1])
                 and _starts_continuation(cue)
                 and not next_flip

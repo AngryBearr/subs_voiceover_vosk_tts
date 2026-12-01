@@ -72,15 +72,23 @@ def filter_segments(
     diarization: Diarization,
     duration_s: float,
     *,
+    allow_music: bool = True,
     window_s: float = 15.0,
-    min_music_diar_s: float = 6.0,
-    max_music_wps: float = 0.55,
-    max_music_words: int = 8,
+    min_music_diar_s: float = 8.0,
+    max_music_wps: float = 0.45,
+    max_music_words: int = 5,
+    music_max_score: float = 0.65,
     max_ghost_words: int = 3,
     ghost_score: float = 0.50,
     edge_s: float = 15.0,
 ) -> tuple[list[Segment], list[dict[str, Any]]]:
-    """Drop music/singing fragments and isolated Whisper hallucinations; return ``(kept, dropped_report)``."""
+    """Drop music/singing fragments and isolated Whisper hallucinations; return ``(kept, dropped_report)``.
+
+    ``music_singing`` only fires when ``allow_music`` is true (unaligned raw ASR) AND the short
+    fragment inside a long diarized vocal span has both very low word density and low ASR word
+    confidence (``mean_score < music_max_score``), so genuine slow high-confidence dialogue is never
+    removed.
+    """
     turns = sorted(diarization.turns, key=lambda t: t.start)
     if not segments:
         return [], []
@@ -126,7 +134,14 @@ def filter_segments(
             ov_ratio < 0.15 or wps < 0.70 or (at_edge and n_words <= 6)
         ):
             reason = "stock_hallucination"
-        elif local_diar_s >= min_music_diar_s and wps < max_music_wps and n_words <= max_music_words:
+        elif (
+            allow_music
+            and local_diar_s >= min_music_diar_s
+            and wps < max_music_wps
+            and n_words <= max_music_words
+            and mean_score is not None
+            and mean_score < music_max_score
+        ):
             reason = "music_singing"
         elif ov_ratio == 0.0 and n_words <= max_ghost_words and mean_score is not None and mean_score < ghost_score:
             reason = "no_diar_low_conf"
@@ -324,10 +339,14 @@ def snap_words_to_speech(
         else:
             i += 1
 
-    # Guarantee non-decreasing starts and valid durations for every non-OCR word.
-    for idx in range(1, len(snapped)):
-        if snapped[idx].start < snapped[idx - 1].start:
-            ns = snapped[idx - 1].start
-            snapped[idx] = replace(snapped[idx], start=ns, end=max(snapped[idx].end, round(ns + 0.02, 3)))
+    # Guarantee non-decreasing starts and valid durations for non-OCR words while leaving OCR times untouched.
+    prev_non_ocr: float | None = None
+    for idx, word in enumerate(snapped):
+        if word.source == "ocr":
+            continue
+        if prev_non_ocr is not None and word.start < prev_non_ocr:
+            ns = prev_non_ocr
+            snapped[idx] = replace(word, start=ns, end=max(word.end, round(ns + 0.02, 3)))
+        prev_non_ocr = snapped[idx].start
 
     return snapped, stats

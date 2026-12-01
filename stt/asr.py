@@ -112,8 +112,6 @@ class FasterWhisperBackend(AsrBackend):
             batch_size=self.batch_size,
             word_timestamps=True,
             hotwords=self.hotwords,
-            condition_on_previous_text=False,
-            hallucination_silence_threshold=1.5,
         )
         segments: list[Segment] = []
         for seg in raw_segments:
