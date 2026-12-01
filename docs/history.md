@@ -9,6 +9,43 @@ What comes after the current pipeline (`docs/stt_local.md`). Numbers are from S2
 The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `models/fireredtts3`,
 ...) were deleted on 29.10.2026; what each showed is summed up in `docs/experiments.md`.
 
+## Live multi-show tests & timing/music/gender guards (01.12.2026)
+
+- **First live end-to-end tests of Milestone 5 profiles (`output/stt_demo_m5/`):**
+  - **The Amazing Race S01E01** (`amazing race` profile + `subtitles.short_hint_repair: true`, 44 min, $0 LLM cost):
+    23 cast members with 0 combined-team names, 19 team-card hints resolved cleanly, 93/94 online Stremio SDH labels
+    pinned (98.9%), 21/23 speakers named + `V01`, 18 people in v2 bank, 11 bank references (1 stitched: `Dave`) with
+    11/11 X-Voice `ru_samples`, 8 `own_voice` samples, 4 stand-ins (93.3% cloned lines in F5, `mean_cer=1.23%`, 0 F5
+    collisions). Because only a single episode was run (23 speakers in 44 min of street noise), 8 speakers fell back to
+    short single-episode `own_voice` clips and 4 (including `Instructor` from SDH) used `standin_pool`.
+  - **Death Note Ep 01** (`--show anime`, Japanese audio + PGS image subtitles, no chapters, 23 min, $0 LLM cost):
+    v1 surfaced four real-world issues — 41 premature cues (>250 ms before speech, up to 1.28 s early) from unaligned
+    Japanese Whisper timestamps + `lead_ms: 360`; 5 music/silence Whisper hallucinations in OP/ED/silence; `season_voices`
+    with `dissolve: "mixed"` + Survivor-trained `resnet293-ft` dissolving 4 episodic characters (splitting the male city
+    loudspeaker newsreader between a female anchor and Light Yagami, and turning biker Takuo Shibuimaru female); and
+    spaces inserted between Japanese CJK tokens.
+- **Fixes shipped (`4b647da` + Survivor reference-score music filter):**
+  - `stt/speech_filter.py` + `stt/transcribe.py` + `stt/asr.py`: `filter_segments` drops isolated boilerplate Whisper
+    hallucinations, zero-diarization low-confidence ghosts, and low-confidence music/singing windows (also enabled for
+    forced-aligned Survivor/TAR `accurate` runs via Whisper's `reference_segments` with stricter `music_max_score=0.40`
+    and `ghost_score=0.25`; checked across Survivor `S51E01-E09` + TAR `S01E01`: removed 8 silence ghosts such as
+    `"Thank you."` / `"Woo!"` with 0 live-speech losses). `snap_words_to_speech` tightens unaligned Whisper word edges
+    against DiariZen v2 turns and audio RMS while keeping OCR times untouched; `stt/assemble.py` adds CJK punctuation
+    and space-free CJK `join_words`.
+  - `stt/season_voices.py` + `stt/line_gender.py` + `stt/subtitles.py` + `stt_config.json`: `dissolve: "mixed"` keeps
+    named episodic clusters intact; `_gender_bias` (`GENDER_PENALTY=0.25`) penalizes cross-gender Viterbi moves away
+    from confident non-mixed clusters (measured on real `S51E01-E05`: gender accuracy `91.96% -> 92.63%`, +6 lines,
+    0 purity loss); `line_gender.override` suppresses isolated sandwiched and mid-sentence gender flips inside continuous
+    monologues (caught 17 real mid-monologue flips on `S51E01-E09`, including voice imitations); `anime` profile sets
+    `season_voices.enabled: false` and `voiceover.policy.lead_ms: 0`; `INSTRUCTOR`/`DRIVER`/etc. added to `GENERIC_LABELS`.
+  - **Death Note Ep 01 v2 re-run (`output/stt_demo_m5_v2/`):** OP/ED hallucinations `3 -> 0` (post-credits kept),
+    early starts (>250 ms) `41 -> 2` (−95%), tails (>500 ms) `8 -> 0`, `shift_ms < 0` `1 -> 0`, loudspeaker newsreader
+    (`03:10-03:25`) unified as male `S07` (`own_voice`), biker Takuo unified as male `S01`, `review.json` gender flags
+    `12 -> 5`, F5 cloned share `87.3% -> 92.0%`, F5 `mean_cer` `2.29% -> 0.94%`, `truncated_end` `2 -> 0`.
+    User listening verdict: *"much better, though voice selection still needs work"* — specifically, `S06` merged the TV
+    newsreader and Light's mother and picked a narrowband TV clip as the X-Voice reference, making Light's mother sound
+    like a radio broadcast (driving Milestone 6).
+
 ## Milestone 4 (30.11.2026): editing UX (time corrections, WAV reuse, instant line preview) and neighbor-pause scheduling audit
 
 - **M4A — Time-only edits without re-synthesis and instant per-line preview (`stt/review.py`, `stt/subtitle_edit.py`,

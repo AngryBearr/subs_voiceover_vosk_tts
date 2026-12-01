@@ -240,3 +240,27 @@ def test_line_gender_override_handles_cues_without_timestamps() -> None:
     changes = line_gender_override(cues, speakers, {1: 0.05, 2: 0.96}, threshold=0.9)
     assert [c["index"] for c in changes] == [2]
     assert cues[1]["gender"] == "female"
+
+
+def test_filter_segments_uses_reference_whisper_scores_for_aligned_survivor_runs() -> None:
+    diar = Diarization(turns=[Turn(100.0, 112.0, "S01"), Turn(200.0, 212.0, "S02")])
+    # Forced-aligned segments carry score=None on every word
+    aligned_singing = Segment(105.0, 106.0, "la la", [Word(105.0, 105.5, "la", None), Word(105.5, 106.0, "la", None)])
+    aligned_shout = Segment(205.0, 207.0, "Go grab it", [Word(205.0, 205.6, "Go", None), Word(205.6, 206.3, "grab", None), Word(206.3, 207.0, "it", None)])
+    aligned_ghost = Segment(300.0, 301.0, "Thank you.", [Word(300.0, 300.5, "Thank", None), Word(300.5, 301.0, "you.", None)])
+    ref = [
+        _seg(105.0, 106.0, "la la", [0.18, 0.22]),
+        _seg(205.0, 207.0, "Go grab it", [0.61, 0.62, 0.60]),
+        _seg(300.0, 301.0, "Thank you.", [0.10, 0.14]),
+    ]
+    kept, dropped = filter_segments(
+        [aligned_singing, aligned_shout, aligned_ghost],
+        diar,
+        duration_s=1200.0,
+        allow_music=True,
+        reference_segments=ref,
+        music_max_score=0.40,
+        ghost_score=0.25,
+    )
+    assert [s.text for s in kept] == ["Go grab it"]
+    assert {d["text"]: d["reason"] for d in dropped} == {"la la": "music_singing", "Thank you.": "no_diar_low_conf"}

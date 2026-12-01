@@ -901,8 +901,11 @@ in both modes).
 
 **Music/hallucination filtering, unaligned timing snap, and speaker/gender guards.** After ASR (`stt.transcribe`),
 `stt.speech_filter.filter_segments` drops isolated Whisper boilerplate hallucinations, zero-diarization low-confidence
-ghosts, and music/singing windows (high diarized vocal activity with almost no recognized words, such as anime OP/ED
-without chapters; reported in `speech_filter.json`). When words come directly from ASR without forced alignment (e.g.
+ghosts, and music/singing windows (high diarized vocal activity with almost no recognized words and low ASR score,
+such as anime OP/ED without chapters; reported in `speech_filter.json`). On forced-aligned runs (Survivor / TAR
+`accurate` mode), Whisper's `reference_path` supplies per-word confidence (`reference_segments`) with stricter gates
+(`music_max_score=0.40`, `ghost_score=0.25`), filtering singing and silence ghosts (`"Thank you."`, `"Woo!"`) without
+dropping slow or noisy live speech. When words come directly from ASR without forced alignment (e.g.
 non-English Whisper or `fast` mode), `snap_words_to_speech` tightens stretched pause words, empty tails, and premature
 leading words against diarization turns and audio RMS energy so dubbing does not start ahead of the speech; CJK words
 join without artificial spaces (`stt.assemble.join_words`). For speaker/gender stability, `stt.season_voices` keeps

@@ -416,7 +416,18 @@ def _transcribe_steps(args: argparse.Namespace, media: Path, out: Path, logs: Pa
     segments, loop_words = collapse_repeats([Segment.from_dict(s) for s in asr_data["segments"]])
     if loop_words:
         log.info("Repetition guard removed %d looped words", loop_words)
-    segments, dropped_music = filter_segments(segments, diarization, duration, allow_music=not forced_aligned)
+    ref_segments: list[Segment] | None = None
+    if forced_aligned and reference_path is not None and reference_path.exists():
+        ref_segments = [Segment.from_dict(s) for s in load_json(reference_path).get("segments") or []]
+    segments, dropped_music = filter_segments(
+        segments,
+        diarization,
+        duration,
+        allow_music=not forced_aligned or bool(ref_segments),
+        reference_segments=ref_segments,
+        music_max_score=0.40 if forced_aligned else 0.65,
+        ghost_score=0.25 if forced_aligned else 0.50,
+    )
     filter_report = out / "speech_filter.json"
     if dropped_music:
         save_json(filter_report, {"dropped": dropped_music})

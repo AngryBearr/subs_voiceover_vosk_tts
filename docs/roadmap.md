@@ -19,20 +19,87 @@ by default, plus `обо`/`кое-` unstressed fix in `fill_dictionary_stress`),
 preview in `ui/line_preview.py`, and the 6-episode neighbor-pause scheduling audit keeping
 `voiceover/timeline.py` unchanged) are in `docs/history.md` and `docs/experiments.md`.
 
-### M5: generic voices, permanent identities and multiple shows — next
+### M5: generic voices, permanent identities and multiple shows — done (01.12.2026)
 
-- Use permanent `person_id`, not string names, as identity; reduce the remaining generic voices
-  with Survivor `voice_bank.identities` / `stitch` (the user's existing priority, detailed below).
-- Done 30.11 (M5A): tribe and group names such as Kalo are never people (`nonpersons`, on). Open (M5B):
-  the short-line subtitle repair (`subtitles.short_hint_repair`) is opt-in; S51 +3/905 and held-out S48
-  +2/2417 with no losses, S20 `>>` F1 unchanged; promote after a listening check.
-- Done 1.12 (M5B): permanent `person_id` in the voice bank (v1 read as is; S51 copy: 22/22 references resolve as
-  before). Done 1.12 (M5C): show profiles (`stt/shows.py`, `shows.<key>.settings.show`: subtitles-first,
-  `source_lang`, `cast_scope`, `merge_identities`, non-speech kept, OP/ED skipped, cast / card kind, core roles), the
-  `anime` profile, TAR team cards and cast prompt, own voices before stand-ins. Open: a real TAR replay (the TAR folder
-  is empty) and a first anime episode; then promote identities / stitch for Survivor after the S51 hidden-label check.
+- Completed M5A (`nonpersons` tribe/group guard, opt-in `subtitles.short_hint_repair`), M5B (permanent `person_id`
+  with v1 dual-read), M5C (show profiles `amazing race` / `anime`, TAR team cards, generic cast prompts, `source_lang`,
+  `subtitles_first`, `preserve_non_speech`, `skip_op_ed`, own voices before stand-ins), plus the 01.12 live runs on
+  TAR `S01E01` and Death Note Ep 01 (v1 → v2) with music/hallucination filtering (also on Survivor via reference
+  Whisper scores), speech-onset alignment, CJK joining, and speaker/gender stability guards (`docs/history.md`).
+- Remaining small M5 follow-ups folded into M6 below: promoting `subtitles.short_hint_repair: true` after listening
+  and multi-episode TAR S01 validation.
 
-## Remaining generic voices (the user's existing priority; M5)
+---
+
+## Milestone 6 (Next): Acoustic Hygiene, Clean Multi-Episode Voice Selection & Speaker/Gender Robustness
+
+Driven by the 01.12 live listening on Death Note v2 and TAR S01E01. Goal: **clean, natural, consistent character
+voices across reality TV, anime, and movies** — never cloning a character from a radio/TV/echoey/shouting clip
+(e.g. Light's mother in Death Note v2 inheriting a narrowband TV news clip from mixed cluster `S06`) and keeping
+speaker identity and gender stable through loudspeakers, crying, shouting, and voice imitations.
+
+### M6A — Acoustic Sound Classification & Speech vs Music/SFX Separation
+
+- **Problem:** Heuristic word-density + Whisper-score filtering catches OP/ED hallucinations and silence ghosts, but
+  still relies on ASR output and cannot cleanly classify singing vs speech with music, laughter, crying, screaming, or
+  radio/telephone/PA effects across arbitrary shows, anime, and movies.
+- **Plan:**
+  1. Benchmark a lightweight acoustic event / audio-tagging or speech-vs-music classifier (e.g. YAMNet / PANNs /
+     inaSpeechSegmenter / Silero-music or Demucs vocals-vs-accompaniment ratio) on real clips from Survivor (`S51`),
+     TAR (`S01E01`), and Death Note (OP/ED, background BGM dialogue, loudspeakers, alley screams).
+  2. Tag segments/frames with acoustic context (`clean_speech`, `speech_over_music`, `singing_only`, `band_limited_radio`,
+     `reverb_echo`, `scream_cry`) before ASR/diarization/reference-picking so:
+     - pure singing / music stretches never produce subtitles or voice-over (even without subtitles or chapters);
+     - `band_limited_radio` / `reverb_echo` / `scream_cry` clips are flagged so reference selection avoids them and
+       speaker/gender stages know the voice is acoustically distorted.
+
+### M6B — Clean Reference Selection, Anti-Radio/Anti-Echo Scoring & Multi-Episode Character Averaging
+
+- **Problem:** Today `voice_bank --export` and `own_voice` pick reference clips mostly by duration, speaker cosine,
+  and basic `music_db`/`calmness`. They do **not** reject narrowband TV/radio/PA audio, heavy room reverb/echo, or
+  mixed clusters (like `S06` in Death Note v2 merging a TV anchor and Light's mother → Light's mother sounded like a
+  radio broadcast). On single episodes of high-cast shows (TAR S01E01: 23 speakers), many people lack one long clean
+  solo stretch and fall back to noisy `own_voice` or generic stand-ins.
+- **Plan:**
+  1. **Acoustic cleanliness metrics in `stt/ref_quality.py`:** add objective, fast CPU/GPU quality features per
+     candidate utterance:
+     - **Bandwidth / radio-effect detector:** high-frequency roll-off ratio (energy in 4–8 kHz vs 0.3–3.4 kHz) and
+       low-frequency cut (<250 Hz) to detect telephone/TV/loudspeaker speech and heavily penalize or disqualify it as a
+       cloning reference when full-band speech exists.
+     - **Reverb / echo & neural speech quality:** dereverb / C50 clarity proxy and/or neural MOS (UTMOS / DNSMOS /
+       NISQA) + SNR after Demucs vocal separation, scoring every utterance of a person by cleanliness, steadiness, and
+       lack of echo/artifacts.
+  2. **All-utterances multi-episode character voice pool (shows, anime, movies):**
+     - Support scanning **N episodes (or a whole movie / arc)** to gather *all* utterances of each `person_id`
+       (respecting `merge_identities: false` for anime by matching on resolved character name/`person_id`, not raw
+       voice actor similarity across characters).
+     - **Acoustic outlier rejection & centroid averaging:** compute each character's clean acoustic centroid (excluding
+       narrowband/TV/echo/screaming outliers!), drop foreign-voice intrusions inside a cluster (splitting mixed
+       clusters like TV anchor vs Light's mother by combining speaker embedding + acoustic environment + gender!), and
+       rank candidate clips by `(closeness to clean centroid, bandwidth fullness, low reverb/MOS, calm manner)`.
+     - **Best-of-N clean reference synthesis:** build the cloning reference either from the single cleanest full-band
+       utterance or from a smooth stitched composite of the top 2–3 cleanest calm utterances across episodes, then
+       generate multi-take X-Voice `ru_samples` scored against the character's **averaged clean centroid** (not one
+       noisy clip!).
+  3. **Verify on real data + blind listening:** test on Death Note (re-checking Light's mother vs TV newsreader),
+     TAR `S01E01-E05` (multi-episode run replacing short `own_voice` and `standin_pool`), and Survivor `S51`/`S48`.
+
+### M6C — Speaker & Gender Robustness on Distorted Speech (Loudspeakers, Crying, Voice Imitation)
+
+- **Problem:** Remaining `review.json` errors come from (a) diarization merging opposite-gender voices during screams
+  or quiet off-screen lines (Death Note alley screams, brief female lines in male clusters), and (b) gender models
+  misfiring on band-limited loudspeakers, crying, or men imitating women.
+- **Plan:**
+  1. **Acoustic-aware gender & cluster splitting:** split clusters that contain two distinct high-confidence gender
+     or acoustic-environment sub-clusters (e.g. narrowband TV anchor vs full-band home voice in `S06`; screaming victim
+     vs biker in `S01`), before naming and `own_voice` extraction.
+  2. **Distorted-speech robustness for gender classification:** test data-augmented fine-tuning or calibration of the
+     gender classifier (`stt/line_gender.py`) with bandpass (300–3400 Hz), reverb, and pitch/emotion variations, plus
+     stronger scene-continuity / character-identity priors so a known character never flips gender when crying or
+     imitating another voice.
+  3. **Multi-episode TAR S01 benchmark (`E01-E05`):** run 3–5 episodes of `/media/angrybear/large_storage/Downloads/The Amazing Race Season 1 - 30/Season 01` together with the new guards and M6B clean reference selection to verify dramatic reduction in `standin_pool` usage and gender errors.
+
+## Remaining generic voices (tracked under M6B/M6C)
 
 After own-voice clones, `fill.voice: speaker` and `season_voices.guests: home` (all on by default since 21.11,
 `docs/history.md`, study of 20.11), what is left per season: mixed clusters (S20 34, S49 65, S50 36 lines),
@@ -53,12 +120,13 @@ unknown gender (S50 84: the tribe "Kalo" named as a person). Planned:
   (`output/exp_m2_20261129/ref_selection/`: Russell, Parvati, Richard Hatch, Brady, Ana, Alexis).
 - Voiced seasons awaiting listening (see the run-state notes): S51 re-voiced 23.11, S48, S01E01, S20 rebuild.
 
-## Other shows: The Amazing Race (M5)
+## Other shows: The Amazing Race (follow-up under M6C)
 
-Code done 1.12 (M5C, `docs/history.md`): the team-card parser, the generic cast prompt (`cast_kind: teams`), the
-own-voice fallback before stand-ins. Not done: a real replay and a whole season — `/media/angrybear/new_large_storage/
-The Amazing Race` is empty; copy the episodes there, run `stt.run --prepare` on S01, check the team-card hints in
-`speakers.json` and the own-voice share, then listen.
+Code done 01.12 (M5C, `docs/history.md`) and single-episode live replay done on `S01E01` (`output/stt_demo_m5/`):
+team-card parser, `cast_kind: teams`, 93/94 Stremio SDH labels pinned, 93.3% cloned lines. Next (under M6C):
+run 3–5 episodes of `/media/angrybear/large_storage/Downloads/The Amazing Race Season 1 - 30/Season 01` together
+so `voice_bank` and `season_voices` gather clean multi-episode clips instead of short `own_voice` / `standin_pool`
+fallbacks.
 
 ## Smaller open items
 

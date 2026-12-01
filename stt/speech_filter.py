@@ -73,6 +73,7 @@ def filter_segments(
     duration_s: float,
     *,
     allow_music: bool = True,
+    reference_segments: list[Segment] | None = None,
     window_s: float = 15.0,
     min_music_diar_s: float = 8.0,
     max_music_wps: float = 0.45,
@@ -84,10 +85,12 @@ def filter_segments(
 ) -> tuple[list[Segment], list[dict[str, Any]]]:
     """Drop music/singing fragments and isolated Whisper hallucinations; return ``(kept, dropped_report)``.
 
-    ``music_singing`` only fires when ``allow_music`` is true (unaligned raw ASR) AND the short
-    fragment inside a long diarized vocal span has both very low word density and low ASR word
-    confidence (``mean_score < music_max_score``), so genuine slow high-confidence dialogue is never
-    removed.
+    ``music_singing`` only fires when ``allow_music`` is true AND the short fragment inside a long
+    diarized vocal span has both very low word density and low ASR word confidence
+    (``mean_score < music_max_score``), so genuine slow high-confidence dialogue is never removed.
+    When ``segments`` come from forced alignment (no per-word ASR scores), pass ``reference_segments``
+    from Whisper so confidence is still measured accurately (allowing safe music/ghost filtering on
+    Survivor/TAR ``accurate`` runs too).
     """
     turns = sorted(diarization.turns, key=lambda t: t.start)
     if not segments:
@@ -109,7 +112,14 @@ def filter_segments(
     max_len = max((t.end - t.start for t in turns), default=0.0)
     all_words = sorted((w for s in segments for w in s.words), key=lambda w: w.start)
     w_starts = [w.start for w in all_words]
-    w_ends = [w.end for w in all_words]
+    w_max_len = max((w.end - w.start for w in all_words), default=0.0)
+
+    ref_words = sorted(
+        (w for s in (reference_segments or ()) for w in s.words if w.score is not None),
+        key=lambda w: w.start,
+    )
+    ref_starts = [w.start for w in ref_words]
+    ref_max_len = max((w.end - w.start for w in ref_words), default=0.0)
 
     kept: list[Segment] = []
     dropped: list[dict[str, Any]] = []
@@ -120,11 +130,16 @@ def filter_segments(
         ov_ratio = ov / seg_dur
         w0, w1 = max(0.0, st - window_s), en + window_s
         local_diar_s = _overlap_duration(turns, t_starts, max_len, w0, w1)
-        lo_w = bisect.bisect_left(w_ends, w0)
+        lo_w = bisect.bisect_left(w_starts, w0 - w_max_len)
         hi_w = bisect.bisect_right(w_starts, w1)
         local_words = sum(1 for k in range(lo_w, hi_w) if all_words[k].end > w0 and all_words[k].start < w1)
         wps = local_words / max(local_diar_s, 1.0)
         scores = [w.score for w in seg.words if w.score is not None]
+        if not scores and ref_words:
+            lo_r = bisect.bisect_left(ref_starts, st - ref_max_len)
+            hi_r = bisect.bisect_right(ref_starts, en)
+            scores = [ref_words[k].score for k in range(lo_r, hi_r)
+                      if ref_words[k].end > st and ref_words[k].start < en and ref_words[k].score is not None]
         mean_score = float(sum(scores) / len(scores)) if scores else None
         n_words = len(seg.words) if seg.words else len(seg.text.split())
         at_edge = st < edge_s or (duration_s > 0 and en > duration_s - edge_s)
