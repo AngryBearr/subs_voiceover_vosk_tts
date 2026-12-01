@@ -8,14 +8,20 @@ Two users:
 * ``stt.ru_samples`` ranks the Russian takes also by how close their manner (pitch, expressiveness, dynamics, tempo) is
   to the English clip (idea from the Selectel article on TTS references).
 
+* ``stt.voice_bank.export_references`` also scores clips against a robust centroid of the person's prints
+  (``clean_cloning_centroid``) and charges radio / reverb / scream tags of ``stt.acoustic`` (``acoustic_penalty``,
+  ``span_acoustic_penalty``), so a clip that sounds like a TV, a hall or a shout is not cloned.
+
 No model and no new dependency: the pitch is a small YIN (de Cheveigné & Kawahara, 2002) over 16 kHz frames, activity
 is relative frame loudness. The numbers are proxies, not a learned quality score.
 """
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -217,12 +223,14 @@ def measure_speech_manner(audio: np.ndarray, sample_rate: int, text: str = "") -
     return out
 
 
-def manner_similarity(ref_manner: dict[str, Any], cand_manner: dict[str, Any], tempo_ratio: float = 1.0) -> float:
+def manner_similarity(ref_manner: dict[str, Any], cand_manner: dict[str, Any],
+                      tempo_ratio: float | None = 1.0) -> float:
     """0..1: how close a candidate (a Russian take) is spoken to the reference (the English clip).
 
     Compares pitch (median, in semitones), expressiveness (pitch IQR), dynamics (loudness p90-p10) and tempo
     (log ratio of syllables per second against the expected ``tempo_ratio`` of candidate to reference, when both
-    have a tempo); a part missing on either side is left out. 0.0 when no part can be compared."""
+    have a tempo); a part missing on either side is left out. ``tempo_ratio=None`` (a source language whose syllable
+    rate says nothing about the Russian one, e.g. Japanese) leaves the tempo out. 0.0 when no part can be compared."""
     def value(manner: dict[str, Any], key: str, *, allow_zero: bool = False) -> float:
         x = manner.get(key)
         if not isinstance(x, (int, float)) or isinstance(x, bool):
@@ -241,10 +249,280 @@ def manner_similarity(ref_manner: dict[str, Any], cand_manner: dict[str, Any], t
         if math.isfinite(a) and math.isfinite(b):
             diffs[part] = abs(a - b)
     a, b = value(ref_manner, "syllables_per_sec"), value(cand_manner, "syllables_per_sec")
-    if math.isfinite(a) and math.isfinite(b):
-        diffs["tempo"] = abs(math.log(b / (a * tempo_ratio)))
+    ratio = float(tempo_ratio) if tempo_ratio is not None else math.nan
+    if math.isfinite(a) and math.isfinite(b) and math.isfinite(ratio) and ratio > 0.0:
+        diffs["tempo"] = abs(math.log(b / (a * ratio)))
     if not diffs:
         return 0.0
     total = sum(MANNER_WEIGHTS[k] for k in diffs)
     score = sum(MANNER_WEIGHTS[k] * math.exp(-(d / MANNER_TOLERANCE[k]) ** 2) for k, d in diffs.items()) / total
     return round(float(score), 4)
+
+
+# --- acoustic hygiene of cloning references (M6B) -----------------------------------------------------------------
+# A clip that sounds like a TV / radio / phone (band-limited), a hall (reverb) or a scream teaches the voice clone that
+# sound. The tags come from ``stt.acoustic`` (an ``AcousticProfile`` or its saved dict); the penalties below are
+# subtracted from a candidate's rank (``stt.voice_bank.candidate_rank``) and the Russian sample ranking.
+
+RADIO_PENALTY_WEIGHT = 0.35
+REVERB_PENALTY_WEIGHT = 0.18
+SCREAM_PENALTY_WEIGHT = 0.22
+HARD_RADIO_SCORE = 0.75  # an active band-limited tag this strong: use the clip only when nothing else is left
+PENALTY_TAGS = ("band_limited_radio", "reverb_proxy", "scream_cry")
+# (penalty key, tag, weight, score where the penalty starts)
+_PENALTY_PARTS = (("radio", "band_limited_radio", RADIO_PENALTY_WEIGHT, 0.30),
+                  ("reverb", "reverb_proxy", REVERB_PENALTY_WEIGHT, 0.35),
+                  ("scream", "scream_cry", SCREAM_PENALTY_WEIGHT, 0.35))
+CENTROID_PENALTY_DECAY = 2.0  # weight of a print = exp(-decay * penalty)
+
+
+def _empty_penalty() -> dict[str, Any]:
+    return {"radio": 0.0, "reverb": 0.0, "scream": 0.0, "total": 0.0, "flags": [], "hard_radio": False}
+
+
+def _tag_view(profile: Any, name: str) -> tuple[bool, float, str] | None:
+    """(active, score, status) of one tag of an ``AcousticProfile`` or its dict; None when the tag is absent."""
+    tags = profile.get("tags") if isinstance(profile, Mapping) else getattr(profile, "tags", None)
+    if not isinstance(tags, Mapping):
+        return None
+    tag = tags.get(name)
+    if tag is None:
+        return None
+    if isinstance(tag, Mapping):
+        active, score, status = tag.get("active"), tag.get("score"), tag.get("status")
+    else:
+        active, score, status = (getattr(tag, "active", False), getattr(tag, "score", 0.0),
+                                 getattr(tag, "status", "unknown"))
+    try:
+        value = float(score) if score is not None else 0.0
+    except (TypeError, ValueError):
+        value = 0.0
+    if not math.isfinite(value):
+        value = 0.0
+    return bool(active), value, str(status or "unknown")
+
+
+def acoustic_penalty(profile: Any) -> dict[str, Any]:
+    """Compute reference-cloning acoustic penalties from an AcousticProfile or its serialized dict.
+
+    Returns ``{"radio", "reverb", "scream", "total", "flags", "hard_radio"}``: each penalty is its weight times the
+    tag score above a start point, scaled to 0..1 (radio from 0.30, reverb and scream from 0.35), only for a tag
+    measured with status ``"ok"`` (an ``"unknown"`` reverb proxy costs nothing). ``flags``: the active ``"ok"`` tags
+    among ``PENALTY_TAGS``; ``hard_radio``: an active ``"ok"`` band-limited tag of at least ``HARD_RADIO_SCORE``.
+    All zeros for None or an empty profile."""
+    out = _empty_penalty()
+    if not profile:
+        return out
+    for key, tag, weight, start in _PENALTY_PARTS:
+        view = _tag_view(profile, tag)
+        if view is None:
+            continue
+        active, score, status = view
+        if status != "ok":  # an unmeasured tag costs nothing and raises no flag
+            continue
+        out[key] = round(weight * float(np.clip((score - start) / (1.0 - start), 0.0, 1.0)), 4)
+        if active:
+            out["flags"].append(tag)
+        if tag == "band_limited_radio":
+            out["hard_radio"] = bool(active and score >= HARD_RADIO_SCORE)
+    out["total"] = round(out["radio"] + out["reverb"] + out["scream"], 4)
+    return out
+
+
+def _cap_scene_weights(weights: np.ndarray, scenes: Sequence[str], cap_share: float) -> np.ndarray:
+    """Scale the items of each scene so that no scene holds more than ``cap_share`` of the total weight.
+
+    Overweight scenes are brought to exactly ``cap_share`` of the final total (a fixed point: scaling one scene down
+    lowers the total, so a scene may need to join the capped ones on the next pass). When the capped scenes alone
+    would need the whole weight, every scene gets an equal share instead (``n * cap_share >= 1`` by the caller)."""
+    out = weights.astype(np.float64).copy()
+    names = sorted(set(scenes))
+    members = {s: np.array([i for i, x in enumerate(scenes) if x == s]) for s in names}
+    totals = {s: float(out[members[s]].sum()) for s in names}
+    capped: set[str] = set()
+    for _ in range(len(names) + 1):
+        free = sum(totals[s] for s in names if s not in capped)
+        room = 1.0 - len(capped) * cap_share
+        if free <= 0.0 or room <= 1e-12:
+            target_total = None
+        else:
+            target_total = free / room
+        if target_total is None:
+            capped = set(names)
+            break
+        grown = {s for s in names if s not in capped and totals[s] > cap_share * target_total * (1 + 1e-9)}
+        if not grown:
+            break
+        capped |= grown
+    free = sum(totals[s] for s in names if s not in capped)
+    room = 1.0 - len(capped) * cap_share
+    if capped == set(names) or free <= 0.0 or room <= 1e-12:
+        for s in names:  # every scene the same share
+            if totals[s] > 0:
+                out[members[s]] *= 1.0 / totals[s]
+        return out
+    final_total = free / room
+    for s in capped:
+        if totals[s] > 0:
+            out[members[s]] *= cap_share * final_total / totals[s]
+    return out
+
+
+def clean_cloning_centroid(
+    vectors: Sequence[np.ndarray | Sequence[float]],
+    weights: Sequence[float] | None = None,
+    *,
+    scenes: Sequence[str] | None = None,
+    penalties: Sequence[float] | None = None,
+    outlier_cos: float = 0.45,
+    max_scene_share: float = 0.35,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Robust clean cloning centroid (separate from season_voices recognition centroids).
+
+    The voice a reference clip is scored against: one contaminated print (a radio scene, a mislabeled cluster) must not
+    pull the choice. Steps: unit vectors; weights (default 1, ``exp(-2 * penalty)`` with ``penalties``); the medoid
+    (highest weighted cosine to all); prints under ``outlier_cos`` to the medoid dropped; with ``scenes`` (episodes)
+    spanning two or more, no scene holds more than ``max_scene_share`` of the weight (0.60 with only two scenes);
+    the unit weighted mean of the rest.
+
+    Returns ``(centroid, {"medoid", "kept", "dropped", "mean_cos", "sha1"})``: ``mean_cos`` is the mean cosine of the
+    kept prints to the centroid, ``sha1`` a short digest of the rounded centroid (which voice a clip was chosen for).
+    The medoid is chosen on scene-capped weights and without each print's similarity to itself, so one heavy print
+    (a long foreign span, a big mislabeled cluster) cannot win it by its own weight; near ties go to the heavier print,
+    then the lower index. Vectors with NaN / inf or a zero norm are left out (``medoid``, ``kept`` and ``dropped``
+    count the remaining ones by their original index / number).
+
+    Returns ``(centroid, {"medoid", "kept", "dropped", "mean_cos", "sha1"})``: ``mean_cos`` is the mean cosine of the
+    kept prints to the centroid, ``sha1`` a short digest of the rounded centroid (which voice a clip was chosen for).
+    Raises ``ValueError`` without vectors, without a valid non-zero vector, with ``max_scene_share`` outside (0, 1],
+    or with ``weights`` / ``scenes`` / ``penalties`` of another length."""
+    if len(vectors) == 0:
+        raise ValueError("clean_cloning_centroid: no vectors")
+    if not (math.isfinite(float(max_scene_share)) and 0.0 < float(max_scene_share) <= 1.0):
+        raise ValueError(f"clean_cloning_centroid: max_scene_share {max_scene_share} not in (0, 1]")
+    raw = np.stack([np.asarray(v, dtype=np.float64).reshape(-1) for v in vectors])
+    n_all = len(raw)
+    for label, seq in (("weights", weights), ("scenes", scenes), ("penalties", penalties)):
+        if seq is not None and len(seq) != n_all:
+            raise ValueError(f"clean_cloning_centroid: {len(seq)} {label} for {n_all} vectors")
+    finite = np.isfinite(raw).all(axis=1)
+    norms = np.linalg.norm(np.where(finite[:, None], raw, 0.0), axis=1)
+    valid = np.flatnonzero(finite & (norms > 0))
+    if valid.size == 0:
+        raise ValueError("clean_cloning_centroid: no valid non-zero vectors")
+    unit = raw[valid] / norms[valid][:, None]
+    n = len(unit)
+
+    def digest(c: np.ndarray) -> str:
+        # + 0.0 turns -0.0 into +0.0, so the same voice always gets the same digest
+        return hashlib.sha1((np.round(c, 5) + 0.0).astype(np.float32).tobytes()).hexdigest()[:12]
+
+    if n == 1:
+        centroid = unit[0]
+        return centroid, {"medoid": int(valid[0]), "kept": 1, "dropped": int(n_all - 1), "mean_cos": 1.0,
+                          "sha1": digest(centroid)}
+    w = np.ones(n) if weights is None else np.asarray([float(weights[i]) for i in valid], dtype=np.float64)
+    w = np.where(np.isfinite(w) & (w > 0), w, 1e-6)
+    if penalties is not None:
+        pen_raw = [float(penalties[i]) for i in valid]
+        pen = np.asarray([max(0.0, x) if math.isfinite(x) else 0.0 for x in pen_raw])
+        w = w * np.exp(-CENTROID_PENALTY_DECAY * pen)
+    valid_scenes = None if scenes is None else [str(scenes[i]) for i in valid]
+
+    def capped(weights_now: np.ndarray, scene_names: Sequence[str] | None) -> np.ndarray:
+        if scene_names is None:
+            return weights_now
+        n_scenes = len(set(scene_names))
+        if n_scenes < 2:
+            return weights_now
+        cap_share = max_scene_share if n_scenes >= 3 else max(max_scene_share, 0.60)
+        return _cap_scene_weights(weights_now, scene_names, cap_share)
+
+    sims = unit @ unit.T
+    w_medoid = capped(w, valid_scenes)
+    scores = (sims - np.eye(n)) @ w_medoid  # without the diagonal: a print does not vote for itself
+    best = float(scores.max())
+    tied = np.flatnonzero(scores >= best - 1e-9)
+    medoid = int(min(tied, key=lambda i: (-float(w_medoid[i]), int(i))))
+    keep = np.flatnonzero(sims[:, medoid] >= outlier_cos)
+    if medoid not in keep:
+        keep = np.sort(np.append(keep, medoid))
+    kept_w = capped(w[keep], None if valid_scenes is None else [valid_scenes[i] for i in keep])
+    mean = (unit[keep] * kept_w[:, None]).sum(axis=0)
+    norm = float(np.linalg.norm(mean))
+    centroid = mean / norm if norm > 0 else unit[medoid]
+    mean_cos = float(np.mean(unit[keep] @ centroid))
+    return centroid, {"medoid": int(valid[medoid]), "kept": int(len(keep)), "dropped": int(n_all - len(keep)),
+                      "mean_cos": round(mean_cos, 4), "sha1": digest(centroid)}
+
+
+def _cue_profiles(acoustic_data: Mapping[str, Any]) -> Mapping[str, Any]:
+    cues = acoustic_data.get("cues")
+    return cues if isinstance(cues, Mapping) else {}
+
+
+def span_acoustic_penalty(
+    acoustic_data: Mapping[str, Any] | None,
+    cues: Sequence[Mapping[str, Any]],
+    start_s: float,
+    end_s: float,
+    *,
+    speaker: str | Collection[str] | None = None,
+) -> dict[str, Any]:
+    """Aggregate pre-separation acoustic penalty over cues overlapping [start_s, end_s] (seconds).
+
+    ``acoustic_data`` is a loaded ``acoustic.json`` (profiles keyed by the cue's ``index``, else its position);
+    ``cues`` are the episode's records (``start`` / ``end`` in ms, as ``subs.en.json``). The radio, reverb and scream
+    penalties are averaged over the overlapping cues (of ``speaker`` when given), weighted by overlap; ``flags`` is the
+    union of active tags; ``hard_radio`` needs band-limited speech in at least half of that time and a strongest
+    band-limited score of ``HARD_RADIO_SCORE``. Same shape as ``acoustic_penalty``; all zeros without data or cues."""
+    out = _empty_penalty()
+    if not acoustic_data:
+        return out
+    profiles = _cue_profiles(acoustic_data)
+    if not profiles:
+        return out
+    ids = None if speaker is None else ({speaker} if isinstance(speaker, str) else set(speaker))
+    total = 0.0
+    sums = {"radio": 0.0, "reverb": 0.0, "scream": 0.0}
+    radio_active_s = 0.0
+    radio_max = 0.0
+    flags: list[str] = []
+    for pos, cue in enumerate(cues):
+        if ids is not None and cue.get("speaker") not in ids:
+            continue
+        try:
+            a, b = float(cue["start"]) / 1000.0, float(cue["end"]) / 1000.0
+        except (KeyError, TypeError, ValueError):
+            continue
+        overlap = min(b, end_s) - max(a, start_s)
+        if overlap <= 0:
+            continue
+        key = cue.get("index", pos)
+        profile = profiles.get(str(key))
+        if profile is None:  # keyed exactly as stt.acoustic.analyze_cues writes it: int(index) (5.0 -> "5"), else
+            try:  # the position
+                norm_key = int(key)
+            except (TypeError, ValueError, OverflowError):
+                norm_key = pos
+            if str(norm_key) != str(key):
+                profile = profiles.get(str(norm_key))
+        if not profile:
+            continue
+        pen = acoustic_penalty(profile)
+        total += overlap
+        for k in sums:
+            sums[k] += overlap * pen[k]
+        flags += [f for f in pen["flags"] if f not in flags]
+        radio = _tag_view(profile, "band_limited_radio")
+        if radio is not None and radio[0] and radio[2] == "ok":
+            radio_active_s += overlap
+            radio_max = max(radio_max, radio[1])
+    if total <= 0:
+        return out
+    for k, value in sums.items():
+        out[k] = round(value / total, 4)
+    out["total"] = round(out["radio"] + out["reverb"] + out["scream"], 4)
+    out["flags"] = [t for t in PENALTY_TAGS if t in flags]
+    out["hard_radio"] = bool(radio_active_s / total >= 0.5 and radio_max >= HARD_RADIO_SCORE)
+    return out

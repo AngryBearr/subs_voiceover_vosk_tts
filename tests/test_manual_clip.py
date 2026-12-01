@@ -627,3 +627,37 @@ def test_missing_export_checks_person_id_after_rename_and_for_same_name_people(
     both = voice_bank.export_references(bank, refs, "cpu", missing=True)
     assert len(both) == 2 and {r["person_id"] for r in both} == {pid, p2}
     assert len({r["wav"] for r in both}) == 2
+
+
+# --- M6B: people of the reference pool only ---------------------------------------------------------------------
+
+
+def _pool_bank(tmp_path: Path) -> VoiceBank:
+    bank = VoiceBank(tmp_path / "S.voices.json")
+    for episode in ("e1", "e2"):
+        card = {"id": "S01", "name": "Kim Spradlin", "name_source": "subtitles", "gender": "female",
+                "speech_s": 7.0, "embedding": list(_dim(0)), "cues": 4}
+        bank.add_episode(episode, [card], [], embedding_model=voice_bank.embedding_model_name(FakeEmbedder()))
+    assert bank.prints == [] and len(bank.ref_pool) == 2
+    return bank
+
+
+def test_manual_clip_of_a_pool_only_person_is_checked_and_saved_under_their_id(
+    tmp_path: Path, media_reader: None,
+) -> None:
+    bank = _pool_bank(tmp_path)
+    clip = manual_clip.make_manual_clip(_video(tmp_path), [(10.0, 16.0)], tmp_path / "c.wav", models=FakeModels(),
+                                        bank=bank, person="Kim Spradlin")
+    assert clip.similarity == 1.0  # compared with her pool entries (loud audio sounds like person 0)
+    assert manual_clip._known_gender(bank, "Kim Spradlin") == "female"
+    entry = manual_clip.save_manual_clip(tmp_path / "refs", "Kim Spradlin", clip, bank=bank)
+    assert entry["person_id"] == bank.find_person("Kim Spradlin") and entry["gender"] == "female"
+
+
+def test_manual_clip_similarity_uses_only_prints_of_the_embedder_space(tmp_path: Path, media_reader: None) -> None:
+    bank = VoiceBank(tmp_path / "S.voices.json")
+    bank.ref_pool.append({"episode": "e1", "speaker": "S01", "name": "Kim Spradlin", "gender": "female",
+                          "speech_s": 7.0, "embedding": list(_dim(0)), "embedding_model": "another-model"})
+    clip = manual_clip.make_manual_clip(_video(tmp_path), [(10.0, 16.0)], tmp_path / "c.wav", models=FakeModels(),
+                                        bank=bank, person="Kim Spradlin")
+    assert clip.similarity is None  # nothing comparable: no warning built on another model's prints

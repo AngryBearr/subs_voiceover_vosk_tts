@@ -260,8 +260,8 @@ def make_manual_clip(media: Path, ranges: list[tuple[float, float]], out_wav: Pa
         warnings.append(f"Речи всего {duration:.1f} с: клонирование лучше работает на 6-10 секундах, "
                         "добавьте ещё отрезок.")
     similarity: float | None = None
-    same_person_prints = ([p for p in bank.prints if person and same_key(person_key(p) or "", person)]
-                          if bank else [])
+    # the person's prints and reference-pool entries (somebody heard only briefly per episode has no print)
+    same_person_prints = bank.person_entries(bank.find_person(person), person) if bank and person else []
     mine = [_unit(p["embedding"])
             for p in voice_bank._same_space(same_person_prints, voice_bank.embedding_model_name(models.embedder))]
     if mine:
@@ -283,10 +283,11 @@ def make_manual_clip(media: Path, ranges: list[tuple[float, float]], out_wav: Pa
 
 
 def _known_gender(bank: VoiceBank | None, name: str) -> str | None:
-    """Gender from the bank's prints, else from the season cast file next to the bank."""
+    """Gender from the bank's prints and reference pool, else from the season cast file next to the bank."""
     if bank is None:
         return None
-    person = next((p for p in bank.people() if same_key(person_key(p) or "", name)), None)
+    person = next((p for p in bank.reference_people()
+                   if same_key(person_key(p) or "", name, bank.merge_identities)), None)
     if person and person.get("gender") in ("male", "female"):
         return str(person["gender"])
     cast = bank.path.with_name(bank.path.name.replace(".voices.json", ".cast.json"))
@@ -325,7 +326,7 @@ def save_manual_clip(refs_dir: Path, name: str, clip: ManualClip | Path, *, text
     text = (text if text is not None else clip.text if isinstance(clip, ManualClip) else "") or ""
     if not text.strip():
         raise ValueError("Нужен текст клипа: впишите, что в нём говорят.")
-    person = voice_bank.find_entry(bank.people(), name, bank) if bank else None
+    person = voice_bank.find_entry(bank.reference_people(), name, bank) if bank else None
     refs_dir.mkdir(parents=True, exist_ok=True)
     refs_list = voice_bank.load_json_list(refs_dir / "references.json")
     existing = voice_bank.find_entry(refs_list, person or name, bank)

@@ -241,7 +241,9 @@ def test_prints_for_people_named_by_subtitles_or_season_voices(tmp_path: Path) -
     assert prints["Sean Kenniff"]["speaker"] == "S02" and prints["Sean Kenniff"]["source"] == "subtitles"
     assert prints["Sean Kenniff"]["speech_s"] == 30.0 and len(prints["Sean Kenniff"]["embedding"]) == 8
     assert prints["Richard Hatch"]["embedding"] == [float(x) for x in _vec(1)]  # the card's own print is kept
-    assert len(calls) == 6  # one embedding per long cue of Sean only
+    assert len(calls) == 8  # one embedding per long cue of Sean (6) and of Dirk (2: his 8 s go to the reference pool)
+    pool = VoiceBank.load(bank_path).ref_pool
+    assert [(p["name"], p["speaker"], p["speech_s"]) for p in pool] == [("Dirk Been", "S03", 8.0)]
     # speakers.json is not touched: the season voices stage compares it with what it would write
     import json
     assert json.loads((folder / "speakers.json").read_text())[1]["embedding"] is None
@@ -664,3 +666,179 @@ def test_a_cast_alias_on_a_card_finds_the_person_of_the_other_spelling(tmp_path:
     later = _speaker("S04", "Kilby", _vec(1, 0.1, base=1))  # same_person cannot tell: only the cast can
     bank.add_episode("ep2", [later], [], cast=cast)
     assert later["person_id"] == first["person_id"] and bank.data["next_person_id"] == 2
+
+
+# --- M6B: reference pool of briefly heard people -------------------------------------------------------------------
+
+def _short(sid: str, name: str, emb: list[float], speech_s: float = 7.0) -> dict[str, Any]:
+    return {"id": sid, "name": name, "name_source": "subtitles", "gender": "female", "speech_s": speech_s,
+            "embedding": emb, "cues": 4}
+
+
+def test_short_speakers_go_to_the_reference_pool_not_to_prints(tmp_path: Path) -> None:
+    path = tmp_path / "S.voices.json"
+    bank = VoiceBank(path)
+    emb = _vec(3)
+    for episode in ("E01", "E02"):
+        cards = [_short("S01", "Kim Spradlin", emb), _short("S02", "Tiny Voice", _vec(9), speech_s=3.0)]
+        assert bank.add_episode(episode, cards, []) == 0
+        assert cards[0]["person_id"] and "person_id" not in cards[1]
+    assert bank.prints == [] and len(bank.ref_pool) == 2
+    assert len({p["person_id"] for p in bank.ref_pool}) == 1
+    assert bank.match(emb, "E03") == [] and bank.match_identities(emb, "E03") == []
+    assert voice_bank.recheck(bank) == [] and bank.people() == []
+    people = bank.reference_people()
+    assert [(p["name"], p["episodes"], p["speech_s"]) for p in people] == [("Kim Spradlin", ["E01", "E02"], 14.0)]
+    bank.add_episode("E01", [_short("S01", "Kim Spradlin", emb)], [])  # a rerun replaces, never doubles
+    assert len(bank.ref_pool) == 2
+    bank.save()
+    again = VoiceBank.load(path)
+    assert again.ref_pool == bank.ref_pool and again.reference_people()[0]["person_id"] == people[0]["person_id"]
+
+
+def test_one_episode_of_short_speech_is_not_enough_for_a_clip(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "S.voices.json")
+    bank.add_episode("E01", [_short("S01", "Kim Spradlin", _vec(3))], [])
+    assert bank.ref_pool and bank.reference_people() == []  # 7 s < MIN_POOL_TOTAL_S
+    bank.add_episode("E02", [_speaker("S01", "Kim Spradlin", _vec(3))], [])  # a print elsewhere: always a person
+    assert [p["speech_s"] for p in bank.reference_people()] == [67.0]
+    assert [p["speech_s"] for p in bank.people()] == [60.0]  # people() stays prints only
+
+
+def test_v1_bank_without_a_pool_is_not_rewritten(tmp_path: Path) -> None:
+    path = tmp_path / "S.voices.json"
+    raw = json.dumps({"schema": voice_bank.SCHEMA, "prints": [], "conflicts": []}).encode()
+    path.write_bytes(raw)
+    bank = VoiceBank.load(path)
+    assert bank.ref_pool == [] and bank.reference_people() == []
+    assert path.read_bytes() == raw
+
+
+def test_pool_keeps_two_characters_of_one_voice_actor_apart(tmp_path: Path) -> None:
+    """Anime (merge_identities off): two characters with one voice never share a pool person."""
+    bank = VoiceBank(tmp_path / "S.voices.json", merge_identities=False)
+    voice = _vec(5)
+    for episode in ("E01", "E02"):
+        bank.add_episode(episode, [_short("S01", "Naruto Uzumaki", voice), _short("S02", "Boruto Uzumaki", voice)], [])
+    pids = {p["name"]: p["person_id"] for p in bank.ref_pool}
+    assert len(set(pids.values())) == 2
+    people = {p["name"]: p for p in bank.reference_people()}
+    assert set(people) == {"Naruto Uzumaki", "Boruto Uzumaki"}
+    assert all(p["speech_s"] == 14.0 for p in people.values())
+    assert {p["person_id"] for p in bank.person_entries(pids["Naruto Uzumaki"], "Naruto Uzumaki")} == \
+        {pids["Naruto Uzumaki"]}
+
+
+# --- M6B review fixes: the reference pool's life cycle -------------------------------------------------------------
+
+def _anon(sid: str, identity: str, emb: list[float], speech_s: float) -> dict[str, Any]:
+    return {"id": sid, "name": None, "identity": identity, "gender": "male", "speech_s": speech_s,
+            "embedding": emb, "cues": 4}
+
+
+def test_crossing_the_print_threshold_keeps_the_person_id(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "S.voices.json")
+    emb = _vec(4)
+    card = _short("S01", "Kim Spradlin", emb)
+    bank.add_episode("E01", [card], [])  # 7 s: pool
+    pid = card["person_id"]
+    grown = _short("S01", "Kim Spradlin", emb, speech_s=30.0)
+    bank.add_episode("E01", [grown], [])  # rerun, 30 s: a print now
+    assert grown["person_id"] == pid and bank.prints[0]["person_id"] == pid and bank.ref_pool == []
+    shrunk = _short("S01", "Kim Spradlin", emb)
+    bank.add_episode("E01", [shrunk], [])  # and back to the pool
+    assert shrunk["person_id"] == pid and bank.ref_pool[0]["person_id"] == pid and bank.prints == []
+
+
+def test_an_anonymous_pool_voice_named_on_a_rerun_keeps_its_id(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "S.voices.json")
+    emb = _vec(6)
+    anon = _anon("S01", "V01", emb, 7.0)
+    bank.add_episode("E01", [anon], [])
+    pid = anon["person_id"]
+    named = _short("S01", "Parvati Shallow", emb, speech_s=30.0)  # V01 -> a name, and long enough for a print
+    bank.add_episode("E01", [named], [])
+    assert named["person_id"] == pid and bank.registry[pid]["display_name"] == "Parvati Shallow"
+
+
+def test_a_stale_pool_entry_is_marked(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "S.voices.json")
+    bank.add_episode("E01", [{**_short("S01", "Kim Spradlin", _vec(3)), "embedding_stale": True}], [])
+    assert bank.ref_pool[0]["stale"] is True
+    bank.add_episode("E01", [_short("S01", "Kim Spradlin", _vec(3))], [])
+    assert "stale" not in bank.ref_pool[0]
+
+
+def test_rename_reaches_pool_entries(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "S.voices.json")
+    for episode in ("E01", "E02"):
+        bank.add_episode(episode, [_short("S01", "Kim Spradln", _vec(3))], [])
+    pid = bank.rename_person("Kim Spradln", "Kim Spradlin")
+    assert {p["name"] for p in bank.ref_pool} == {"Kim Spradlin"}
+    assert [p["name"] for p in bank.reference_people()] == ["Kim Spradlin"] and bank.find_person("Kim Spradlin") == pid
+
+
+def test_a_v1_table_is_rebuilt_with_pool_only_people(tmp_path: Path) -> None:
+    path = tmp_path / "S.voices.json"
+    pool = [{"episode": ep, "speaker": "S01", "name": "Kim Spradlin", "identity": None, "gender": "female",
+             "speech_s": 7.0, "embedding": _vec(3)} for ep in ("E01", "E02")]
+    pool.append({"episode": "E01", "speaker": "S02", "name": None, "identity": "V04", "gender": "male",
+                 "speech_s": 7.0, "embedding": _vec(8)})
+    path.write_text(json.dumps({"schema": voice_bank.SCHEMA, "prints": [], "conflicts": [], "ref_pool": pool}),
+                    encoding="utf-8")
+    bank = VoiceBank.load(path)
+    assert bank.find_person("Kim Spradlin") is not None and bank.find_person("V04") is not None
+    assert [p["name"] for p in bank.reference_people()] == ["Kim Spradlin"]
+    assert bank.new_identity() == "V05"  # pool identities are taken too
+
+
+def test_person_entries_respect_merge_identities_off(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "S.voices.json", merge_identities=False)
+    bank.ref_pool.append({"episode": "E01", "speaker": "S01", "name": "Jon Misch", "embedding": _vec(1)})
+    assert bank.person_entries(None, "John Misch") == []
+    merged = VoiceBank(tmp_path / "M.voices.json")
+    merged.ref_pool.append({"episode": "E01", "speaker": "S01", "name": "Jon Misch", "embedding": _vec(1)})
+    assert len(merged.person_entries(None, "John Misch")) == 1
+
+
+def test_refresh_reuses_an_earlier_print_by_exact_name_only_when_merge_is_off(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    episode = tmp_path / "E01"
+    episode.mkdir()
+    (episode / "subs.en.json").write_text(json.dumps([_cue(0, 8, "S01")]), encoding="utf-8")
+    card = {"id": "S01", "name": "John Misch", "name_source": "subtitles", "gender": "male", "speech_s": 8.0,
+            "cues": 4}  # no embedding yet
+    (episode / "speakers.json").write_text(json.dumps([card]), encoding="utf-8")
+    old = {"episode": "E01", "speaker": "S01", "name": "Jon Misch", "embedding": _vec(1), "cues": 4,
+           "embedding_model": "fake", "speech_s": 8.0}
+    fresh: list[str] = []
+    monkeypatch.setattr(voice_bank, "embedding_model_name", lambda embed=None: "fake")
+    monkeypatch.setattr(voice_bank, "person_embedding", lambda *args, **kwargs: (fresh.append("x"), _vec(9))[1])
+    for merge, expected in ((True, []), (False, ["x"])):
+        fresh.clear()
+        path = tmp_path / f"refresh-{merge}.voices.json"
+        VoiceBank(path, {"schema": voice_bank.SCHEMA, "prints": [], "conflicts": [], "ref_pool": [dict(old)]}).save()
+        voice_bank.refresh_episode(path, episode, "cpu", lambda audio, rate: np.zeros(2), merge_identities=merge)
+        assert fresh == expected  # "Jon" / "John" is one person only with merges on
+
+
+def test_clip_states_show_pool_only_people_with_their_clip_marks(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "S.voices.json")
+    for episode in ("E01", "E02"):
+        bank.add_episode(episode, [_short("S01", "Kim Spradlin", _vec(3)), _short("S02", "Tai Trang", _vec(7))], [])
+    bank.save()
+    refs = tmp_path / "S.references"
+    refs.mkdir()
+    pid = bank.find_person("Kim Spradlin")
+    entry = {"name": "Kim Spradlin", "person_id": pid, "gender": "female", "wav": "Kim_Spradlin.wav", "text": "hi",
+             "episode": "E01", "start": 1.0, "end": 6.0, "score": 0.8, "music_db": -30.0, "cross_episode": True,
+             "degraded": "band_limited_radio", "acoustic_flags": ["band_limited_radio"]}
+    (refs / "references.json").write_text(json.dumps([entry]), encoding="utf-8")
+    rows = {r["name"]: r for r in voice_bank.clip_states(bank.path, refs)}
+    assert set(rows) == {"Kim Spradlin", "Tai Trang"}
+    kim, tai = rows["Kim Spradlin"], rows["Tai Trang"]
+    assert kim["state"] == "auto" and kim["speech_s"] == 14.0 and kim["person_id"] == pid
+    assert kim["cross_episode"] is True and kim["degraded"] == "band_limited_radio"
+    assert kim["acoustic_flags"] == ["band_limited_radio"]
+    assert tai["state"] == "missing" and tai["speech_s"] == 14.0 and "degraded" not in tai

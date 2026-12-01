@@ -36,6 +36,17 @@ episode (``--manual-clip``, see ``stt.manual_clip``); manual clips live in ``man
 ``references.json`` and no export ever replaces them. Every export also records, per person left without a
 clip, why candidates fell out (``missing.json``).
 
+Reference pool (``ref_pool``): a named (or identified) speaker with ``MIN_REF_SPEECH_S`` .. ``MIN_SPEECH_S`` of speech
+gets no print (prints name and identify people, short clusters are unreliable for that) but a pool entry of the same
+shape. Pool entries only serve cloning references: a person with ``MIN_POOL_TOTAL_S`` of pooled speech over the season
+gets a clip (``reference_people``), stitched across episodes when no single episode has enough.
+
+Clean cloning voice: clips are scored against one robust centroid of the person's prints and pool entries
+(``stt.ref_quality.clean_cloning_centroid``: medoid, outliers dropped, no episode above a share of the weight), not
+against the closest single print, so one contaminated print cannot pull the choice. With an episode's
+``acoustic.json`` (``stt.acoustic``) band-limited (TV / radio / phone), echoing and screamed clips pay rank penalties
+(``stt.ref_quality.acoustic_penalty``) and a hard-radio clip is used only when nothing else is left.
+
 Permanent person ids (``"P001"``, ...): the bank keeps a ``people`` table beside its prints. Every person (a name or
 an anonymous ``V<k>``) gets one opaque id once, separate from the display name and the voice identity; naming ``V01``
 later, a cast alias ("Kilby" -> "Danny Kilby") or a rename keeps the id, so the person's clip, hand-made clip,
@@ -62,7 +73,8 @@ from typing import Any
 
 import numpy as np
 
-from stt.ref_quality import is_reunion_episode, measure_speech_manner
+from stt.ref_quality import (acoustic_penalty, clean_cloning_centroid, is_reunion_episode, measure_speech_manner,
+                              span_acoustic_penalty)
 from utils.atomic_io import write_text_atomic
 
 log = logging.getLogger(__name__)
@@ -73,6 +85,8 @@ EVIDENCE = 0.6  # matches from this similarity on are shown to the LLM
 STRONG = 0.75  # an unnamed cluster takes the name from this similarity on ...
 MARGIN = 0.1  # ... when the next other name is at least this much lower
 MIN_SPEECH_S = 20.0  # clusters with less speech give unreliable prints
+MIN_REF_SPEECH_S = 5.0  # ... but from this much on they still go into the reference pool (``ref_pool``) ...
+MIN_POOL_TOTAL_S = 10.0  # ... and a person whose pool entries add up to this gets a cloning clip (no print needed)
 MIN_CONFIDENCE = 0.6  # LLM naming confidence needed to add a print
 TRUSTED_SOURCES = {"subtitles", "voice_bank", "manual", "voice_bank_recheck", "cast_host"}  # names that need no LLM confidence
 MIN_PIECE_S = 1.5  # shortest stretch of a person's cue that goes into a print computed from the audio
@@ -292,31 +306,54 @@ def reference_samples(speaker: str | Collection[str], records: list[dict[str, An
 
 
 def stitched_sample(speaker: str | Collection[str], records: list[dict[str, Any]], *, min_s: float = SAMPLE_MIN_S,
-                    max_s: float = SAMPLE_MAX_S, piece_min_s: float = MIN_PIECE_S) -> dict[str, Any] | None:
+                    max_s: float = SAMPLE_MAX_S, piece_min_s: float = MIN_PIECE_S,
+                    acoustic: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """A clip stitched from several short solo cues of one person (when no single stretch is long enough).
 
     The longest cues (at least ``piece_min_s``) are taken until the total reaches ``min_s`` (and there are two); a cue that would
     push the total past ``max_s`` is skipped. Needs two pieces at least. Times are seconds, ``pieces`` in time order.
-    """
+
+    With ``acoustic`` (the episode's loaded ``acoustic.json``) hard-radio cues
+    (``stt.ref_quality.span_acoustic_penalty``) are left out when the others are enough; the sample then carries ``pre_radio`` (duration-weighted radio penalty),
+    ``pre_hard_radio`` and ``pre_radio_active`` (any piece hard radio / band-limited)."""
     ids = {speaker} if isinstance(speaker, str) else set(speaker)
     solo = [r for r in records if r.get("speaker") in ids and not r.get("overlap") and not r.get("ocr")
             and (r["end"] - r["start"]) / 1000 >= piece_min_s]
-    chosen: list[dict[str, Any]] = []
-    total = 0.0
-    for r in sorted(solo, key=lambda r: (-(r["end"] - r["start"]), r["start"])):
-        length = (r["end"] - r["start"]) / 1000
-        if total + length > max_s:
-            continue
-        chosen.append(r)
-        total += length
-        if total >= min_s and len(chosen) >= 2:
-            break
-    if total < min_s or len(chosen) < 2:
+    pre: dict[int, dict[str, Any]] = {}
+    if acoustic:
+        for r in solo:
+            pre[id(r)] = span_acoustic_penalty(acoustic, records, r["start"] / 1000, r["end"] / 1000, speaker=ids)
+
+    def pick(pool: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+        chosen: list[dict[str, Any]] = []
+        total = 0.0
+        for r in sorted(pool, key=lambda r: (-(r["end"] - r["start"]), r["start"])):
+            length = (r["end"] - r["start"]) / 1000
+            if total + length > max_s:
+                continue
+            chosen.append(r)
+            total += length
+            if total >= min_s and len(chosen) >= 2:
+                break
+        return chosen if total >= min_s and len(chosen) >= 2 else None
+
+    clean = [r for r in solo if not pre.get(id(r), {}).get("hard_radio")]
+    chosen = (pick(clean) if len(clean) < len(solo) else None) or pick(solo)
+    if chosen is None:
         return None
     chosen.sort(key=lambda r: r["start"])
-    return {"start": chosen[0]["start"] / 1000, "end": chosen[-1]["end"] / 1000,
-            "pieces": [[r["start"] / 1000, r["end"] / 1000] for r in chosen],
-            "text": " ".join(" ".join(r["text"]) for r in chosen), "cues": len(chosen), "stitched": True}
+    sample: dict[str, Any] = {"start": chosen[0]["start"] / 1000, "end": chosen[-1]["end"] / 1000,
+                              "pieces": [[r["start"] / 1000, r["end"] / 1000] for r in chosen],
+                              "text": " ".join(" ".join(r["text"]) for r in chosen), "cues": len(chosen),
+                              "stitched": True}
+    if acoustic:
+        lengths = [(r["end"] - r["start"]) / 1000 for r in chosen]
+        views = [pre.get(id(r)) or {} for r in chosen]
+        sample["pre_radio"] = round(sum(float(v.get("radio") or 0.0) * x for v, x in zip(views, lengths))
+                                    / max(sum(lengths), 1e-9), 4)
+        sample["pre_hard_radio"] = any(bool(v.get("hard_radio")) for v in views)
+        sample["pre_radio_active"] = any("band_limited_radio" in (v.get("flags") or []) for v in views)
+    return sample
 
 
 def cue_speech_s(speaker: str, records: list[dict[str, Any]]) -> float:
@@ -356,6 +393,8 @@ class VoiceBank:
         self.path = path
         self.data = data or {"schema": SCHEMA, "prints": [], "conflicts": [], "people_version": PEOPLE_VERSION,
                              "people": {}, "next_person_id": 1}
+        # short-speech entries for cloning references only (optional: a bank without it stays as it was until saved)
+        self.data.setdefault("ref_pool", [])
         self.merge_identities = merge_identities
 
     @classmethod
@@ -378,7 +417,7 @@ class VoiceBank:
             self.data.setdefault("next_person_id", 1)
             self._build_registry()
         self.data["people_version"] = PEOPLE_VERSION
-        for p in self.prints:  # prints an older program added after the table existed
+        for p in (*self.prints, *self.ref_pool):  # entries an older program added after the table existed
             if not is_person_id(p.get("person_id")) or p["person_id"] not in self.data["people"]:
                 self._print_person(p)
         return self.data["people"]
@@ -431,7 +470,7 @@ class VoiceBank:
         return person["person_id"]
 
     def _build_registry(self) -> None:
-        for p in self.prints:
+        for p in (*self.prints, *self.ref_pool):  # prints first: their ids keep the order they always had
             self._print_person(p)
 
     @staticmethod
@@ -532,7 +571,8 @@ class VoiceBank:
 
     def rename_person(self, value: str, name: str, aliases: Collection[str] = ()) -> str:
         """Give a person (id, identity or name) a new display name by hand; the id stays, the old name becomes an
-        alias and the person's prints carry the new name (older readers key by name). ``KeyError`` for nobody."""
+        alias and the person's prints and ``ref_pool`` entries carry the new name (older readers key by name).
+        ``KeyError`` for nobody."""
         pid = self.find_person(value)
         if pid is None:
             raise KeyError(value)
@@ -543,9 +583,11 @@ class VoiceBank:
         self._alias(person, old)
         for alias in aliases:
             self._alias(person, alias)
-        for p in self.prints:
-            if self.canonical(p.get("person_id")) == pid:
+        for p in (*self.prints, *self.ref_pool):
+            if is_person_id(p.get("person_id")) and self.canonical(p["person_id"]) == pid:
                 p["name"] = clean(name)
+                if p.get("identity") and not person.get("identity"):
+                    person["identity"] = p["identity"]
         return pid
 
     def merge_people(self, source: str, target: str) -> str:
@@ -604,6 +646,15 @@ class VoiceBank:
     def prints(self) -> list[dict[str, Any]]:
         return self.data["prints"]
 
+    @property
+    def ref_pool(self) -> list[dict[str, Any]]:
+        """Entries of speakers with ``MIN_REF_SPEECH_S`` .. ``MIN_SPEECH_S`` of speech (same fields as a print).
+
+        They never name, identify or recheck anybody (``match``, ``match_identities``, ``recheck`` read ``prints``
+        only); ``export_references`` pools them per person, so somebody heard briefly in several episodes still gets a
+        cloning clip (``reference_people``)."""
+        return self.data.setdefault("ref_pool", [])
+
     def match(self, embedding: list[float], episode: str, embedding_model: str | None = None) -> list[dict[str, Any]]:
         """Names of other episodes' named prints, best similarity first (one entry per person); only prints of the
         probe's model (``embedding_model``, default: this process's, ``embedding_model_name``)."""
@@ -643,7 +694,7 @@ class VoiceBank:
 
     def new_identity(self) -> str:
         """Issue the next identity id ("V01", ...); a bank file without ``next_identity`` continues after its largest."""
-        used = [int(p["identity"][1:]) for p in self.prints if is_identity(p.get("identity"))]
+        used = [int(p["identity"][1:]) for p in (*self.prints, *self.ref_pool) if is_identity(p.get("identity"))]
         number = max(int(self.data.get("next_identity") or 1), max(used, default=0) + 1)
         self.data["next_identity"] = number + 1
         return f"V{number:02d}"
@@ -666,14 +717,20 @@ class VoiceBank:
         model = embedding_model or embedding_model_name()
         self.registry  # noqa: B018 - a v1 bank gets its person table before this episode's prints go
         earlier = {p["speaker"]: p for p in self.prints if p["episode"] == episode}
+        earlier_pool = {p["speaker"]: p for p in self.ref_pool if p["episode"] == episode}
+        # a speaker may cross MIN_SPEECH_S between runs (pool <-> print): its earlier entry of either kind passes the id
+        earlier_all = {**earlier_pool, **earlier}
         self.data["prints"] = [p for p in self.prints if p["episode"] != episode]
+        self.data["ref_pool"] = [p for p in self.ref_pool if p["episode"] != episode]
         self.data["conflicts"] = [c for c in self.data.get("conflicts", []) if c["episode"] != episode]
         added = 0
+        pooled: set[str] = set()
         for s in speakers:
             speech_s = print_speech_s(s, records)
             identity = None if s.get("name") else s.get("identity")
-            if not s.get("embedding") or speech_s < MIN_SPEECH_S:
+            if not s.get("embedding") or speech_s < MIN_REF_SPEECH_S:
                 continue
+            pool = speech_s < MIN_SPEECH_S
             if identity:
                 if not is_identity(identity):
                     continue
@@ -683,9 +740,20 @@ class VoiceBank:
                   and is_nonperson_name(s["name"], cast=cast, nonpersons=nonpersons)):
                 log.info("voice bank: no print of %s %s: a tribe or a group, not a person", s["id"], s["name"])
                 continue
-            s["person_id"] = self.card_person(s, earlier.get(s["id"]), trusted=s["id"] in keep,
-                                              aliases=_cast_spellings(s.get("name"), cast))
+            s["person_id"] = self.card_person(s, earlier_all.get(s["id"]),
+                                              trusted=s["id"] in keep, aliases=_cast_spellings(s.get("name"), cast))
             card_model = str(s.get("embedding_model") or model)
+            if pool:
+                self.ref_pool.append({
+                    "episode": episode, "speaker": s["id"], "person_id": s["person_id"],
+                    "name": s.get("name") if not identity else None, "identity": identity,
+                    "label_ru": s.get("label_ru") if not identity else None, "gender": s.get("gender"),
+                    "speech_s": round(speech_s, 2), "embedding": s["embedding"], "embedding_model": card_model,
+                    **({"stale": True} if s.get("embedding_stale") else {}),
+                    "cues": s.get("cues"), "words": s.get("words"), "samples": reference_samples(s["id"], records),
+                })
+                pooled.add(s["id"])
+                continue
             self.prints.append({
                 "episode": episode, "speaker": s["id"], "person_id": s["person_id"],
                 "name": s.get("name") if not identity else None,
@@ -697,7 +765,7 @@ class VoiceBank:
                 "cues": s.get("cues"), "words": s.get("words"), "samples": reference_samples(s["id"], records),
             })
             added += 1
-        printed = {p["speaker"] for p in self.prints if p["episode"] == episode}
+        printed = {p["speaker"] for p in self.prints if p["episode"] == episode} | pooled
         for s in speakers:  # cards without a print of their own: the id of a person the bank already knows
             if s["id"] not in printed:
                 pid = self.card_person(s, None, allocate=False, aliases=_cast_spellings(s.get("name"), cast)) \
@@ -712,31 +780,58 @@ class VoiceBank:
                                                **s["voice_bank_conflict"]})
         return added
 
-    def people(self) -> list[dict[str, Any]]:
-        """Per person (``person_id``; name, else identity): episodes, total speech and the reference stretches, longest
-        first."""
+    def _gather_people(self, with_pool: bool) -> list[dict[str, Any]]:
+        """Per person: episodes, total speech and reference stretches (longest first), from ``prints`` and, with
+        ``with_pool``, ``ref_pool`` entries (a pool-only person needs ``MIN_POOL_TOTAL_S`` of pooled speech)."""
         registry = self.registry
         by_id: dict[str, dict[str, Any]] = {}
-        for p in self.prints:
-            pid = self.canonical(p.get("person_id"))
-            if pid is None or person_key(p) is None:
-                continue
-            person = by_id.get(pid)
-            if person is None:
-                entry = registry[pid]
-                name = entry.get("display_name")
-                person = {"person_id": pid, "name": name, "identity": None if name else entry.get("identity"),
-                          "label_ru": entry.get("label_ru") if name else None, "gender": entry.get("gender"),
-                          "episodes": [], "speech_s": 0.0, "samples": []}
-                by_id[pid] = person
-            person["episodes"].append(p["episode"])
-            person["speech_s"] += p.get("speech_s") or 0
-            person["samples"] += [{"episode": p["episode"], **x} for x in p.get("samples", [])]
-        people = list(by_id.values())
+        printed: set[str] = set()
+        pooled_s: dict[str, float] = {}
+        kinds = (("print", self.prints), ("pool", self.ref_pool)) if with_pool else (("print", self.prints),)
+        for kind, items in kinds:
+            for p in items:
+                pid = self.canonical(p.get("person_id")) if is_person_id(p.get("person_id")) else None
+                if pid is None or pid not in registry or person_key(p) is None:
+                    continue
+                person = by_id.get(pid)
+                if person is None:
+                    entry = registry[pid]
+                    name = entry.get("display_name")
+                    person = {"person_id": pid, "name": name, "identity": None if name else entry.get("identity"),
+                              "label_ru": entry.get("label_ru") if name else None, "gender": entry.get("gender"),
+                              "episodes": [], "speech_s": 0.0, "samples": []}
+                    by_id[pid] = person
+                if kind == "print":
+                    printed.add(pid)
+                else:
+                    pooled_s[pid] = pooled_s.get(pid, 0.0) + float(p.get("speech_s") or 0)
+                person["episodes"].append(p["episode"])
+                person["speech_s"] += p.get("speech_s") or 0
+                person["samples"] += [{"episode": p["episode"], **x} for x in p.get("samples", [])]
+        people = [x for pid, x in by_id.items() if pid in printed or pooled_s.get(pid, 0.0) >= MIN_POOL_TOTAL_S]
         for person in people:
             person["episodes"] = sorted(set(person["episodes"]))
             person["samples"].sort(key=lambda x: -(x["end"] - x["start"]))
         return sorted(people, key=lambda x: -x["speech_s"])
+
+    def people(self) -> list[dict[str, Any]]:
+        """Per person (``person_id``; name, else identity): episodes, total speech and the reference stretches, longest
+        first. Prints only (recognition); ``reference_people`` adds the ``ref_pool``."""
+        return self._gather_people(with_pool=False)
+
+    def reference_people(self) -> list[dict[str, Any]]:
+        """``people`` for cloning references: prints and ``ref_pool`` entries together, per person.
+
+        A person counts with at least one print, or with ``MIN_POOL_TOTAL_S`` of pooled speech over the episodes
+        (somebody heard 7 s in two episodes); ``speech_s``, ``episodes`` and ``samples`` cover both kinds."""
+        return self._gather_people(with_pool=True)
+
+    def person_entries(self, pid: str | None, key: str) -> list[dict[str, Any]]:
+        """A person's prints and ``ref_pool`` entries (by person id, else by name or identity)."""
+        items = [*self.prints, *self.ref_pool]
+        if pid:
+            return [p for p in items if is_person_id(p.get("person_id")) and self.canonical(p["person_id"]) == pid]
+        return [p for p in items if same_key(person_key(p) or "", key, self.merge_identities)]
 
 
 def attach_matches(speakers: list[dict[str, Any]], bank: VoiceBank, episode: str) -> None:
@@ -989,19 +1084,20 @@ def refresh_episode(bank_path: Path, episode_dir: Path, device: str = "cuda",
     records = json.loads((episode_dir / "subs.en.json").read_text(encoding="utf-8"))
     bank = VoiceBank.load(bank_path, merge_identities=merge_identities)
     model = embedding_model_name(embed)
-    earlier = [p for p in bank.prints if p["episode"] == episode_dir.name and print_model(p) == model]
+    earlier = [p for p in (*bank.prints, *bank.ref_pool)
+               if p["episode"] == episode_dir.name and print_model(p) == model]
     for s in speakers:
         key = person_key(s)
         stale = bool(s.get("embedding_stale"))
         card_model = str(s.get("embedding_model") or DEFAULT_EMBEDDING_MODEL)
-        if key is None or not (is_identity(key) or sure_name(s)) or print_speech_s(s, records) < MIN_SPEECH_S:
+        if key is None or not (is_identity(key) or sure_name(s)) or print_speech_s(s, records) < MIN_REF_SPEECH_S:
             continue
         if s.get("embedding") and not stale and card_model == model:
             s.setdefault("embedding_model", card_model)
             continue
         # an earlier print of the same speaker and lines; for a stale card only a fresh one made from these very words
         kept = next((p for p in earlier if not p.get("stale") and p["speaker"] == s["id"]
-                     and same_key(person_key(p) or "", key) and p.get("cues") == s.get("cues")
+                     and same_key(person_key(p) or "", key, merge_identities) and p.get("cues") == s.get("cues")
                      and (p.get("words") == s.get("words") if stale else p.get("words") in (None, s.get("words")))),
                     None)
         if kept is not None:
@@ -1134,7 +1230,16 @@ def reject_reference(out_dir: Path, key: str) -> dict[str, Any] | None:
     if current is None or current.get("source") == "manual":  # a hand-made clip is removed, not rejected
         return None
     rejected = load_rejected(out_dir)
-    rejected.append({"name": key, "episode": current["episode"], "start": current["start"]})
+    marks = [(current["episode"], current["start"])]
+    # a cross-episode clip: every piece, so the next export cannot stitch the same pieces again
+    marks += [(p["episode"], p["start"]) for p in current.get("piece_sources") or []
+              if isinstance(p, dict) and "episode" in p and "start" in p]
+    seen: set[tuple[str, float]] = set()
+    for episode, start in marks:
+        if (episode, round(float(start), 2)) in seen:
+            continue
+        seen.add((episode, round(float(start), 2)))
+        rejected.append({"name": key, "episode": episode, "start": start})
     write_text_atomic(out_dir / "rejected.json", json.dumps(rejected, ensure_ascii=False, indent=1) + "\n")
     return current
 
@@ -1272,7 +1377,7 @@ def clip_states(bank_path: Path, out_dir: Path | None = None) -> list[dict[str, 
     index = load_json_list(out_dir / "references.json")
     missing = load_missing(out_dir)
     rows: list[dict[str, Any]] = []
-    people = bank.people()
+    people = bank.reference_people()  # pool-only people get clips too
     found = [find_entry(index, p, bank) for p in people]
     extra = [r for r in index if not any(r is f for f in found) and person_key(r)
              and find_entry(people, r, bank) is None]
@@ -1288,6 +1393,7 @@ def clip_states(bank_path: Path, out_dir: Path | None = None) -> list[dict[str, 
             row.update(state="manual" if ref.get("source") == "manual" else "auto", wav=str(out_dir / ref["wav"]),
                        text=ref.get("text"), episode=ref.get("episode"), start=ref.get("start"), score=ref.get("score"),
                        music_db=ref.get("music_db"), duration=ref.get("duration"))
+            row.update({k: ref[k] for k in ("degraded", "acoustic_flags", "cross_episode") if ref.get(k)})
         else:
             why = next((v for k, v in missing.items() if same_key(k, key)), None)
             row.update(state="missing", reasons=why, reason_ru=reason_text(why) if why else None)
@@ -1295,19 +1401,134 @@ def clip_states(bank_path: Path, out_dir: Path | None = None) -> list[dict[str, 
     return rows
 
 
-def stitched_best(places: list[tuple[str, Path, set[str], str, str, list[dict[str, Any]], float]],
-                  prints: list[np.ndarray], rejected: set[tuple[str, float]], embed: "SegmentEmbedder",
-                  audio_cache: dict[str, tuple[np.ndarray, int]], choose: Callable[..., tuple[Any, int]],
-                  why: dict[str, int], root: Path, rate: int) -> dict[str, Any] | None:
-    """The best clip stitched from a person's short solo cues, one candidate per episode (``None`` if none passes).
+Place = tuple[str, Path, set[str], str, str, list[dict[str, Any]], float]
+
+
+def _join_probe(parts: list[tuple[np.ndarray, int]]) -> tuple[np.ndarray, int]:
+    """Audio pieces (each with its rate) joined with ``SAMPLE_GAP_S`` of silence at the first piece's rate."""
+    rate = parts[0][1]
+    joined: list[np.ndarray] = []
+    for audio, sr in parts:
+        if sr != rate:
+            import soxr
+
+            audio = soxr.resample(audio, sr, rate).astype(audio.dtype, copy=False)
+        joined += [audio, np.zeros(int(SAMPLE_GAP_S * rate), dtype=audio.dtype)]
+    return np.concatenate(joined[:-1]), rate
+
+
+def cross_episode_stitched_sample(places: list[Place], prints: list[np.ndarray], rejected: set[tuple[str, float]],
+                                  embed: "Callable[[np.ndarray, int], np.ndarray]",
+                                  audio_cache: dict[str, tuple[np.ndarray, int]], *,
+                                  acoustic: dict[str, dict[str, Any] | None] | None = None,
+                                  min_s: float = SAMPLE_MIN_S, max_s: float = SAMPLE_MAX_S,
+                                  piece_min_s: float = MIN_PIECE_S) -> dict[str, Any] | None:
+    """A clip stitched from one person's short solo cues of two or more episodes (``None`` if none can be made).
+
+    For somebody heard only briefly per episode (``VoiceBank.ref_pool``). Every cue of ``piece_min_s`` or more
+    (solo, no burned-in caption, not rejected, no other diarized voice inside) is scored on its own against
+    ``prints`` (the clean cloning centroid) and must reach ``MIN_SAMPLE_SCORE``; hard-radio cues (``acoustic``: the
+    episodes' ``acoustic.json``) are left out when the clean ones are enough. The best (likeness minus radio penalty,
+    longer first) are taken, one from each of the two best episodes first, until ``min_s``..``max_s`` of speech.
+
+    The candidate has ``episode`` / ``speaker`` of the episode giving the most seconds, ``pieces`` (media seconds),
+    ``piece_sources`` (episode, speaker, start, end, text per piece), ``cross_episode`` and ``score``: the likeness of
+    the pieces joined."""
+    if len(places) < 2:
+        return None
+    acoustic = acoustic or {}
+    found: list[dict[str, Any]] = []
+    seen: set[tuple[str, float, float]] = set()
+    for order, (episode, episode_dir, ids, _subs, speakers_file, records, offset) in enumerate(places):
+        if episode not in audio_cache:
+            continue
+        audio, sr = audio_cache[episode]
+        for r in records:
+            if r.get("speaker") not in ids or r.get("overlap") or r.get("ocr"):
+                continue
+            a, b = r["start"] / 1000, r["end"] / 1000
+            if b - a < piece_min_s or (episode, round(a, 2)) in rejected or a - offset < 0:
+                continue
+            if other_voice_seconds(episode_dir, ids, a - offset, b - offset, speakers_file) > MAX_OTHER_VOICE_S:
+                continue
+            piece_key = (episode, round(a, 2), round(b, 2))
+            if piece_key in seen:  # one episode listed twice (two prints): its cue is one sound, taken once
+                continue
+            chunk = audio[int((a - offset) * sr):int((b - offset) * sr)]
+            if chunk.size < int(piece_min_s * sr):  # cut short by the end of the audio
+                continue
+            seen.add(piece_key)
+            cos = max(float(embed(chunk, sr) @ q) for q in prints)
+            if cos < MIN_SAMPLE_SCORE:
+                continue
+            pre = span_acoustic_penalty(acoustic.get(episode), records, a, b, speaker=ids)
+            found.append({"episode": episode, "speaker": str(r["speaker"]), "start": a, "end": b,
+                          "text": " ".join(r.get("text") or []), "cos": cos, "pre_radio": pre["radio"],
+                          "hard_radio": pre["hard_radio"], "radio_active": "band_limited_radio" in pre["flags"],
+                          "order": order, "audio": (chunk, sr)})
+    clean = [x for x in found if not x["hard_radio"]]
+    if sum(x["end"] - x["start"] for x in clean) >= min_s and len({x["episode"] for x in clean}) >= 2:
+        found = clean
+    found.sort(key=lambda x: (-(x["cos"] - x["pre_radio"]), -(x["end"] - x["start"]), x["order"], x["start"]))
+    chosen: list[dict[str, Any]] = []
+    total = 0.0
+
+    def take(x: dict[str, Any]) -> bool:
+        nonlocal total
+        length = x["end"] - x["start"]
+        if total + length > max_s or any(x is y for y in chosen):
+            return False
+        chosen.append(x)
+        total += length
+        return True
+
+    for x in found:  # the best piece of the two best episodes first
+        if len({y["episode"] for y in chosen}) >= 2:
+            break
+        if all(x["episode"] != y["episode"] for y in chosen):
+            take(x)
+    for x in found:
+        if total >= min_s and len(chosen) >= 2:
+            break
+        take(x)
+    if total < min_s or len(chosen) < 2 or len({x["episode"] for x in chosen}) < 2:
+        return None
+    chosen.sort(key=lambda x: (x["order"], x["start"]))
+    seconds: dict[str, float] = {}
+    for x in chosen:
+        seconds[x["episode"]] = seconds.get(x["episode"], 0.0) + x["end"] - x["start"]
+    primary = max(seconds, key=lambda ep: (seconds[ep], -next(x["order"] for x in chosen if x["episode"] == ep)))
+    probe, rate = _join_probe([x["audio"] for x in chosen])
+    score = round(max(float(embed(probe, rate) @ q) for q in prints), 3)
+    own = [x for x in chosen if x["episode"] == primary]  # start / end are media times of the primary episode
+    return {"episode": primary, "speaker": own[0]["speaker"],
+            "start": own[0]["start"], "end": own[-1]["end"],
+            "pieces": [[x["start"], x["end"]] for x in chosen],
+            "piece_sources": [{"episode": x["episode"], "speaker": x["speaker"], "start": x["start"], "end": x["end"],
+                               "text": x["text"]} for x in chosen],
+            "text": " ".join(x["text"] for x in chosen), "cues": len(chosen), "stitched": True,
+            "cross_episode": True, "score": score,
+            "pre_radio": round(sum(x["pre_radio"] * (x["end"] - x["start"]) for x in chosen) / total, 4),
+            # clean pieces are taken first, so these are set only when the clean ones could not reach min_s
+            "pre_hard_radio": any(x["hard_radio"] for x in chosen),
+            "pre_radio_active": any(x["radio_active"] for x in chosen)}
+
+
+def stitched_best(places: list[Place], prints: list[np.ndarray], rejected: set[tuple[str, float]],
+                  embed: "SegmentEmbedder", audio_cache: dict[str, tuple[np.ndarray, int]],
+                  choose: Callable[..., tuple[Any, int]], why: dict[str, int], root: Path, rate: int, *,
+                  acoustic: dict[str, dict[str, Any] | None] | None = None) -> dict[str, Any] | None:
+    """The best clip stitched from a person's short solo cues, one candidate per episode plus, with two or more
+    episodes, one across episodes (``cross_episode_stitched_sample``); ``None`` if none passes.
 
     Every piece must have no other diarized voice inside; the probe audio and the media are the pieces joined with
     ``SAMPLE_GAP_S`` of silence. Failures are counted into ``why["stitched_failed"]``.
     """
     candidates: list[dict[str, Any]] = []
     failed = 0
+    acoustic = acoustic or {}
     for episode, episode_dir, ids, subs_file, speakers_file, records, offset in places:
-        sample = stitched_sample(ids, records)
+        sample = stitched_sample(ids, records, acoustic=acoustic.get(episode))
         if sample is None:
             continue
         pieces = [(a - offset, b - offset) for a, b in sample["pieces"]]
@@ -1324,14 +1545,26 @@ def stitched_best(places: list[tuple[str, Path, set[str], str, str, list[dict[st
             failed += 1
             continue
         candidates.append({**sample, "episode": episode, "speaker": min(ids), "score": score})
-    candidates.sort(key=lambda c: -c["score"])
+    if len(places) >= 2:
+        cross = cross_episode_stitched_sample(places, prints, rejected, embed, audio_cache, acoustic=acoustic)
+        if cross is not None and cross["score"] >= MIN_SAMPLE_SCORE:
+            candidates.append(cross)
+        elif cross is not None:
+            failed += 1
+    # clean speech first, like the contiguous candidates of ``export_references``
+    candidates.sort(key=lambda c: (bool(c.get("pre_hard_radio")), -(c["score"] - float(c.get("pre_radio") or 0.0))))
 
     def read(c: dict[str, Any]) -> np.ndarray:
-        media = json.loads((root / c["episode"] / "source.json").read_text(encoding="utf-8"))["media"]
         gap = np.zeros((2, int(SAMPLE_GAP_S * rate)), dtype=np.float32)
+        sources = c.get("piece_sources") or [{"episode": c["episode"], "start": a, "end": b} for a, b in c["pieces"]]
+        media: dict[str, str] = {}
         parts: list[np.ndarray] = []
-        for a, b in c["pieces"]:
-            parts += [_read_media(media, a, b - a, rate, 2), gap]
+        for piece in sources:
+            if piece["episode"] not in media:
+                source = root / piece["episode"] / "source.json"
+                media[piece["episode"]] = json.loads(source.read_text(encoding="utf-8"))["media"]
+            a, b = piece["start"], piece["end"]
+            parts += [_read_media(media[piece["episode"]], a, b - a, rate, 2), gap]
         return np.concatenate(parts[:-1], axis=1)
 
     best, noisy = choose(candidates, read)
@@ -1351,23 +1584,41 @@ def calm_penalty(calmness: float | None) -> float:
 
 
 def candidate_rank(c: dict[str, Any]) -> float:
-    """Soft rank of a separated candidate (higher wins): its similarity to the person's prints minus the music,
-    reunion and roughness penalties. ``c``: ``score``, ``music_db``, ``episode``, ``calmness`` (optional)."""
+    """Soft rank of a separated candidate (higher wins): its similarity to the person's voice minus the music,
+    echo, roughness, radio and scream penalties. ``c``: ``score``, ``music_db``, ``episode``, ``calmness`` (optional),
+    and the acoustic penalties of ``stt.ref_quality.acoustic_penalty`` (optional): ``radio_penalty``,
+    ``reverb_penalty``, ``scream_penalty``. The echo penalty is the larger of the reunion hall's and the measured
+    reverb (a reunion clip is not charged twice for one echo). Without the acoustic keys the rank is as before."""
     reunion = REUNION_PENALTY if is_reunion_episode(c.get("episode")) else 0.0
-    return round(float(c["score"]) - music_penalty(float(c["music_db"])) - reunion - calm_penalty(c.get("calmness")), 4)
+    echo = max(reunion, float(c.get("reverb_penalty") or 0.0))
+    radio = float(c.get("radio_penalty") or 0.0)
+    scream = float(c.get("scream_penalty") or 0.0)
+    return round(float(c["score"]) - music_penalty(float(c["music_db"])) - echo - calm_penalty(c.get("calmness"))
+                 - radio - scream, 4)
 
 
 def max_possible_rank(c: dict[str, Any]) -> float:
-    """Upper bound on ``candidate_rank(c)`` before separation (zero music and roughness penalties)."""
+    """Upper bound on ``candidate_rank(c)`` before separation (zero music, roughness and acoustic penalties; the
+    reunion penalty is a floor of the echo penalty, so it stays)."""
     reunion = REUNION_PENALTY if is_reunion_episode(c.get("episode")) else 0.0
     return round(float(c["score"]) - reunion, 4)
 
 
 def is_settled(c: dict[str, Any]) -> bool:
-    """True when ``c`` incurs zero penalties (clean music, ordinary episode, calm speech if measured)."""
+    """True when ``c`` incurs zero penalties (clean music, ordinary episode, calm speech if measured, no active
+    radio / reverb / scream tag and no soft radio / reverb / scream penalty)."""
     calm = c.get("calmness")
     return (c["music_db"] < MUSIC_DB and not is_reunion_episode(c.get("episode"))
-            and (calm is None or float(calm) >= CALM_OK))
+            and (calm is None or float(calm) >= CALM_OK) and not c.get("acoustic_flags")
+            and not any(float(c.get(k) or 0.0) > 0 for k in ("radio_penalty", "reverb_penalty", "scream_penalty")))
+
+
+def _beats(c: dict[str, Any], found: dict[str, Any] | None) -> bool:
+    """Whether a separated candidate wins over the best so far: a clip that is not hard radio always beats one that
+    is (``stt.ref_quality.HARD_RADIO_SCORE``), else the higher rank."""
+    if found is None:
+        return True
+    return (not c.get("hard_radio"), c["rank"]) > (not found.get("hard_radio"), found["rank"])
 
 
 def separation_pool(candidates: list[dict[str, Any]], top: int) -> list[dict[str, Any]]:
@@ -1377,6 +1628,59 @@ def separation_pool(candidates: list[dict[str, Any]], top: int) -> list[dict[str
     head = candidates[:top]
     ordinary = [c for c in candidates if not is_reunion_episode(c.get("episode"))][:top]
     return head + [c for c in ordinary if all(c is not h for h in head)]
+
+
+def _episode_acoustic(episode_dir: Path, subs_file: str, records: list[dict[str, Any]],
+                      cache: dict[tuple[str, str], dict[str, Any] | None]) -> dict[str, Any] | None:
+    """An episode's ``acoustic.json`` (``stt.acoustic``) when it matches ``records``; read once per episode and file."""
+    key = (episode_dir.name, subs_file)
+    if key not in cache:
+        from stt.acoustic import load_acoustic
+
+        path = episode_dir / "acoustic.json"
+        cache[key] = load_acoustic(path, cues=records) if path.exists() else None
+    return cache[key]
+
+
+def _clip_acoustics(c: dict[str, Any], mono16: np.ndarray) -> dict[str, Any]:
+    """Acoustic penalties of a separated clip as candidate keys, each measured where it is trustworthy.
+
+    Reverb and scream come from the separated vocals (``mono16``, 16 kHz; ``stt.acoustic.analyze_clip`` without a
+    track baseline): they do not depend on the track's sound and read better without the music. Radio comes only from
+    the pre-separation tags of the raw ``audio.wav`` (``pre_radio``, ``pre_hard_radio``, ``pre_radio_active`` of the
+    candidate, from ``acoustic.json``): vocal separation cuts the highs and lows of any voice, so a band-limited
+    measure on separated vocals flags clean voices as radio. Works for every episode; one without an
+    ``acoustic.json`` pays no radio penalty (there is nothing to judge it by)."""
+    from stt import acoustic
+
+    profile = acoustic.analyze_clip(mono16, 16_000, baseline=None, text=str(c.get("text") or ""),
+                                    separated_vocals=True)
+    pen = acoustic_penalty(profile)
+    flags = [t for t in pen["flags"] if t in ("reverb_proxy", "scream_cry")]
+    if c.get("pre_radio_active"):
+        flags.append("band_limited_radio")
+    order = ("band_limited_radio", "reverb_proxy", "scream_cry")
+    return {"radio_penalty": round(float(c.get("pre_radio") or 0.0), 4), "reverb_penalty": pen["reverb"],
+            "scream_penalty": pen["scream"], "acoustic_flags": [t for t in order if t in flags],
+            "hard_radio": bool(c.get("pre_hard_radio"))}
+
+
+def _print_acoustic_penalty(bank: VoiceBank, p: dict[str, Any], key: str, pid: str | None,
+                            cache: dict[tuple[str, str], dict[str, Any] | None]) -> float:
+    """Mean pre-separation acoustic penalty (``total``) of one print's speaker cues in its episode, from the episode's
+    ``acoustic.json``; 0.0 without one (or without the episode's files)."""
+    episode_dir = bank.path.parent / p["episode"]
+    if not (episode_dir / "acoustic.json").exists() or not (episode_dir / "subs.en.json").exists():
+        return 0.0
+    try:
+        ids, subs_file, _speakers_file = locate_person(episode_dir, key, p["speaker"], pid)
+        records = json.loads((episode_dir / subs_file).read_text(encoding="utf-8"))
+        ac_data = _episode_acoustic(episode_dir, subs_file, records, cache)
+    except (OSError, ValueError, KeyError):
+        return 0.0
+    if ac_data is None:
+        return 0.0
+    return float(span_acoustic_penalty(ac_data, records, 0.0, float("inf"), speaker=ids)["total"])
 
 
 def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only: str | None = None,
@@ -1403,7 +1707,18 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
     best ordinary-episode ones are separated as well (``separation_pool``). The clip is
     the separated vocals, 24 kHz mono, with 1 s of silence at the end. For a person left without
     a clip the reasons are counted into ``missing.json``. When no single stretch passes and ``stitch`` is on,
-    one clip stitched from several short solo cues of the person is tried per episode (same checks).
+    one clip stitched from several short solo cues of the person is tried per episode (same checks), plus one
+    across episodes when the person appears in two or more (``cross_episode_stitched_sample``).
+
+    People come from ``VoiceBank.reference_people`` (prints and the reference pool). Likeness is measured against the
+    person's clean cloning centroid (``stt.ref_quality.clean_cloning_centroid``; its digest is ``centroid_sha1`` of the
+    entry). Episodes with a matching ``acoustic.json`` add acoustic hygiene: stretches are ordered for separation by
+    likeness minus their pre-separation radio penalty (hard-radio stretches last) and the prints' centroid weighs
+    them by their acoustic penalty. Every separated clip pays reverb / scream penalties measured on its vocals and the
+    radio penalty of the raw track (``_clip_acoustics``) in ``candidate_rank``; stretches under ``MIN_SAMPLE_SCORE``
+    never take a place in the separation window. A hard-radio clip wins only when no other survives (a clean
+    stitched clip is tried against it too) and is marked ``"degraded": "band_limited_radio"`` (with
+    ``acoustic_flags``).
     """
     import soundfile as sf
     import soxr
@@ -1439,7 +1754,8 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
     manual = load_manual(out_dir)
     why_missing = load_missing(out_dir) if (only or missing) else {}
     rejected = {(r["episode"], round(r["start"], 2)) for r in load_rejected(out_dir)}
-    for person in bank.people():
+    acoustic_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
+    for person in bank.reference_people():
         key = person_key(person) or ""
         pid = person.get("person_id")
         existing_ref = find_entry(index, person, bank) if missing else None
@@ -1451,10 +1767,10 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
             log.info("%s: has a clip made by hand, kept (stt.voice_bank --remove-manual returns to automatic)", key)
             why_missing.pop(key, None)
             continue
-        mine = [p for p in bank.prints if bank.canonical(p.get("person_id")) == pid] if pid else \
-            [p for p in bank.prints if same_key(person_key(p) or "", key)]
+        mine = bank.person_entries(pid, key)
         embed_model = embedding_model_name(embed)
-        prints = [_unit(p["embedding"]) for p in _same_space(mine, embed_model)]
+        compatible = _same_space(mine, embed_model)
+        prints = [_unit(p["embedding"]) for p in compatible]
         why = {"episodes": 0, "stretches": 0, "rejected": 0, "other_voices": 0, "low_score": 0, "noisy": 0,
                "quiet": 0, "broken": 0, "unchecked": 0}
         if not prints:
@@ -1463,6 +1779,12 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
                 log.warning("%s: no voice prints in %s space (refresh the episode prints first)", key, embed_model)
             why_missing[key] = why
             continue
+        # one clean voice to score clips against: a contaminated print (radio scene, wrong cluster) cannot pull it
+        centroid, centroid_info = clean_cloning_centroid(
+            prints, weights=[max(1.0, float(p.get("speech_s") or 0.0)) for p in compatible],
+            scenes=[str(p["episode"]) for p in compatible],
+            penalties=[_print_acoustic_penalty(bank, p, key, pid, acoustic_cache) for p in compatible])
+        voice = [centroid]
         looked: set[str] = set()
         searched: set[tuple[str, tuple[str, ...], str]] = set()
         candidates = []
@@ -1483,6 +1805,7 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
             source = episode_dir / "source.json"  # a test piece's audio and diarization start mid-episode
             offset = float(json.loads(source.read_text(encoding="utf-8")).get("start") or 0.0) if source.exists() else 0.0
             places.append((p["episode"], episode_dir, ids, subs_file, speakers_file, records, offset))
+            ac_data = _episode_acoustic(episode_dir, subs_file, records, acoustic_cache)
             for sample in reference_samples(ids, records, limit=None):
                 if (p["episode"], round(sample["start"], 2)) in rejected:
                     why["stretches"] += 1
@@ -1496,11 +1819,19 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
                     why["other_voices"] += 1
                     continue
                 vector = embed(audio[int(start * sr):int(end * sr)], sr)
+                pre = span_acoustic_penalty(ac_data, records, sample["start"], sample["end"], speaker=ids)
                 candidates.append({**sample, "episode": p["episode"], "speaker": min(ids),
-                                   "score": round(max(float(vector @ q) for q in prints), 3)})
+                                   "score": round(max(float(vector @ q) for q in voice), 3),
+                                   "pre_radio": pre["radio"], "pre_hard_radio": pre["hard_radio"],
+                                   "pre_radio_active": "band_limited_radio" in pre["flags"]})
         why["episodes"] = len(looked)
-        candidates.sort(key=lambda c: -c["score"])
+        # clean speech first: a TV / radio stretch that sounds very much like the person must not crowd the clean
+        # ones out of the stretches that go through separation (SEPARATE_TOP)
+        candidates.sort(key=lambda c: (c.get("pre_hard_radio", False), -(c["score"] - c.get("pre_radio", 0.0))))
         why["low_score"] = sum(1 for c in candidates if c["score"] < MIN_SAMPLE_SCORE)
+        # stretches that cannot pass leave before the separation window is cut: they must not crowd a passing
+        # (radio) stretch out of it
+        passing = [c for c in candidates if c["score"] >= MIN_SAMPLE_SCORE]
         def choose(pool: list[dict[str, Any]], read: Callable[[dict[str, Any]], np.ndarray],
                    counts: dict[str, int] | None = None) -> tuple[Any, int]:
             """The best candidate that survives vocal separation, and how many fell out as noisy."""
@@ -1520,8 +1851,9 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
             for n, c in enumerate(window):
                 if c["score"] < MIN_SAMPLE_SCORE:
                     continue
-                if n >= len(first) and found is not None:
-                    # Branch-and-bound: stop only when no remaining candidate can mathematically beat found["rank"].
+                if n >= len(first) and found is not None and not found.get("hard_radio"):
+                    # Branch-and-bound: stop only when no remaining candidate can mathematically beat found["rank"]
+                    # (a hard-radio best never stops the search: any clean clip after it wins).
                     remaining_cap = max(max_possible_rank(rem) for rem in window[n:])
                     if found["rank"] >= remaining_cap:
                         break
@@ -1546,18 +1878,21 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
                     note(c, reason, music_db=music_db)
                     continue
                 mono16 = soxr.resample(vocals.mean(0), separate.rate, 16_000)
-                windows = _window_scores(embed, mono16, 16_000, prints)
+                windows = _window_scores(embed, mono16, 16_000, voice)
                 manner = measure_speech_manner(mono16, 16_000, str(c.get("text") or ""))
                 if min(windows) < MIN_WINDOW_SCORE:
                     noisy += 1
                     note(c, "noisy", music_db=music_db, min_window=round(min(windows), 3), manner=manner)
                     continue
                 c = {**c, "music_db": music_db, "min_window": round(min(windows), 3),
-                     "calmness": manner["calmness_score"], "_vocals": vocals}
+                     "calmness": manner["calmness_score"], "_vocals": vocals,
+                     **_clip_acoustics(c, mono16)}
                 c["rank"] = candidate_rank(c)
                 note(c, None, music_db=music_db, min_window=c["min_window"], manner=manner, rank=c["rank"],
-                     first_pool=n < len(first), top=n < SEPARATE_TOP)
-                if found is None or c["rank"] > found["rank"]:
+                     first_pool=n < len(first), top=n < SEPARATE_TOP,
+                     **{k: c[k] for k in ("radio_penalty", "reverb_penalty", "scream_penalty", "acoustic_flags",
+                                          "hard_radio") if k in c})
+                if _beats(c, found):
                     found = c
             return found, noisy
 
@@ -1565,14 +1900,17 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
             media = json.loads((bank.path.parent / c["episode"] / "source.json").read_text(encoding="utf-8"))["media"]
             return _read_media(media, c["start"], c["end"] - c["start"], separate.rate, 2)
 
-        best, noisy = choose(candidates, read_contiguous)
+        best, noisy = choose(passing, read_contiguous)
         why["noisy"] += noisy
-        why["unchecked"] = max(0, len(candidates) - why["low_score"] - noisy - why["quiet"] - why["broken"])
-        if best is None and stitch:
+        why["unchecked"] = max(0, len(passing) - noisy - why["quiet"] - why["broken"])
+        if stitch and (best is None or best.get("hard_radio")):  # a clean stitched clip beats a hard-radio one
             stitched_counts: dict[str, int] = {}
-            best = stitched_best(places, prints, rejected, embed, audio_cache,
-                                 lambda pool, read: choose(pool, read, stitched_counts),
-                                 why, bank.path.parent, separate.rate)
+            stitched = stitched_best(places, voice, rejected, embed, audio_cache,
+                                     lambda pool, read: choose(pool, read, stitched_counts),
+                                     why, bank.path.parent, separate.rate,
+                                     acoustic={pl[0]: acoustic_cache.get((pl[0], pl[3])) for pl in places})
+            if stitched is not None and _beats(stitched, best):
+                best = stitched
             if best is None and why["stretches"] == 0:
                 why["quiet"] += stitched_counts.get("quiet", 0)
                 why["broken"] += stitched_counts.get("broken", 0)
@@ -1589,12 +1927,15 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
                 (out_dir / f"{stem}.wav").unlink(missing_ok=True)
             continue
         why_missing.pop(key, None)
-        voice = _finish_voice(soxr.resample(best.pop("_vocals").mean(0), separate.rate, CLONE_RATE))
-        sf.write(str(out_dir / f"{stem}.wav"), voice, CLONE_RATE, subtype="PCM_16")
+        clip_audio = _finish_voice(soxr.resample(best.pop("_vocals").mean(0), separate.rate, CLONE_RATE))
+        sf.write(str(out_dir / f"{stem}.wav"), clip_audio, CLONE_RATE, subtype="PCM_16")
         if transcriber is None:  # what is actually said in the clip: its edges may cut a word of the cue
             transcriber = load_transcriber(device)
-        heard = transcribe_clip(transcriber, voice)
-        text = heard or _words(bank.path.parent / best["episode"], best["start"], best["end"]) or best["text"]
+        heard = transcribe_clip(transcriber, clip_audio)
+        if best.get("cross_episode"):  # its start / end span one episode only: the words of another would not fit
+            text = heard or best["text"]
+        else:
+            text = heard or _words(bank.path.parent / best["episode"], best["start"], best["end"]) or best["text"]
         write_text_atomic(out_dir / f"{stem}.txt", text + "\n")
         index.append({"name": person.get("name"), "identity": person.get("identity"),
                       **({"person_id": pid} if pid else {}),
@@ -1602,10 +1943,19 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
                       "wav": f"{stem}.wav", "text": text, "candidates": len(candidates),
                       **{k: best[k] for k in ("episode", "speaker", "start", "end", "score", "min_window", "music_db",
                                               "calmness", "rank")},
-                      **({"stitched": True, "pieces": best["pieces"]} if best.get("stitched") else {})})
+                      **({"stitched": True, "pieces": best["pieces"]} if best.get("stitched") else {}),
+                      **({"cross_episode": True, "piece_sources": best["piece_sources"]}
+                         if best.get("cross_episode") else {}),
+                      **({"acoustic_flags": best["acoustic_flags"]} if best.get("acoustic_flags") else {}),
+                      **({"degraded": "band_limited_radio"} if best.get("hard_radio") else {}),
+                      "centroid_sha1": centroid_info["sha1"]})
         if best.get("stitched"):
-            log.info("%s: stitched from %d pieces, %s %.1f-%.1fs, score %.2f", key, len(best["pieces"]),
+            log.info("%s: stitched from %d pieces%s, %s %.1f-%.1fs, score %.2f", key, len(best["pieces"]),
+                     " of several episodes" if best.get("cross_episode") else "",
                      short(best["episode"]), best["start"], best["end"], best["score"])
+        if best.get("hard_radio"):
+            log.warning("%s: only a band-limited (TV / radio / phone) clip was left; the clone may copy that sound",
+                        key)
         log.info("%-24s %s %.1f-%.1fs score %.2f, windows >= %.2f, music %+.0f dB, calmness %.2f, rank %.2f "
                  "(%d candidates)", key, short(best["episode"]), best["start"], best["end"], best["score"],
                  best["min_window"], best["music_db"], best["calmness"], best["rank"], len(candidates))
