@@ -105,7 +105,10 @@ def run_diarize(
 
 
 def run_prints(audio_path: Path, diarization_path: Path, out: Path, device: str) -> None:
-    """Add cluster prints (the voice bank's embedding space) to a diarization that has none."""
+    """Add cluster prints (the voice bank's embedding space) to a diarization that has none.
+
+    ``embeddings_source`` names the file the prints belong to, so a copy with other speakers (a refined
+    diarization) is recognised as needing its own."""
     from stt.audio import read_wav
     from stt.voice_bank import SegmentEmbedder, cluster_prints
 
@@ -113,6 +116,7 @@ def run_prints(audio_path: Path, diarization_path: Path, out: Path, device: str)
     t0 = time.perf_counter()
     data["embeddings"] = cluster_prints(data["turns"], read_wav(audio_path), SegmentEmbedder(device))
     data["prints_s"] = round(time.perf_counter() - t0, 1)
+    data["embeddings_source"] = out.name
     save_json(out, data)
     log.info("prints: %d speakers in %.1fs", len(data["embeddings"]), data["prints_s"])
 
@@ -137,6 +141,7 @@ def run_voice(audio_path: Path, diarization_path: Path, out: Path, device: str, 
         out,
         {
             "model": AGE_GENDER_MODEL,
+            "diarization": diarization_path.name,  # stt.transcribe: profiles of another diarization are redone
             "threshold": threshold,
             "load_s": round(t1 - t0, 3),
             "run_s": round(t2 - t1, 3),
@@ -209,13 +214,17 @@ def run_acoustic_tag(audio_path: Path, spans_path: Path, out: Path, model_id: st
     })
 
 
-def run_refine(audio_path: Path, diarization_path: Path, out: Path, model: str, margin: float, device: str) -> None:
-    """Re-assign diarized turns that sound clearly like another speaker (stt.refine_speakers)."""
+def run_refine(audio_path: Path, diarization_path: Path, out: Path, model: str, margin: float, device: str,
+               regroup: bool = False) -> None:
+    """Re-assign diarized turns that sound clearly like another speaker (stt.refine_speakers).
+
+    ``regroup``: cluster the turns again by voice first (``stt.refine_speakers.regroup_turns``)."""
     from stt.audio import read_wav
     from stt.refine_speakers import refine_diarization
 
     t0 = time.perf_counter()
-    data = refine_diarization(read_wav(audio_path), load_json(diarization_path), model, margin, device)
+    data = refine_diarization(read_wav(audio_path), load_json(diarization_path), model, margin, device,
+                              regroup=regroup)
     data["refine_s"] = round(time.perf_counter() - t0, 1)
     log.info("refine: %s in %.1fs", data["refined"], data["refine_s"])
     save_json(out, data)
@@ -370,6 +379,8 @@ def main(argv: list[str] | None = None) -> None:
     p_refine.add_argument("--model", default="resnet293")
     p_refine.add_argument("--margin", type=float, default=0.1)
     p_refine.add_argument("--device", default="cuda")
+    p_refine.add_argument("--regroup-turns", action="store_true",
+                          help="Cluster the turns again by voice before refining (off by default)")
 
     p_align = sub.add_parser("align")
     p_align.add_argument("--audio", required=True)
@@ -420,7 +431,8 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "prints":
         run_prints(Path(args.audio), Path(args.diarization), Path(args.out), args.device)
     elif args.command == "refine":
-        run_refine(Path(args.audio), Path(args.diarization), Path(args.out), args.model, args.margin, args.device)
+        run_refine(Path(args.audio), Path(args.diarization), Path(args.out), args.model, args.margin, args.device,
+                   args.regroup_turns)
     elif args.command == "acoustic-tag":
         run_acoustic_tag(Path(args.audio), Path(args.spans), Path(args.out), args.model, args.device)
     elif args.command == "voice":

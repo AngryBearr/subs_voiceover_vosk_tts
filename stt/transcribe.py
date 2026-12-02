@@ -413,22 +413,32 @@ def _transcribe_steps(args: argparse.Namespace, media: Path, out: Path, logs: Pa
     diar_forced = all_forced or "diarize" in stages or options_changed
     diar_data = run_stage("diarize", DIARIZERS[args.diarizer].env, diar_args, diar_path, logs, diar_forced)
     diarize_s, prints_s, refine_s = diar_data.get("diarize_s"), None, None
-    if diar_data["turns"] and not diar_data.get("embeddings"):  # DiariZen: prints for speakers.json / the bank
-        prints_args = ["prints", "--audio", audio, "--diarization", str(diar_path), "--out", str(diar_path),
-                       "--device", args.device]
-        diar_data = run_stage("prints", "subs_env", prints_args, diar_path, logs, True)
-        prints_s = diar_data.get("prints_s")
+    active_diar_path, diar_changed = diar_path, diar_forced
+    regroup = bool(getattr(args, "regroup_turns", False))
     if args.refine_speakers != "none":
         refined_path = out / f"diarization.{args.diarizer}.refined.{model_cache_key(args.refine_speakers)}.json"
         refine_args = ["refine", "--audio", audio, "--diarization", str(diar_path), "--out", str(refined_path),
                        "--model", args.refine_speakers, "--margin", str(args.refine_margin), "--device", args.device]
+        if regroup:
+            refine_args.append("--regroup-turns")
+        cached = (load_json(refined_path).get("refined") or {}) if refined_path.exists() else {}  # null: no record
         stale = refined_path.exists() and (
-            load_json(refined_path).get("refined", {}).get("margin") != args.refine_margin
+            cached.get("margin") != args.refine_margin or bool(cached.get("regroup", False)) != regroup
             or refined_path.stat().st_mtime < diar_path.stat().st_mtime)
-        diar_data = run_stage("refine", "subs_env", refine_args, refined_path, logs,
-                              diar_forced or "refine" in stages or stale)
+        refine_forced = diar_forced or "refine" in stages or stale or not refined_path.exists()
+        diar_data = run_stage("refine", "subs_env", refine_args, refined_path, logs, refine_forced)
         refine_s = diar_data.get("refine_s")
         log.info("[refine] %s", diar_data.get("refined"))
+        active_diar_path, diar_changed = refined_path, diar_forced or refine_forced
+    # prints (speakers.json / the voice bank) of the diarization the transcript uses: a refined one gets its own,
+    # since the prints of the raw one describe speakers before the refinement (stt.worker run_prints)
+    needs_prints = "prints" in stages or not diar_data.get("embeddings") or (
+        active_diar_path != diar_path and diar_data.get("embeddings_source") != active_diar_path.name)
+    if diar_data["turns"] and needs_prints:
+        prints_args = ["prints", "--audio", audio, "--diarization", str(active_diar_path),
+                       "--out", str(active_diar_path), "--device", args.device]
+        diar_data = run_stage("prints", "subs_env", prints_args, active_diar_path, logs, True)
+        prints_s = diar_data.get("prints_s")
 
     hotwords = None
     if args.hotwords_file:
@@ -500,10 +510,14 @@ def _transcribe_steps(args: argparse.Namespace, media: Path, out: Path, logs: Pa
     ocr_data: dict[str, Any] | None = ocr_inline() if ocr_inline is not None else None  # one at a time
 
     voice_path = out / f"voice.{args.diarizer}.json"
-    voice_args = ["voice", "--audio", audio, "--diarization", str(diar_path), "--out", str(voice_path),
+    voice_args = ["voice", "--audio", audio, "--diarization", str(active_diar_path), "--out", str(voice_path),
                   "--device", args.device, "--threshold", str(args.gender_threshold)]
+    # profiles of another diarization (older results: the raw one) or older than it are computed again
+    voice_stale = voice_path.exists() and (
+        load_json(voice_path).get("diarization", diar_path.name) != active_diar_path.name
+        or (active_diar_path.exists() and voice_path.stat().st_mtime < active_diar_path.stat().st_mtime))
     voice_data = run_stage("voice", "subs_env", voice_args, voice_path, logs,
-                           all_forced or "voice" in stages or diar_forced)
+                           all_forced or "voice" in stages or diar_changed or voice_stale)
 
     if ocr_job is not None:
         ocr_data = ocr_job.join()
@@ -754,6 +768,9 @@ def main(argv: list[str] | None = None) -> None:
                         help="Re-assign diarized turns that sound clearly like another speaker (stt.refine_speakers)")
     parser.add_argument("--refine-margin", type=float, default=0.1,
                         help="How much closer to the other speaker a turn must sound to move")
+    parser.add_argument("--regroup-turns", action="store_true",
+                        help="With --refine-speakers: cluster the diarized turns again by voice first "
+                             "(stt.refine_speakers.regroup_turns; off by default)")
     parser.add_argument("--word-speakers", default="none", choices=["none", "viterbi"],
                         help="Relabel words by a Viterbi pass over per-word speaker embeddings (stt.boundaries)")
     parser.add_argument("--word-speakers-model", default="resnet293",
@@ -821,7 +838,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--force",
         nargs="*",
-        choices=["all", "audio", "diarize", "asr", "fuse", "align", "ocr", "voice", "fill", "acoustic"],
+        choices=["all", "audio", "diarize", "refine", "prints", "asr", "fuse", "align", "ocr", "voice", "fill",
+                 "acoustic"],
         help="Recompute these cached stages (bare --force: all)",
     )
     from stt.tribes import add_guard_args

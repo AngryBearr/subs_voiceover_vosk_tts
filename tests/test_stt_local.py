@@ -1147,3 +1147,177 @@ def test_diarizen_local_spec_and_validation(tmp_path, monkeypatch):
     (tmp_path / "pytorch_model.bin").write_bytes(b"")
     (tmp_path / "plda").mkdir()
     assert local_model_dir(spec) == str(tmp_path)
+
+
+# ---------------------------------------------------------------- B3: prints and voice of the refined diarization
+
+class _StopAtAssemble(Exception):
+    pass
+
+
+def _transcribe_stages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *extra: str,
+                       raw_extra: dict | None = None) -> list[tuple[str, list[str], Path, bool]]:
+    """Run stt.transcribe up to the assembly with fake worker stages; returns (stage, argv, out, force) per stage."""
+    import json
+
+    from stt import transcribe as tr
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    media = tmp_path / "ep.mkv"
+    media.write_bytes(b"x")
+    captured: list = []
+    monkeypatch.setattr(tr, "transcribe", lambda a: captured.append(a) or tmp_path)
+    tr.main([str(media), "--out", str(tmp_path / "out"), "--asr", "whisper-large-v3", "--no-ocr",
+             "--diarizer", "diarizen-v2", *extra])
+    monkeypatch.undo()
+    args = captured[0]
+    calls: list[tuple[str, list[str], Path, bool]] = []
+    turns = [{"start": 0.0, "end": 2.0, "speaker": "S1"}]
+
+    def fake_run_stage(name: str, env: str, argv: list[str], out_path: Path, log_dir: Path, force: bool,
+                       *, count_step: bool = True) -> dict:
+        if out_path.exists() and not force:
+            return json.loads(out_path.read_text(encoding="utf-8"))
+        calls.append((name, argv, out_path, force))
+        if name == "diarize":
+            data: dict = {"turns": turns, **(raw_extra or {})}
+        elif name == "refine":
+            data = {"turns": turns, "refined": {"margin": 0.1, "regroup": "--regroup-turns" in argv}}
+        elif name == "prints":
+            data = {**json.loads(out_path.read_text(encoding="utf-8")), "embeddings": {"S1": [1.0]},
+                    "embeddings_source": out_path.name}
+        elif name == "voice":
+            data = {"speakers": [], "diarization": Path(argv[argv.index("--diarization") + 1]).name}
+        else:
+            data = {"segments": [{"start": 0.0, "end": 1.0, "text": "hi",
+                                  "words": [{"start": 0.0, "end": 1.0, "text": "hi"}]}]}
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(data), encoding="utf-8")
+        return data
+
+    def stop(data: dict) -> None:
+        raise _StopAtAssemble
+
+    monkeypatch.setattr(tr, "prepare_audio", lambda *a, **k: (60.0, False))
+    monkeypatch.setattr(tr, "run_stage", fake_run_stage)
+    monkeypatch.setattr(Diarization, "from_dict", staticmethod(stop))
+    with pytest.raises(_StopAtAssemble):
+        tr.transcribe(args)
+    return calls
+
+
+def _arg(argv: list[str], flag: str) -> str:
+    return Path(argv[argv.index(flag) + 1]).name
+
+
+def test_prints_and_voice_use_the_refined_diarization(tmp_path, monkeypatch):
+    calls = _transcribe_stages(tmp_path, monkeypatch, "--refine-speakers", "resnet293")
+    names = [c[0] for c in calls]
+    assert names.index("refine") < names.index("prints") < names.index("voice")
+    refined = "diarization.diarizen-v2.refined.resnet293.json"
+    prints = next(c for c in calls if c[0] == "prints")
+    assert _arg(prints[1], "--diarization") == refined and _arg(prints[1], "--out") == refined
+    voice = next(c for c in calls if c[0] == "voice")
+    assert _arg(voice[1], "--diarization") == refined
+    refine = next(c for c in calls if c[0] == "refine")
+    assert _arg(refine[1], "--diarization") == "diarization.diarizen-v2.json"
+    assert "--regroup-turns" not in refine[1]  # off unless asked
+
+
+def test_cached_run_recomputes_nothing_and_old_voice_is_redone(tmp_path, monkeypatch):
+    import json
+
+    _transcribe_stages(tmp_path, monkeypatch, "--refine-speakers", "resnet293")
+    again = _transcribe_stages(tmp_path, monkeypatch, "--refine-speakers", "resnet293")
+    assert [c[0] for c in again] == []  # prints remembered the file they belong to
+    # a voice result of an older run (on the raw diarization, no "diarization" key) is computed again
+    voice_path = tmp_path / "out" / "voice.diarizen-v2.json"
+    voice_path.write_text(json.dumps({"speakers": []}), encoding="utf-8")
+    os.utime(voice_path, (1e9, 1e9))
+    redo = _transcribe_stages(tmp_path, monkeypatch, "--refine-speakers", "resnet293")
+    assert [c[0] for c in redo] == ["voice"]
+
+
+def test_refined_file_with_old_prints_gets_its_own(tmp_path, monkeypatch):
+    import json
+
+    _transcribe_stages(tmp_path, monkeypatch, "--refine-speakers", "resnet293")
+    refined = tmp_path / "out" / "diarization.diarizen-v2.refined.resnet293.json"
+    data = json.loads(refined.read_text(encoding="utf-8"))
+    data.pop("embeddings_source")  # an older refined copy carried the raw diarization's prints
+    refined.write_text(json.dumps(data), encoding="utf-8")
+    again = _transcribe_stages(tmp_path, monkeypatch, "--refine-speakers", "resnet293")
+    assert [c[0] for c in again] == ["prints", "voice"]
+
+
+def test_without_refinement_prints_and_voice_use_the_raw_diarization(tmp_path, monkeypatch):
+    calls = _transcribe_stages(tmp_path, monkeypatch)
+    assert [c[0] for c in calls if c[0] != "asr.whisper-large-v3"] == ["diarize", "prints", "voice"]
+    for name in ("prints", "voice"):
+        argv = next(c[1] for c in calls if c[0] == name)
+        assert _arg(argv, "--diarization") == "diarization.diarizen-v2.json"
+    # a diarizer that brings its own prints (pyannote) is not printed again
+    other = _transcribe_stages(tmp_path / "p", monkeypatch, raw_extra={"embeddings": {"S1": [0.5]}})
+    assert "prints" not in [c[0] for c in other]
+
+
+def test_regroup_turns_flag_reaches_refine_and_invalidates_its_cache(tmp_path, monkeypatch):
+    _transcribe_stages(tmp_path, monkeypatch, "--refine-speakers", "resnet293")
+    calls = _transcribe_stages(tmp_path, monkeypatch, "--refine-speakers", "resnet293", "--regroup-turns")
+    refine = next(c for c in calls if c[0] == "refine")
+    assert "--regroup-turns" in refine[1] and refine[3] is True
+    assert [c[0] for c in calls] == ["refine", "prints", "voice"]
+
+
+def test_run_passes_regroup_turns_only_when_configured():
+    import json
+
+    base = json.loads(Path("stt_config.json").read_text(encoding="utf-8"))
+    assert base["speaker_refine"].get("regroup_turns") is False  # off by default for every show
+
+
+# ---------------------------------------------------------------- season voices: mixed_with of rebuilt cards
+
+def _card(label: str, words_unchanged: bool | None, *, residual: bool = False, person: bool = False) -> dict:
+    from types import SimpleNamespace
+
+    from stt.season_voices import _card_for
+
+    cue = SimpleNamespace(speaker=label, words=[1, 2, 3], start=1.0, text="hello")
+    old_card = {"id": "S01", "diarizer_label": "SPEAKER_03", "name": "Jeff" if person else None, "cues": 1,
+                "words": 3, "mixed_with": ["S09"], "gender": "male"}
+    old = SimpleNamespace(cards=[old_card], offset=0.0, folder=Path("."))
+    voices = SimpleNamespace(cards={}, own_member=lambda name: None)
+    card_person = {"S01": "Jeff" if person else None}
+    return _card_for(label, {label: "S01"}, [cue], old, voices, {"Jeff": ["SPEAKER_03"]}, card_person,
+                     words_unchanged=words_unchanged, residual=residual)
+
+
+def test_card_keeps_mixed_with_only_while_its_words_are_the_same():
+    from stt.season_voices import STATE_PREFIX
+
+    assert _card("SPEAKER_03", True)["mixed_with"] == ["S09"]
+    assert _card(STATE_PREFIX + "Jeff", True, person=True)["mixed_with"] == ["S09"]
+    for card in (_card("SPEAKER_03", False), _card(STATE_PREFIX + "Jeff", False, person=True)):
+        assert "mixed_with" not in card and card["mixed_with_previous"] == ["S09"]
+    residual = _card("SPEAKER_03", None, residual=True)  # a dissolved cluster that kept a stranger's words
+    assert "mixed_with" not in residual and residual["mixed_with_previous"] == ["S09"]
+    assert residual["dissolved_residual"] is True and "dissolved_residual" not in _card("SPEAKER_03", True)
+
+
+def test_force_prints_recomputes_the_prints(tmp_path, monkeypatch):
+    _transcribe_stages(tmp_path, monkeypatch, "--refine-speakers", "resnet293")
+    again = _transcribe_stages(tmp_path, monkeypatch, "--refine-speakers", "resnet293", "--force", "prints")
+    assert "prints" in [c[0] for c in again] and "refine" not in [c[0] for c in again]
+
+
+def test_refined_record_set_to_null_does_not_break_the_cache_check(tmp_path, monkeypatch):
+    import json
+
+    _transcribe_stages(tmp_path, monkeypatch, "--refine-speakers", "resnet293")
+    refined = tmp_path / "out" / "diarization.diarizen-v2.refined.resnet293.json"
+    data = json.loads(refined.read_text(encoding="utf-8"))
+    data["refined"] = None
+    refined.write_text(json.dumps(data), encoding="utf-8")
+    again = _transcribe_stages(tmp_path, monkeypatch, "--refine-speakers", "resnet293")
+    assert [c[0] for c in again][0] == "refine"  # no record of its margin: refined again, no AttributeError

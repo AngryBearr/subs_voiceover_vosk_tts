@@ -309,15 +309,174 @@ def refine_turns(turns: list[dict[str, Any]], embed_turn: Callable[[dict[str, An
     return turns, stats
 
 
+CANNOT_LINK = 1e9  # distance of two turns heard at once: no average over a cluster brings it below a threshold
+
+
+def regroup_turns(turns: list[dict[str, Any]], embed_turn: Callable[[dict[str, Any]], np.ndarray], *,
+                  diar_bonus: float = 0.12, distance_threshold: float = 0.65, min_cluster_s: float = 12.0,
+                  min_turn_s: float = 0.6, overlap_cannot_link_s: float = 0.2,
+                  ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Cluster the turns again by voice (average linkage), keeping the diarizer's labels as a soft hint.
+
+    Distance between two turns: ``1 - cos - diar_bonus * same_diarizer_speaker`` (clipped to [0, 2]); turns that
+    overlap in time by more than ``overlap_cannot_link_s`` are two voices and never join (``CANNOT_LINK``, far above
+    any threshold even after averaging). Clusters with less than ``min_cluster_s`` seconds of speech join the closest
+    larger one they do not overlap (none such: they stay apart); turns shorter than ``min_turn_s`` or without a usable
+    embedding follow the new cluster most of their old speaker's speech went to. Labels are renumbered
+    ``SPEAKER_00``, ``SPEAKER_01``, ... by speech, longest first.
+
+    Ten Survivor episodes (S51/S50/S48/S20): B-cubed F1 +3.5..+19.4%; an anime (Death Note): -8%, so it is off by
+    default. With one usable turn or none the turns come back unchanged.
+    """
+    from scipy.cluster.hierarchy import fcluster, linkage
+    from scipy.spatial.distance import squareform
+
+    turns = [dict(t) for t in turns]
+    before = len({t["speaker"] for t in turns})
+    meta: dict[str, Any] = {"regrouped": False, "before_speakers": before, "after_speakers": before,
+                            "diar_bonus": diar_bonus, "distance_threshold": distance_threshold,
+                            "min_cluster_s": min_cluster_s}
+    usable: list[int] = []
+    raw_vectors: list[np.ndarray] = []
+    for i, t in enumerate(turns):
+        if t["end"] - t["start"] < min_turn_s:
+            continue
+        vec = np.asarray(embed_turn(t), dtype=np.float64).reshape(-1)
+        norm = float(np.linalg.norm(vec)) if vec.size and np.all(np.isfinite(vec)) else 0.0
+        if not np.isfinite(norm) or norm <= 1e-9:  # silence or a broken clip: placed like a short turn
+            continue
+        usable.append(i)
+        raw_vectors.append(vec / norm)
+    if len(usable) <= 1:
+        return turns, meta
+    vectors = np.stack(raw_vectors)
+    starts = np.array([turns[i]["start"] for i in usable], dtype=np.float64)
+    ends = np.array([turns[i]["end"] for i in usable], dtype=np.float64)
+    diar = np.array([turns[i]["speaker"] for i in usable], dtype=object)
+    same_diar = (diar[:, None] == diar[None, :]).astype(np.float64)
+    distance = np.clip(1.0 - vectors @ vectors.T - diar_bonus * same_diar, 0.0, 2.0)
+    overlap = np.minimum(ends[:, None], ends[None, :]) - np.maximum(starts[:, None], starts[None, :])
+    conflict = overlap > overlap_cannot_link_s
+    np.fill_diagonal(conflict, False)
+    distance = (distance + distance.T) / 2.0
+    distance[conflict] = CANNOT_LINK  # two voices at once: cannot-link
+    np.fill_diagonal(distance, 0.0)
+    labels = fcluster(linkage(squareform(distance, checks=False), method="average"),
+                      t=distance_threshold, criterion="distance")
+
+    durations = ends - starts
+    speech: dict[int, float] = {}
+    for label, d in zip(labels, durations):
+        speech[int(label)] = speech.get(int(label), 0.0) + float(d)
+
+    def centroid(label: int) -> np.ndarray:
+        mask = labels == label
+        mean = (vectors[mask] * durations[mask, None]).sum(axis=0)
+        return mean / (np.linalg.norm(mean) + 1e-9)
+
+    def clashes(a: int, b: int) -> bool:
+        return bool(conflict[np.ix_(labels == a, labels == b)].any())
+
+    large = [c for c in speech if speech[c] >= min_cluster_s]
+    kept_apart = 0
+    if large:
+        anchors = {c: centroid(c) for c in large}
+        for small in [c for c in speech if speech[c] < min_cluster_s]:
+            options = [c for c in large if not clashes(small, c)]
+            if not options:  # it talks over every larger voice: its own speaker
+                kept_apart += 1
+                continue
+            vec = centroid(small)
+            target = max(options, key=lambda c: (float(vec @ anchors[c]), -c))
+            labels[labels == small] = target
+    meta["small_kept_apart"] = kept_apart
+    new_of = {i: int(label) for i, label in zip(usable, labels)}
+
+    # short turns: the new cluster most of their old diarizer speaker's speech went to
+    share: dict[str, dict[int, float]] = {}
+    for i, label in new_of.items():
+        votes = share.setdefault(turns[i]["speaker"], {})
+        votes[label] = votes.get(label, 0.0) + turns[i]["end"] - turns[i]["start"]
+    remaining = sorted({int(c) for c in labels})
+    fallback = max(remaining, key=lambda c: (float(durations[labels == c].sum()), -c))
+    for i, t in enumerate(turns):
+        if i not in new_of:
+            votes = share.get(t["speaker"])
+            new_of[i] = max(votes, key=lambda c: (votes[c], -c)) if votes else fallback
+
+    totals: dict[int, float] = {}
+    for i, label in new_of.items():
+        totals[label] = totals.get(label, 0.0) + turns[i]["end"] - turns[i]["start"]
+    order = sorted(totals, key=lambda c: (-totals[c], min(turns[i]["start"] for i, lb in new_of.items() if lb == c)))
+    names = {c: f"SPEAKER_{k:02d}" for k, c in enumerate(order)}
+    for i, t in enumerate(turns):
+        t["speaker"] = names[new_of[i]]
+    meta.update(regrouped=True, after_speakers=len(names))
+    return turns, meta
+
+
 def refine_diarization(audio: np.ndarray, diarization: dict[str, Any], model: str, margin: float,
-                       device: str = "cuda") -> dict[str, Any]:
-    """The diarization with refined speakers in its turns and exclusive turns (same embeddings cache)."""
+                       device: str = "cuda", regroup: bool = False) -> dict[str, Any]:
+    """The diarization with refined speakers in its turns and exclusive turns (same embeddings cache).
+
+    ``regroup``: cluster the turns again first (``regroup_turns``). The cluster prints (``embeddings``) of the input
+    describe its old speakers, so they are dropped: ``stt.worker prints`` computes them again on this output."""
     embed_turn = turn_embedder(audio, make_embedder(model, device))
-    turns, stats = refine_turns(diarization["turns"], embed_turn, margin=margin)
-    exclusive, stats_x = refine_turns(diarization.get("exclusive") or [], embed_turn, margin=margin)
-    return {**diarization, "turns": turns, "exclusive": exclusive,
-            "refined": {"model": model, "margin": margin, "moved_turns": stats["moved"],
-                        "moved_exclusive": stats_x["moved"]}}
+    source_turns = diarization["turns"]
+    source_exclusive = diarization.get("exclusive") or []
+    regroup_meta: dict[str, Any] | None = None
+    if regroup:
+        source_turns, regroup_meta = regroup_turns(source_turns, embed_turn)
+        if source_exclusive and regroup_meta.get("regrouped"):
+            source_exclusive = _relabel_like(source_exclusive, diarization["turns"], source_turns)
+    turns, stats = refine_turns(source_turns, embed_turn, margin=margin)
+    exclusive, stats_x = refine_turns(source_exclusive, embed_turn, margin=margin)
+    refined: dict[str, Any] = {"model": model, "margin": margin, "regroup": bool(regroup),
+                               "moved_turns": stats["moved"], "moved_exclusive": stats_x["moved"]}
+    if regroup_meta is not None:
+        refined["regroup_stats"] = regroup_meta
+    out = {k: v for k, v in diarization.items() if k not in ("embeddings", "embeddings_source", "prints_s")}
+    return {**out, "turns": turns, "exclusive": exclusive, "refined": refined}
+
+
+def _relabel_like(exclusive: list[dict[str, Any]], old_turns: list[dict[str, Any]],
+                  new_turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Exclusive turns under the regrouped labels: each takes the new label of the regular turn of its old speaker
+    it overlaps most (else the new label most of its old speaker's speech went to). An old speaker with no regular
+    turn keeps its label only when no regrouped speaker has it; else it gets a fresh ``SPEAKER_xx``."""
+    votes: dict[str, dict[str, float]] = {}
+    pairs: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    for old, new in zip(old_turns, new_turns):
+        bucket = votes.setdefault(old["speaker"], {})
+        bucket[new["speaker"]] = bucket.get(new["speaker"], 0.0) + old["end"] - old["start"]
+        pairs.setdefault(old["speaker"], []).append((old, new))
+    taken = {str(t["speaker"]) for t in new_turns}
+    orphan: dict[str, str] = {}
+
+    def fresh_label(old_speaker: str) -> str:
+        if old_speaker not in orphan:
+            if old_speaker not in taken:
+                orphan[old_speaker] = old_speaker
+            else:
+                k = 0
+                while f"SPEAKER_{k:02d}" in taken:
+                    k += 1
+                orphan[old_speaker] = f"SPEAKER_{k:02d}"
+            taken.add(orphan[old_speaker])
+        return orphan[old_speaker]
+
+    out = []
+    for turn in exclusive:
+        best, best_overlap = None, 0.0
+        for old, new in pairs.get(turn["speaker"], ()):
+            ov = min(old["end"], turn["end"]) - max(old["start"], turn["start"])
+            if ov > best_overlap:
+                best, best_overlap = new["speaker"], ov
+        if best is None:
+            bucket = votes.get(turn["speaker"]) or {}
+            best = max(sorted(bucket), key=lambda s: bucket[s]) if bucket else fresh_label(str(turn["speaker"]))
+        out.append({**turn, "speaker": best})
+    return out
 
 
 def _der(ref: list[dict[str, Any]], hyp: list[dict[str, Any]], metric: Any) -> float:

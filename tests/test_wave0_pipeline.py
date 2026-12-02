@@ -138,13 +138,49 @@ def test_line_gender_runs_before_subtitles_first_on_a_changed_transcript(
     monkeypatch.setattr(run, "season_voices_model", lambda cfg: "m")
     monkeypatch.setattr(subtitles_first, "apply_subtitles_first",
                         lambda folder, *a, **k: FakeEpisode.calls.append(f"subtitles_first:{folder.name}"))
+    monkeypatch.setattr(run, "refresh_acoustic", lambda out, *a, **k: FakeEpisode.calls.append(f"acoustic:{out.name}"))
     config = _shows_config()
     config["shows"]["survivor"]["settings"]["show"] = {"subtitles_first": True}
     args = argparse.Namespace(until="mix", force=None, engine="vosk", show=None, no_season_voices=False)
     run.run_season_voices([media], tmp_path / "work", args, config, ["vosk"])
-    assert FakeEpisode.calls == ["run:s1", "line_gender:s1", "subtitles_first:s1"]
+    # subs.en.json untouched by the fake subtitles_first: acoustic.json is written once, before line_gender
+    assert FakeEpisode.calls == ["run:s1", "acoustic:s1", "line_gender:s1", "subtitles_first:s1"]
     assert (tmp_path / "work" / "s1" / ".stages" / "speakers").exists()
 
+
+
+def test_acoustic_refreshes_before_line_gender_and_again_after_changed_subtitles(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt import subtitles_first
+
+    (tmp_path / "survivor").mkdir()
+    media = tmp_path / "survivor" / "s1.mkv"
+    media.touch()
+    FakeEpisode.calls = []
+    seen: dict[str, Any] = {}
+
+    def apply(every: list[Path], targets: list[Path], voices: Path, **kwargs: Any) -> dict[str, Any]:
+        seen.update(kwargs)
+        return {p.name: season_voices.Result("applied") for p in targets}
+
+    def rebuild(folder: Path, *a: Any, **k: Any) -> bool:
+        (folder / "subs.en.json").write_text('[{"index": 1}]', encoding="utf-8")
+        FakeEpisode.calls.append(f"subtitles_first:{folder.name}")
+        return True
+
+    monkeypatch.setattr(run, "Episode", FakeEpisode)
+    monkeypatch.setattr(season_voices, "apply_season", apply)
+    monkeypatch.setattr(season_voices, "summary", lambda *a: "")
+    monkeypatch.setattr(run, "season_voices_model", lambda cfg: "m")
+    monkeypatch.setattr(subtitles_first, "apply_subtitles_first", rebuild)
+    monkeypatch.setattr(run, "refresh_acoustic", lambda out, *a, **k: FakeEpisode.calls.append(f"acoustic:{out.name}"))
+    config = _shows_config()
+    config["shows"]["survivor"]["settings"]["show"] = {"subtitles_first": True}
+    config["shows"]["survivor"]["settings"]["season_voices"]["dissolve_reject"] = 0.52
+    args = argparse.Namespace(until="mix", force=None, engine="vosk", show=None, no_season_voices=False)
+    run.run_season_voices([media], tmp_path / "work", args, config, ["vosk"])
+    assert FakeEpisode.calls == ["run:s1", "acoustic:s1", "line_gender:s1", "subtitles_first:s1", "acoustic:s1"]
+    assert seen["dissolve_reject"] == pytest.approx(0.52)
 
 def _episode(tmp_path: Path, config: dict[str, Any]) -> run.Episode:
     media = tmp_path / "e1.mkv"

@@ -95,7 +95,8 @@ def test_survivor_defaults_are_unchanged() -> None:
     assert config.apply_show(resolved, None) is resolved
     assert config.apply_preset(resolved, "main") == base
     assert resolved["season_voices"] == {
-        "enabled": True, "model": "resnet293-ft", "min_words": 20, "dissolve": "mixed", "guests": "home",
+        "enabled": True, "model": "resnet293-ft", "min_words": 20, "dissolve": "mixed", "dissolve_reject": 0.45,
+        "guests": "home",
     }
     assert resolved["voice_bank"] == {"enabled": True, "identities": False, "stitch": False}
     assert resolved["voiceover"]["engine"] == "f5,teratts,vosk"

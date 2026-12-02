@@ -400,6 +400,8 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
         refine = self.config.get("speaker_refine") or {}
         if refine.get("model", "none") != "none":
             argv += ["--refine-speakers", refine["model"], "--refine-margin", str(refine.get("margin", 0.1))]
+            if refine.get("regroup_turns", False):  # off by default: it hurt an anime (stt.refine_speakers)
+                argv.append("--regroup-turns")
         word_speakers = self.config.get("word_speakers") or {}
         if word_speakers.get("enabled", False):
             argv += ["--word-speakers", "viterbi", "--word-speakers-model", word_speakers.get("model", "resnet293"),
@@ -720,6 +722,8 @@ def run_season_voices(files: list[Path], out_root: Path, args: argparse.Namespac
                                              caption_bonus=float(cfg.get("caption_bonus", season_voices.TURN_BONUS)),
                                              tribe_prior=float(cfg.get("tribe_prior", 0.0)),
                                              dissolve=str(cfg.get("dissolve", "none")),
+                                             dissolve_reject=float(cfg.get("dissolve_reject",
+                                                                           season_voices.DISSOLVE_REJECT_COS)),
                                              voice_source=str(cfg.get("voice_source", "all")),
                                              guests=str(cfg.get("guests", "everywhere")),
                                              nonperson_guard=NonpersonGuard.from_config(lead.config),
@@ -733,16 +737,22 @@ def run_season_voices(files: list[Path], out_root: Path, args: argparse.Namespac
             log.info("[%s] season voices: %s", media.stem, season_voices.summary(episode.out.name, result))
             if result.changed:
                 try:
+                    start = getattr(getattr(episode, "args", None), "start", None)
+                    # the cues were renumbered: acoustic.json first, so line_gender reads tags of the new cues
+                    refresh_acoustic(episode.out, lead_config, start)
                     # the new cues and speakers lost the genders heard per line: hear them again before the subtitles
                     episode.run_line_gender()
                     if lead.profile.subtitles_first:  # the transcript was rebuilt from the words: subtitles again
                         from stt.subtitles_first import apply_subtitles_first
 
+                        subs_path = episode.out / "subs.en.json"
+                        before = subs_path.read_bytes() if subs_path.is_file() else None
                         source = episode.out / "subs.source.en.srt"
                         apply_subtitles_first(episode.out, source if source.is_file() else None,
                                               preserve_non_speech=lead.profile.preserve_non_speech)
-                    # the cues were renumbered
-                    refresh_acoustic(episode.out, lead_config, getattr(getattr(episode, "args", None), "start", None))
+                        after = subs_path.read_bytes() if subs_path.is_file() else None
+                        if after != before:  # renumbered again: own_voice, voice_bank and review read acoustic.json
+                            refresh_acoustic(episode.out, lead_config, start)
                     episode.stamp("speakers").parent.mkdir(parents=True, exist_ok=True)
                     episode.stamp("speakers").touch()
                 except BaseException:
