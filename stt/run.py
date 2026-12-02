@@ -290,11 +290,14 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
 
     def steps(self) -> dict[str, tuple[Any, ...]]:
         """Per stage: its function, its outputs and (optionally) the manual inputs that make it run again."""
+        styles = [self.out / "character_styles.json"]  # edited style cards translate again
+        if getattr(self, "season", None) is not None:  # an episode made without __init__ (tests) has no season
+            styles.append(self._styles_file())
         return {
             "transcribe": (self.transcribe, [self.out / "subs.en.json"]),
             "glossary": (self.glossary, [self.out / "glossary.json"]),
             "speakers": (self.speakers, [self.out / "speakers.llm.json"], [self.out / "speakers.override.json"]),
-            "translate": (self.translate, [self.out / "subs.ru.json"]),
+            "translate": (self.translate, [self.out / "subs.ru.json"], styles),
             "dub": (self.dub, [self.out / f"dub.ru.{self.engine}.json"],
                     [self.out / "corrections.json"]  # manual fixes; for F5 also new or replaced voice clips
                     + ([self.references / "references.json", self.references / "ru_samples.json"]
@@ -318,12 +321,14 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
         until = STAGES.index(self.args.until)
         steps = self.steps()
         background: Background | None = getattr(self.args, "mix_background", None)
+        executed = False
         for position, stage in enumerate(STAGES[: until + 1]):
             func, outputs, *inputs = steps[stage]
             with self.lock if self.lock and stage in SHARED_STAGES else nullcontext():
                 if not self.needed(stage, outputs, STAGES[position - 1] if position else None, *inputs):
                     log.info("[%s] %s: done earlier", self.media.stem, stage)
                     continue
+                executed = True
                 if stage == "dub":
                     self.start_compression()  # the first stage of the voicing: the picture is made beside it
                 if stage == "mix" and background is not None and self.gpu_overlap("mix"):
@@ -333,6 +338,16 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
                     self._execute(stage, func)
             if self.forced_from is None or position < self.forced_from:
                 self.forced_from = position + 1  # later stages depend on fresh output
+        if executed:
+            self.write_run_summary()
+
+    def write_run_summary(self) -> None:
+        """``logs/run_summary.json``: the stages' times and the measured video memory of this episode so far (a mix
+        still running in the background is added by the next run). Best effort: a failure never stops the run."""
+        try:
+            gpu_budget.build_run_summary(self.out / "logs" / "timings.json", self.vram_peaks)
+        except Exception as error:  # noqa: BLE001 - the summary is a bonus
+            log.debug("[%s] run summary not written: %s", self.media.stem, error)
 
     def _execute(self, stage: str, func: Callable[[], None]) -> None:
         """Run one stage that is needed: progress file, finish mark, timing log."""
@@ -344,7 +359,12 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
             progress.clear_partial(self.out, stage, engine)  # paid answers kept for a restart are not needed now
             self.stamp(stage).parent.mkdir(parents=True, exist_ok=True)
             self.stamp(stage).touch()
-        seconds = round(time.monotonic() - started)
+        elapsed = time.monotonic() - started
+        seconds = round(elapsed)
+        try:
+            gpu_budget.record_stage_timing(self.out / "logs" / "timings.json", stage, elapsed, engine=engine)
+        except Exception as error:  # noqa: BLE001 - the timing log is a bonus, never a reason to fail a stage
+            log.debug("[%s] stage timing of %s not written: %s", self.media.stem, stage, error)
         if engine:
             log.info("[%s] %s (%s): finished in %d s", self.media.stem, stage, engine, seconds)
         else:
@@ -352,7 +372,8 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
 
     def gpu_overlap(self, name: str, *, uses_gpu: bool = True) -> bool:
         """May the GPU job ``name`` run beside others (``gpu.parallel``: auto looks at the card, see stt.gpu_budget)?"""
-        return gpu_budget.allow_overlap(name, (self.config.get("gpu") or {}).get("parallel", "auto"), uses_gpu=uses_gpu)
+        return gpu_budget.allow_overlap(name, (self.config.get("gpu") or {}).get("parallel", "auto"), uses_gpu=uses_gpu,
+                                        peaks_file=self.vram_peaks)
 
     def episode_minutes(self) -> float | None:
         """Length of the episode's audio (``audio.wav``) in minutes, None if there is none yet."""
@@ -595,14 +616,30 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
         argv += ["--voice-override", str(gender.get("voice_override", 0.9) if gender.get("override", True) else 0)]
         self._module("line_gender", "stt.line_gender", argv)  # GPU, own process
 
+    def _styles_file(self) -> Path:
+        """Style cards of this season's characters, beside its glossary: ``<season glossary stem>.styles.json``
+        (bound to the season; the folder is shared by every season)."""
+        return self.season.with_name(f"{self.season.stem}.styles.json")
+
     def translate(self) -> None:
         from stt import translate
 
         cfg = self.config["translate"]
         argv = [str(self.out), "--glossary", str(self.out / "glossary.txt"), "--model", self.llm("translate"),
                 "--cps", str(cfg["cps"]), "--extend", str(cfg["extend"]), "--parallel", str(cfg["parallel"])]
-        if cfg.get("tts_profile"):
-            argv += ["--tts-profile", str(REPO_ROOT / cfg["tts_profile"])]
+        # translate.tts_profile: unset - the flat rate; a path; "auto" - a calibration.json of the voice-over
+        profile = translate.find_calibration_profile(self.out, self.config, engine=self.engine)
+        if profile is not None:
+            argv += ["--tts-profile", str(profile)]
+        season_styles = self._styles_file()  # style cards of the season's characters, by name
+        if season_styles.is_file():
+            argv += ["--styles", str(season_styles)]
+        forced = getattr(self.args, "user_force", None) or getattr(self.args, "force", None)
+        if forced is None or STAGES.index(forced) > STAGES.index("translate"):
+            # not asked for by --force (the user's own one: the season voices clear args.force after their pass): an
+            # unchanged English text keeps its translation (renamed speakers cost no LLM request, a changed gender
+            # re-checks only its lines)
+            argv.append("--incremental")
         if cfg.get("proofread", True):  # a second reader looks for misspelt words and broken grammar
             argv += ["--proofread-model", self.llm("translate_proofread")]
         if not self.profile.english:
@@ -674,6 +711,8 @@ def run_season_voices(files: list[Path], out_root: Path, args: argparse.Namespac
     if STAGES.index(args.until) < STAGES.index("speakers"):
         return
     original_count = len(files)
+    if getattr(args, "user_force", None) is None:
+        args.user_force = args.force  # what the user asked for, before it is cleared below
     forced = args.force in STAGES[: STAGES.index("speakers") + 1]
     first = argparse.Namespace(**{**vars(args), "engine": engines[0], "until": "speakers"})
     if first_pass:  # only the videos whose show has the season voices on (a direct call may pass any)
@@ -992,6 +1031,7 @@ def log_paid(cost_log: Path) -> None:
 
 def run_all(args: argparse.Namespace, config: dict[str, Any], files: list[Path], out_root: Path) -> None:
     """The run after the arguments are read: voice model, LLM checks, environments, season voices, the lanes."""
+    args.user_force = getattr(args, "force", None)  # kept: the season voices clear args.force after their pass
     sv_files = files if args.season_voices_only else season_voices_files(files, config, args)
     if args.download_voice_model and sv_files:
         forced = getattr(args, "show", None)

@@ -69,7 +69,8 @@ def apply_preset(config: dict[str, Any], name: str | None) -> dict[str, Any]:
 
 
 def show_of(config: dict[str, Any], media: Path, forced: str | None = None) -> str | None:
-    """Find the first show whose words occur in the media path; forced ``none`` disables it."""
+    """Find the first show whose words occur in the media path; forced ``none`` disables it. A show with
+    ``"auto_match": false`` is never found by the path: only the forced name selects it."""
     shows = config.get("shows") or {}
     if forced:
         if forced.lower() == "none":
@@ -80,7 +81,9 @@ def show_of(config: dict[str, Any], media: Path, forced: str | None = None) -> s
     from stt.subtitles import path_words
 
     path = path_words(media)
-    return next((key for key in shows if path_words(key) in path), None)
+    return next((key for key, entry in shows.items()
+                 if not (isinstance(entry, dict) and entry.get("auto_match") is False) and path_words(key) in path),
+                None)
 
 
 def apply_show(config: dict[str, Any], name: str | None) -> dict[str, Any]:

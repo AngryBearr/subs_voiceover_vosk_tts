@@ -18,6 +18,10 @@ config without ``show`` (Survivor, the implicit base, or ``--show none``) gets e
   opening / ending are not voiced; times are never shifted.
 - ``cast_kind`` ("survivor" | "teams" | "anime" | "generic"), ``card_kind`` ("single" | "team"), ``core_roles``
   (["contestant", "host"]): how the cast is asked for, how name cards are read and who is a candidate everywhere.
+
+Profiles shipped in ``stt_config.json``: ``amazing race`` (teams), ``anime`` (Japanese audio) and ``movie`` (one
+feature-length video: subtitles first, a generic cast, no season voices and no voice bank, the mix in 15-minute blocks).
+A profile is chosen by its key occurring in the video's path, or by ``--show``.
 """
 
 from __future__ import annotations

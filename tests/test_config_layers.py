@@ -92,6 +92,12 @@ def test_survivor_defaults_are_unchanged() -> None:
     base = json.loads((ROOT / "stt_config.json").read_text(encoding="utf-8"))
     resolved, sources = config.resolve_config_layers([("base", base)])
     assert config.show_of(resolved, Path("/Survivor/Season_20/S20E01.mkv")) is None
+    # the word "movie" in a path never selects the profile: only an explicit --show movie does
+    assert base["shows"]["movie"]["auto_match"] is False
+    for media in ("/media/Movies/Survivor/Survivor.S20E01.mkv", "/media/x/Survivor.S47E02.Moviefone.mkv"):
+        assert config.show_of(resolved, Path(media)) is None
+        assert config.apply_show(resolved, config.show_of(resolved, Path(media))) is resolved  # Survivor as it is
+        assert config.show_of(resolved, Path(media), "movie") == "movie"
     assert config.apply_show(resolved, None) is resolved
     assert config.apply_preset(resolved, "main") == base
     assert resolved["season_voices"] == {
@@ -104,6 +110,32 @@ def test_survivor_defaults_are_unchanged() -> None:
     assert sources["voice_bank.identities"] == "base"
     assert resolved["mix"]["match_dynamics"] is False
     assert sources["mix.match_dynamics"] == "base"
+
+
+def test_movie_profile_changes_only_its_own_show() -> None:
+    from stt.shows import ShowProfile
+
+    base = json.loads((ROOT / "stt_config.json").read_text(encoding="utf-8"))
+    resolved, _ = config.resolve_config_layers([("base", base)])
+    movie, sources = config.resolve_config_layers([("base", base), ("show:movie", base["shows"]["movie"]["settings"])])
+    assert movie == config.apply_show(resolved, "movie")
+    assert movie["season_voices"]["enabled"] is False and sources["season_voices.enabled"] == "show:movie"
+    assert movie["season_voices"]["model"] == "resnet293-ft"  # the rest of the block stays the base's
+    assert movie["voice_bank"] == {"enabled": False, "identities": False, "stitch": False}
+    assert movie["mix"]["block_minutes"] == 15.0 and sources["mix.block_minutes"] == "show:movie"
+    assert movie["mix"]["duck_db"] == resolved["mix"]["duck_db"] and sources["mix.duck_db"] == "base"
+    assert ShowProfile.from_config(movie, "movie").cast_kind == "generic"
+    # Survivor (the base) has none of it
+    assert "block_minutes" not in resolved["mix"] and "show" not in resolved
+    assert resolved["season_voices"]["enabled"] is True and resolved["voice_bank"]["enabled"] is True
+    assert config.show_of(resolved, Path("/Survivor/Season_20/S20E01.mkv")) is None
+    # the word "movie" in a path never selects the profile: only an explicit --show movie does
+    assert base["shows"]["movie"]["auto_match"] is False
+    for media in ("/media/Movies/Survivor/Survivor.S20E01.mkv", "/media/x/Survivor.S47E02.Moviefone.mkv"):
+        assert config.show_of(resolved, Path(media)) is None
+        assert config.apply_show(resolved, config.show_of(resolved, Path(media))) is resolved  # Survivor as it is
+        assert config.show_of(resolved, Path(media), "movie") == "movie"
+    assert resolved == base
 
 
 def test_voiceover_policy_precedence_and_purity() -> None:

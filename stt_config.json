@@ -56,6 +56,18 @@
         "nonpersons": {"tribes": false},
         "voiceover": {"policy": {"lead_ms": 0}}
       }
+    },
+    "movie": {
+      "label": "Movie / Film (single feature-length video)",
+      "auto_match": false,
+      "settings": {
+        "show": {"subtitles_first": true, "cast_scope": "season", "cast_kind": "generic", "card_kind": "single",
+                 "core_roles": ["main", "supporting", "character"], "preserve_non_speech": true},
+        "season_voices": {"enabled": false},
+        "voice_bank": {"enabled": false, "identities": false, "stitch": false},
+        "nonpersons": {"tribes": false},
+        "mix": {"block_minutes": 15.0}
+      }
     }
   },
   "llm": {

@@ -13,6 +13,16 @@ Lines still over budget after translation get up to `--shorten-rounds` shortenin
 
 With `--proofread-model` a last pass reads the Russian lines for real errors (non-words, grammar, meaning,
 names); accepted and rejected proposals are written to `subs.ru.proofread.json`.
+
+`--incremental` (set by `stt.run` unless the stage is forced): when the English text and timing are the ones the
+existing translation was made from (`input_signature` in `subs.ru.usage.json`), nothing is translated again. A renamed
+speaker only updates the speaker fields (no LLM request); a changed gender re-checks the first-person forms of the
+lines whose gender changed only (`try_incremental_update`). Another glossary, model, style card, duration budget,
+`--extend` or source language means the whole translation again.
+
+Optional character style cards (the season's file given with `--styles`, `character_styles.json` in the episode
+folder, or a `style` object on a card of `speakers.json`: register, ты/вы address, honorifics, notes) are added to
+the speaker cards.
 """
 
 from __future__ import annotations
@@ -20,14 +30,16 @@ from __future__ import annotations
 import argparse
 import bisect
 import contextvars
+import hashlib
 import json
 import logging
 import math
 import re
+import statistics
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,12 +47,22 @@ from typing import Any
 
 from stt import progress
 from stt.llm import DEFAULT_MODEL, OpenRouterClient
-from stt.runner import load_json, save_json
+from stt.runner import REPO_ROOT, load_json, save_json
 from utils.llm_route import LLMStop
 
 log = logging.getLogger("stt.translate")
 
 MIN_BUDGET = 8  # characters; short interjections always fit
+
+# A calibration.json of the voice-over gives a speed in syllables per second; a Russian syllable is ~2.45 letters,
+# and a spoken line has a short fixed start-up, so: seconds = CALIBRATION_INTERCEPT_S + chars / (syl_per_sec * 2.45).
+CHARS_PER_SYLLABLE = 2.45
+CALIBRATION_INTERCEPT_S = 0.12
+CALIBRATION_NAME = "calibration.json"
+
+STYLES_NAME = "character_styles.json"
+STYLE_KEYS = ("register", "address", "honorifics", "notes")
+STYLE_NOTE = 'Respect speaker "style" cards when present: register, ты/вы address, honorifics.'
 
 # First-person past tense right after "я": "я устал" (male) / "я устала" (female).
 _ADVERBS = (r"(?:не|уже|так|просто|тоже|ведь|даже|бы|еще|ещё|всегда|никогда|сразу|правда|реально|точно|сам|сама|"
@@ -133,12 +155,195 @@ class DurationModel:
 
     @classmethod
     def from_profile(cls, path: Path) -> DurationModel:
-        """JSON with `intercept` and `slope` (seconds, seconds per character)."""
+        """JSON with `intercept` and `slope` (seconds, seconds per character), or a `calibration.json` of the
+        voice-over (`voiceover/calibrate.py`): its speed in syllables per second becomes the line
+        `CALIBRATION_INTERCEPT_S + chars / (syl_per_sec * CHARS_PER_SYLLABLE)`. Raises `ValueError` for other files."""
         data = load_json(path)
-        return cls(float(data["intercept"]), float(data["slope"]))
+        if not isinstance(data, dict):
+            raise ValueError(f"{path}: expected a JSON object with intercept/slope or a voice-over calibration")
+        if "intercept" in data and "slope" in data:
+            intercept, slope = _number(data["intercept"]), _number(data["slope"])
+            if intercept is None or slope is None or slope <= 0:
+                raise ValueError(f"{path}: intercept must be a finite number and slope a finite number above zero")
+            return cls(intercept, slope)
+        speed = calibration_syl_per_sec(data)
+        if speed is None:
+            raise ValueError(f"{path}: neither intercept/slope nor a usable speed (target_syl_per_sec, voices, samples)")
+        return cls(CALIBRATION_INTERCEPT_S, 1.0 / (speed * CHARS_PER_SYLLABLE))
 
     def max_chars(self, window_s: float) -> int:
         return max(MIN_BUDGET, math.floor((window_s - self.intercept) / self.slope))
+
+
+def _number(value: Any) -> float | None:
+    """A finite number (never a bool), else None."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _speed(value: Any) -> float | None:
+    """A finite positive number of syllables per second (never a bool), else None."""
+    speed = _number(value)
+    return speed if speed is not None and speed > 0 else None
+
+
+def calibration_syl_per_sec(data: Mapping[str, Any]) -> float | None:
+    """Speech speed of a voice-over calibration: `target_syl_per_sec`, else the median `syl_per_sec` of its `voices`
+    (a list or a map of entries) or `samples`. The file of an episode keeps these under `calibration`."""
+    inner = data.get("calibration")
+    if isinstance(inner, Mapping):
+        data = inner
+    if "target_syl_per_sec" in data:
+        return _speed(data["target_syl_per_sec"])  # a broken target is an error, never silently replaced
+    for key in ("voices", "samples"):
+        rows = data.get(key)
+        rows = list(rows.values()) if isinstance(rows, Mapping) else rows
+        if not isinstance(rows, list):
+            continue
+        speeds = [s for s in (_speed(row.get("syl_per_sec")) for row in rows if isinstance(row, Mapping))
+                  if s is not None]
+        if speeds:
+            return float(statistics.median(speeds))
+    return None
+
+
+def find_calibration_profile(episode_dir: Path, config: Mapping[str, Any], *,
+                             engine: str | None = None) -> Path | None:
+    """The TTS duration profile of the translation, by `translate.tts_profile` of the config:
+
+    - not set (the default): None, the flat `cps` rate; a calibration lying around never changes the budgets;
+    - a path (relative to the repo): that file, as it is (a broken one fails loudly when it is read);
+    - "auto": the first usable `calibration.json` of the episode's voice-over (`voiceover.<engine>/`: the given
+      `engine` first, then the config's engines in their order), of `voiceover.calibration` in the config, or of the
+      season folder (`paths.season`; without it there is no season folder to look in). A file that is not a valid
+      profile is skipped with a warning; None when nothing usable is found.
+    """
+    explicit = (config.get("translate") or {}).get("tts_profile")
+    if explicit is None or (isinstance(explicit, str) and not explicit.strip()):
+        return None
+    if str(explicit).strip().lower() != "auto":
+        path = Path(str(explicit)).expanduser()
+        return path if path.is_absolute() else REPO_ROOT / path
+    voiceover = config.get("voiceover") or {}
+    engines = [e.strip() for e in str(voiceover.get("engine") or "vosk").split(",") if e.strip()]
+    if engine:
+        engines = [engine, *(e for e in engines if e != engine)]
+    candidates = [episode_dir / f"voiceover.{name}" / CALIBRATION_NAME for name in engines]
+    if voiceover.get("calibration"):
+        named = Path(str(voiceover["calibration"])).expanduser()
+        candidates.append(named if named.is_absolute() else REPO_ROOT / named)
+    season = (config.get("paths") or {}).get("season")
+    if season:
+        candidates.append(Path(str(season)).expanduser() / CALIBRATION_NAME)
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            DurationModel.from_profile(path)
+        except (OSError, ValueError, TypeError) as error:
+            log.warning("TTS duration profile %s is skipped: %s", path, error)
+            continue
+        return path
+    return None
+
+
+def _digest(value: Any) -> str:
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def translation_input_signature(records: Sequence[Mapping[str, Any]], speakers: Sequence[Mapping[str, Any]], *,
+                                glossary: str = "", styles: Mapping[str, Any] | None = None, model: str = "",
+                                duration_model: DurationModel | None = None, extend_s: float | None = None,
+                                source_lang: str = "en") -> dict[str, Any]:
+    """What a translation was made from. `text_sha1` changes only with the English text or the timing; `gender_sha1`
+    only with a speaker's or a line's gender; `context_sha1` with the conditions of the translation: the glossary,
+    the style cards of the speakers (by speaker id), the model, the duration budget, `extend_s` and the source
+    language. Names and labels are in none of them: a renamed speaker changes nothing."""
+    speaker_genders = {str(s["id"]): str(s.get("gender") or "unknown") for s in speakers}
+    cue_genders = {str(r["index"]): str(r.get("gender") or "unknown") for r in records}
+    by_id = {sid: dict(styles[sid]) for sid in speaker_genders
+             if styles and isinstance(styles.get(sid), Mapping) and styles[sid]}
+    budget = None if duration_model is None else [duration_model.intercept, duration_model.slope]
+    return {
+        "text_sha1": _digest([[r["index"], r["start"], r["end"], r.get("text") or []] for r in records]),
+        "speaker_genders": speaker_genders,
+        "cue_genders": cue_genders,
+        "gender_sha1": _digest([speaker_genders, cue_genders]),
+        "context_sha1": _digest({"glossary": glossary, "styles": by_id, "model": model, "duration_model": budget,
+                                 "extend_s": None if extend_s is None else float(extend_s),
+                                 "source_lang": source_lang}),
+    }
+
+
+def _style(value: Any) -> dict[str, str]:
+    """The known, non-empty text fields of a style card (a value that is not text is not a style)."""
+    if not isinstance(value, Mapping):
+        return {}
+    return {key: value[key].strip() for key in STYLE_KEYS if isinstance(value.get(key), str) and value[key].strip()}
+
+
+def _style_file(path: Path) -> dict[str, dict[str, str]]:
+    """Style cards of a file by lower-case key; `ValueError` when it is not a JSON object."""
+    data = load_json(path)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected an object of style cards by speaker id or name")
+    cards: dict[str, dict[str, str]] = {}
+    for key, value in data.items():
+        style = _style(value)
+        if style:
+            low = str(key).strip().lower()
+            cards[low] = {**cards.get(low, {}), **style}
+    return cards
+
+
+def load_character_styles(folder: Path, speakers: Sequence[Mapping[str, Any]],
+                          extra_path: Path | None = None) -> dict[str, dict[str, str]]:
+    """Style cards of the speakers, by speaker id and by name. Layers, later ones win field by field:
+
+    1. the season's file `extra_path` (`--styles`): matched by `name` / `label_ru` only (any case); a speaker id like
+       `S01` belongs to one episode and is ignored there. A missing file is a `FileNotFoundError`, a broken one a
+       `ValueError`;
+    2. the episode's `character_styles.json` in `folder`: by `label_ru`, `name`, then the speaker id; a broken file is
+       skipped with a warning;
+    3. the `style` object of the speaker's card of `speakers.json`.
+
+    A file maps a key to {"register": "formal|casual|slang", "address": "вы|ты", "honorifics": "keep|drop|-сан",
+    "notes": "..."}. Empty when nobody has a style."""
+    season: dict[str, dict[str, str]] = {}
+    if extra_path is not None:
+        if not extra_path.is_file():
+            raise FileNotFoundError(f"Character style cards not found: {extra_path}")
+        season = _style_file(extra_path)
+    episode: dict[str, dict[str, str]] = {}
+    own = folder / STYLES_NAME
+    if own.is_file():
+        try:
+            episode = _style_file(own)
+        except (OSError, ValueError) as error:
+            log.warning("Character style cards %s are skipped: %s", own, error)
+
+    def low(value: Any) -> str:
+        return str(value or "").strip().lower()
+
+    styles: dict[str, dict[str, str]] = {}
+    for speaker in speakers:
+        merged: dict[str, str] = {}
+        for key in (speaker.get("label_ru"), speaker.get("name")):
+            merged.update(season.get(low(key), {}))
+        for key in (speaker.get("label_ru"), speaker.get("name"), speaker.get("id")):  # the id is the most exact
+            merged.update(episode.get(low(key), {}))
+        merged.update(_style(speaker.get("style")))
+        if merged:
+            styles[str(speaker["id"])] = merged
+            if speaker.get("name"):
+                styles.setdefault(str(speaker["name"]), merged)
+    return styles
 
 
 def cue_windows(records: list[dict[str, Any]], extend_s: float) -> list[float]:
@@ -168,12 +373,25 @@ def speaker_cards(speakers: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-def _prompt(cards: list[dict[str, Any]], glossary: str, lines: list[dict[str, Any]]) -> str:
-    parts = ["Speaker cards:", json.dumps(cards, ensure_ascii=False)]
+def build_prompt(cards: list[dict[str, Any]], glossary: str, lines: list[dict[str, Any]],
+                 styles: Mapping[str, Mapping[str, str]] | None = None) -> str:
+    """The request text: speaker cards, glossary, lines. With `styles`, the cards of the speakers of these lines get
+    their "style" and one line asks to respect it; without a style for any of them the text is exactly as before."""
+    present = {x.get("s") for x in lines}
+    styled = {c["id"]: styles[str(c["id"])] for c in cards
+              if styles and c["id"] in present and styles.get(str(c["id"]))}
+    parts: list[str] = []
+    if styled:
+        cards = [{**c, "style": dict(styled[c["id"]])} if c["id"] in styled else c for c in cards]
+        parts.append(STYLE_NOTE)
+    parts += ["Speaker cards:", json.dumps(cards, ensure_ascii=False)]
     if glossary:
         parts += ["Glossary:", glossary]
     parts += ["Lines:", "\n".join(json.dumps(x, ensure_ascii=False) for x in lines)]
     return "\n".join(parts)
+
+
+_prompt = build_prompt  # the name used before the style cards
 
 
 def _ask(client: OpenRouterClient, system: str, prompt: str, wanted: set[int]) -> dict[int, str]:
@@ -211,10 +429,12 @@ def translate_records(
     glossary: str = "",
     on_lines: Callable[[int], None] | None = None,
     source_lang: str = "en",
+    styles: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[int, str]:
     """Translate in batches with preceding translated lines as context; retries missing lines.
 
-    ``on_lines`` is called with the number of lines each finished batch added (progress reporting)."""
+    ``on_lines`` is called with the number of lines each finished batch added (progress reporting);
+    ``styles`` are the character style cards (``load_character_styles``)."""
     cards = speaker_cards(speakers)
     translated: dict[int, str] = {}
     done: list[dict[str, Any]] = []
@@ -228,8 +448,8 @@ def translate_records(
                 {"i": r["index"], "s": r.get("speaker"), "en": " ".join(r["text"]), "max": budgets[r["index"]]}
                 for r in pending
             ]
-            translated.update(_ask(client, for_source(SYSTEM_PROMPT, source_lang), _prompt(cards, glossary, lines),
-                                   {r["index"] for r in pending}))
+            translated.update(_ask(client, for_source(SYSTEM_PROMPT, source_lang),
+                                   build_prompt(cards, glossary, lines, styles), {r["index"] for r in pending}))
             pending = [r for r in pending if r["index"] not in translated]
             if not pending:
                 break
@@ -276,8 +496,10 @@ def shorten_pass(
     budgets: dict[int, int],
     tolerance: float,
     batch_size: int = 40,
+    styles: Mapping[str, Mapping[str, str]] | None = None,
 ) -> int:
-    """Ask for shorter versions of over-budget lines; keeps a new version only if it is shorter."""
+    """Ask for shorter versions of over-budget lines; keeps a new version only if it is shorter. ``styles`` are the
+    character style cards: a shorter line keeps its ты/вы address and honorifics."""
     cards = speaker_cards(speakers)
     by_index = {r["index"]: (pos, r) for pos, r in enumerate(records)}
     targets = over_budget(translated, budgets, tolerance)
@@ -291,7 +513,7 @@ def shorten_pass(
                 lines.append({"ctx": True, "s": prev.get("speaker"), "ru": translated[prev["index"]]})
             lines.append({"i": idx, "s": rec.get("speaker"), "en": " ".join(rec["text"]),
                           "ru": translated[idx], "max": budgets[idx]})
-        answers = _ask(client, SHORTEN_PROMPT, _prompt(cards, "", lines), set(targets[i : i + batch_size]))
+        answers = _ask(client, SHORTEN_PROMPT, build_prompt(cards, "", lines, styles), set(targets[i : i + batch_size]))
         for idx, text in answers.items():
             if len(text) < len(translated[idx]):
                 translated[idx] = text
@@ -300,23 +522,32 @@ def shorten_pass(
 
 
 def gender_fix_pass(
-    records: list[dict[str, Any]], translated: dict[int, str], client: OpenRouterClient
+    records: list[dict[str, Any]], translated: dict[int, str], client: OpenRouterClient,
+    force_indices: Collection[int] | None = None,
 ) -> tuple[int, int]:
     """Re-ask the LLM for lines whose first-person forms disagree with the speaker gender.
 
+    ``force_indices``: lines asked about even when the pattern finds nothing in them (their gender changed, and
+    forms like "я готова" or "устала" are outside the pattern); only those with a known gender are sent.
     Returns (flagged, fixed); a correction is kept only if the mismatch is gone.
     """
-    flagged = [r for r in records if gender_mismatches(translated[r["index"]], r.get("gender", "unknown"))]
+    forced = set(force_indices or ())
+
+    def gender(record: dict[str, Any]) -> str:
+        return str(record.get("gender") or "unknown")
+
+    flagged = [r for r in records if gender_mismatches(translated[r["index"]], gender(r))
+               or (r["index"] in forced and gender(r) in ("male", "female"))]
     if not flagged:
         return 0, 0
-    lines = [{"i": r["index"], "g": r["gender"], "en": " ".join(r["text"]), "ru": translated[r["index"]],
-              "wrong": gender_mismatches(translated[r["index"]], r["gender"])} for r in flagged]
+    lines = [{"i": r["index"], "g": gender(r), "en": " ".join(r["text"]), "ru": translated[r["index"]],
+              "wrong": gender_mismatches(translated[r["index"]], gender(r))} for r in flagged]
     answers = _ask(client, GENDER_FIX_PROMPT, "Lines:\n" + "\n".join(json.dumps(x, ensure_ascii=False) for x in lines),
                    {r["index"] for r in flagged})
     fixed = 0
     by_index = {r["index"]: r for r in flagged}
     for idx, text in answers.items():
-        if not gender_mismatches(text, by_index[idx]["gender"]):
+        if text != translated[idx] and not gender_mismatches(text, gender(by_index[idx])):
             translated[idx] = text
             fixed += 1
     return len(flagged), fixed
@@ -336,6 +567,7 @@ def _check_fix(record: dict[str, Any], before: str, after: str, budget: int, tol
 def _proofread_batch(
     records: list[dict[str, Any]], start: int, stop: int, translated: dict[int, str], client: OpenRouterClient,
     cards: list[dict[str, Any]], glossary: str, context: int, source_lang: str = "en",
+    styles: Mapping[str, Mapping[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Proposed corrections for `records[start:stop]` (raw answers of the model, not checked yet)."""
     def line(r: dict[str, Any], **extra: Any) -> dict[str, Any]:
@@ -345,7 +577,7 @@ def _proofread_batch(
     lines = [{"ctx": True, **line(r)} for r in records[max(0, start - context) : start]]
     lines += [line(r, i=r["index"]) for r in records[start:stop]]
     lines += [{"ctx": True, **line(r)} for r in records[stop : stop + context]]
-    answer = client.chat_json(for_source(PROOFREAD_PROMPT, source_lang), _prompt(cards, glossary, lines))
+    answer = client.chat_json(for_source(PROOFREAD_PROMPT, source_lang), build_prompt(cards, glossary, lines, styles))
     rows = answer.get("items", []) if isinstance(answer, dict) else answer
     wanted = {r["index"] for r in records[start:stop]}
     return [row for row in rows if isinstance(row, dict) and row.get("i") in wanted
@@ -365,6 +597,7 @@ def proofread_pass(
     glossary: str = "",
     parallel: int = 4,
     source_lang: str = "en",
+    styles: Mapping[str, Mapping[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Ask a second reader for real errors of the Russian lines (non-words, grammar, meaning, names).
 
@@ -381,7 +614,7 @@ def proofread_pass(
     def run(span: tuple[int, int]) -> list[dict[str, Any]]:
         try:
             return _proofread_batch(records, span[0], span[1], before_all, client, cards, glossary, context,
-                                    source_lang)
+                                    source_lang, styles)
         except LLMStop:
             raise  # the subscription does not answer (or paying is not allowed): the run stops
         except Exception as error:  # noqa: BLE001 - the proofreading is a bonus: the translation stays as it is
@@ -404,13 +637,94 @@ def proofread_pass(
     return report
 
 
+def try_incremental_update(folder: Path, records: list[dict[str, Any]], speakers: list[dict[str, Any]],
+                           client_factory: Callable[[], Any], *, suffix: str = "",
+                           signature: Mapping[str, Any] | None = None) -> str | None:
+    """Bring an existing translation up to date without translating again, when its English text, timing and
+    conditions (glossary, styles, model, duration budget, extend, source language: `context_sha1`) are unchanged
+    (`input_signature` of `subs.ru<suffix>.usage.json`). `signature` is the one of this run
+    (`translation_input_signature` with its conditions; without it the conditions are the function's defaults). Returns
+
+    - "metadata_only": no gender changed (a speaker was renamed, or lines moved to another speaker of the same gender):
+      the Russian lines are rebuilt from the fresh English lines with their old text, no LLM request;
+    - "gender_fix_only": some lines or speakers changed gender: the lines whose own gender changed are all re-checked
+      (`gender_fix_pass`), the other lines of a changed speaker only when a first-person form looks wrong;
+    - None: there is no translation of this very text under these conditions; the whole translation has to run.
+
+    A line is always built from the fresh English line: only the translation itself (`text`, `budget_chars`,
+    `window_ms`) comes from the old file, so no stale field of the old line survives.
+    """
+    name = f"subs.ru{suffix}"
+    ru_path, usage_path = folder / f"{name}.json", folder / f"{name}.usage.json"
+    if not ru_path.is_file() or not usage_path.is_file():
+        return None
+    try:
+        existing, usage = load_json(ru_path), load_json(usage_path)
+    except (OSError, ValueError):
+        return None
+    old = usage.get("input_signature") if isinstance(usage, dict) else None
+    new = dict(signature) if signature is not None else translation_input_signature(records, speakers)
+    if not isinstance(old, dict) or not old.get("text_sha1") or old["text_sha1"] != new["text_sha1"]:
+        return None
+    if old.get("context_sha1") != new.get("context_sha1"):
+        return None  # another glossary, style, model, budget, extend or language: translate again
+    if not isinstance(existing, list) or len(existing) != len(records):
+        return None
+    for e, r in zip(existing, records):
+        text = e.get("text") if isinstance(e, dict) else None
+        if not isinstance(e, dict) or e.get("index") != r["index"] or not isinstance(text, list) or not text \
+                or not all(isinstance(part, str) for part in text):
+            return None
+
+    translated: dict[int, str] = {r["index"]: " ".join(e["text"]) for e, r in zip(existing, records)}
+    mode, details = "metadata_only", {}
+    if old.get("gender_sha1") != new["gender_sha1"]:
+        mode = "gender_fix_only"
+        old_cues, old_speakers = old.get("cue_genders"), old.get("speaker_genders")
+        if not isinstance(old_cues, dict) or not isinstance(old_speakers, dict):
+            return None
+        new_cues, new_speakers = new["cue_genders"], new["speaker_genders"]
+        moved = {key for key in set(old_speakers) | set(new_speakers) if old_speakers.get(key) != new_speakers.get(key)}
+        own = {r["index"] for r in records if old_cues.get(str(r["index"])) != new_cues[str(r["index"])]}
+        changed = [r for e, r in zip(existing, records)
+                   if r["index"] in own or str(r.get("speaker")) in moved or str(e.get("speaker")) in moved]
+        # the pattern misses "я готова", "устала", "я тебе сказал": a line whose own gender changed is always asked
+        force = {r["index"] for r in changed if r["index"] in own and r.get("gender") in ("male", "female")}
+        flagged = fixed = 0
+        cost: dict[str, Any] = {}
+        if force or any(gender_mismatches(translated[r["index"]], str(r.get("gender") or "unknown")) for r in changed):
+            client = client_factory()
+            flagged, fixed = gender_fix_pass(changed, translated, client, force_indices=force)
+            cost = client.usage.to_dict()
+        details = {"changed": [r["index"] for r in changed], "gender_flagged": flagged, "gender_fixed": fixed,
+                   "usage": cost}
+        log.info("Gender changed for %d lines: %d checked for first-person forms of the wrong gender, %d fixed",
+                 len(changed), flagged, fixed)
+
+    out_records: list[dict[str, Any]] = []
+    for e, r in zip(existing, records):  # as the whole translation builds a line: the fresh English line + its text
+        row = {**r, "text": [translated[r["index"]]], "text_en": r["text"]}
+        for key in ("budget_chars", "window_ms"):
+            if key in e:
+                row[key] = e[key]
+        out_records.append(row)
+    save_json(ru_path, out_records)
+
+    from stt.transcribe import write_srt
+
+    write_srt(folder / f"{name}.srt", out_records, with_speaker=False)
+    save_json(usage_path, {**usage, "input_signature": new, "incremental": {"mode": mode, **details}})
+    return mode
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Translate speaker-attributed subtitles EN -> RU for voice-over")
     parser.add_argument("folder", help="Output folder of stt.transcribe (+ stt.speakers)")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="OpenRouter model id")
     parser.add_argument("--cps", type=float, default=14.0, help="Russian characters per second (flat rate)")
     parser.add_argument("--tts-profile", default=None,
-                        help="JSON {intercept, slope} TTS duration profile; overrides --cps")
+                        help="TTS duration profile: JSON {intercept, slope} or a voice-over calibration.json; "
+                             "overrides --cps")
     parser.add_argument("--extend", type=float, default=0.6,
                         help="Seconds a line may run past its cue end into a following pause")
     parser.add_argument("--shorten-rounds", type=int, default=2, help="Shortening passes for over-budget lines")
@@ -426,6 +740,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--source-lang", default="en",
                         help="Language of the original lines (ISO 639-1, show.source_lang); their field stays \"en\"")
     parser.add_argument("--suffix", default="", help="Output name suffix, e.g. a model tag for comparisons")
+    parser.add_argument("--incremental", action="store_true",
+                        help="Keep the existing translation when the English text and timing did not change: a renamed "
+                             "speaker costs no LLM request, a changed gender re-checks only its lines")
+    parser.add_argument("--styles", default=None,
+                        help="Season file of character style cards, matched by character name (the episode's own "
+                             "character_styles.json and the speakers.json cards are read too and win over it)")
     parser.add_argument(
         "--reasoning",
         default="medium",
@@ -437,15 +757,31 @@ def main(argv: list[str] | None = None) -> None:
 
     folder = Path(args.folder)
     records, speakers = load_json(folder / "subs.en.json"), load_json(folder / "speakers.json")
+    reasoning = None if args.reasoning == "default" else args.reasoning
     glossary = Path(args.glossary).read_text(encoding="utf-8") if args.glossary else ""
+    styles = load_character_styles(folder, speakers, Path(args.styles) if args.styles else None)
+    if styles:
+        log.info("Character style cards: %d speakers", sum(1 for s in speakers if styles.get(str(s["id"]))))
     if args.tts_profile:
         duration = DurationModel.from_profile(Path(args.tts_profile))
     else:
         duration = DurationModel.from_cps(args.cps)
+    signature = translation_input_signature(records, speakers, glossary=glossary, styles=styles, model=args.model,
+                                            duration_model=duration, extend_s=args.extend,
+                                            source_lang=args.source_lang)
+    if args.incremental:
+        done = try_incremental_update(folder, records, speakers,
+                                      lambda: OpenRouterClient(args.model, reasoning=reasoning), suffix=args.suffix,
+                                      signature=signature)
+        if done is not None:
+            log.info("The English text, timing and translation settings did not change: the translation is kept (%s)",
+                     "speaker fields updated, no LLM request" if done == "metadata_only"
+                     else "only the lines whose gender changed were checked")
+            return
     windows = cue_windows(records, args.extend)
     budgets = {r["index"]: duration.max_chars(w) for r, w in zip(records, windows)}
 
-    client = OpenRouterClient(args.model, reasoning=None if args.reasoning == "default" else args.reasoning)
+    client = OpenRouterClient(args.model, reasoning=reasoning)
     t0 = time.perf_counter()
     translated: dict[int, str] = {}
     chunks = split_parts(records, args.parallel)
@@ -461,7 +797,7 @@ def main(argv: list[str] | None = None) -> None:
         futures = [  # the copied context carries the stage's progress file and answer cache into the thread
             pool.submit(contextvars.copy_context().run, translate_records, part, speakers, client, budgets=budgets,
                         batch_size=args.batch_size, context_size=args.context, glossary=glossary,
-                        on_lines=lines_done, source_lang=args.source_lang)
+                        on_lines=lines_done, source_lang=args.source_lang, styles=styles)
             for part in chunks
         ]
         for future in futures:
@@ -470,7 +806,8 @@ def main(argv: list[str] | None = None) -> None:
     for round_no in range(args.shorten_rounds):
         if not over_budget(translated, budgets, args.tolerance):
             break
-        improved = shorten_pass(records, speakers, translated, client, budgets=budgets, tolerance=args.tolerance)
+        improved = shorten_pass(records, speakers, translated, client, budgets=budgets, tolerance=args.tolerance,
+                                styles=styles)
         log.info("Shortening round %d: %d lines shortened, %d still over budget", round_no + 1, improved,
                  len(over_budget(translated, budgets, args.tolerance)))
     over_final = over_budget(translated, budgets, args.tolerance)
@@ -486,7 +823,7 @@ def main(argv: list[str] | None = None) -> None:
                                             reasoning=None if args.reasoning == "default" else args.reasoning)
         proofread = proofread_pass(records, translated, proofread_client, budgets=budgets, tolerance=args.tolerance,
                                    batch_size=args.proofread_batch, speakers=speakers, glossary=glossary,
-                                   parallel=args.parallel, source_lang=args.source_lang)
+                                   parallel=args.parallel, source_lang=args.source_lang, styles=styles)
         log.info("Proofreading: %d lines changed, %d proposals rejected, usage %s",
                  sum(p["status"] == "accepted" for p in proofread), sum(p["status"] == "rejected" for p in proofread),
                  proofread_client.usage.to_dict())
@@ -519,6 +856,7 @@ def main(argv: list[str] | None = None) -> None:
             "over_budget": len(over_final),
             "gender_flagged": gender_flagged,
             "gender_fixed": gender_fixed,
+            "input_signature": signature,
             **({"proofread": {"model": args.proofread_model,
                               "changed": sum(p["status"] == "accepted" for p in proofread),
                               "rejected": sum(p["status"] == "rejected" for p in proofread),

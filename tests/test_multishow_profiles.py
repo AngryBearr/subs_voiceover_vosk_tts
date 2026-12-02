@@ -86,6 +86,44 @@ def test_amazing_race_profile_reads_teams() -> None:
     assert profile.transcribe_key() == ""  # English, ASR first: the transcript stamp stays the legacy one
 
 
+def test_movie_profile_validates_and_turns_the_season_features_off(tmp_path: Path) -> None:
+    before = copy.deepcopy(CONFIG)
+    merged = apply_show(CONFIG, "movie")
+    profile = ShowProfile.from_config(merged, "movie")
+    assert profile == profile_of(merged, "movie") and profile.name == "movie"
+    assert (profile.subtitles_first, profile.source_lang, profile.cast_scope, profile.merge_identities,
+            profile.preserve_non_speech, profile.skip_op_ed.enabled, profile.cast_kind, profile.card_kind,
+            profile.core_roles) == (True, "en", "season", True, True, False, "generic", "single",
+                                    ("main", "supporting", "character"))
+    assert merged["season_voices"]["enabled"] is False
+    assert merged["voice_bank"] == {"enabled": False, "identities": False, "stitch": False}
+    assert merged["nonpersons"]["tribes"] is False and merged["mix"]["block_minutes"] == 15.0
+    assert language_problems(merged, "accurate") == [] and language_problems(merged, "fast") == []
+    assert profile.transcribe_key() != "" and profile.dub_key() != ""  # subtitles first, non-speech kept
+    check_show_profiles(CONFIG, [Path("/v/films/Heat.1995.mkv")], "movie", "accurate")
+    # only by --show ("auto_match": false): the word "movie" in a path never selects the profile
+    assert CONFIG["shows"]["movie"]["auto_match"] is False
+    for path in ("/v/Movie/Heat.1995.mkv", "/v/films/Heat.1995.mkv", "/media/Movies/Survivor/Survivor.S20E01.mkv",
+                 "/media/x/Survivor.S47E02.Moviefone.mkv", "/v/movie/The.Amazing.Race.S01E01.movie.mkv"):
+        assert show_of(CONFIG, Path(path)) in (None, "amazing race") and show_of(CONFIG, Path(path), "movie") == "movie"
+    assert show_of(CONFIG, Path("/media/Movies/Survivor/Survivor.S20E01.mkv")) is None
+    assert show_of(CONFIG, Path("/media/x/Survivor.S47E02.Moviefone.mkv")) is None
+    assert show_of(CONFIG, Path("/v/movie/The.Amazing.Race.S01E01.movie.mkv")) == "amazing race"
+    assert show_of(CONFIG, Path("/v/Movie/Heat.1995.mkv"), "none") is None
+    # a show without the key (or with true) is found by the path as before
+    shows = {"shows": {"movie": {"settings": {}}, "heat": {"auto_match": True}, "ronin": {"auto_match": False}}}
+    assert show_of(shows, Path("/v/Movie/Heat.1995.mkv")) == "movie"
+    assert show_of(shows, Path("/v/films/Heat.1995.mkv")) == "heat"
+    assert show_of(shows, Path("/v/films/Ronin.1998.mkv")) is None
+    assert show_of(shows, Path("/v/films/Ronin.1998.mkv"), "ronin") == "ronin"
+    assert show_of(CONFIG, Path("/v/films/Heat.1995.mkv"), "movie") == "movie"
+    assert show_of(CONFIG, Path("/v/Survivor.S20E01.mkv")) is None
+    assert show_of(CONFIG, Path("/v/The.Amazing.Race.S01E01.mkv")) == "amazing race"
+    episode = _episode(tmp_path, Path("/v/films/Heat.1995.mkv"), "movie")
+    assert episode.profile.cast_kind == "generic" and episode.out == tmp_path / "movie.Heat.1995"
+    assert "mix" in CONFIG and "block_minutes" not in CONFIG["mix"] and CONFIG == before  # only inside the profile
+
+
 @pytest.mark.parametrize("block, message", [
     ({"cast_scope": "galaxy"}, "cast_scope"), ({"unknown": 1}, "unknown keys"), ({"source_lang": "Japanese"}, "source_lang"),
     ({"skip_op_ed": {"intervals": [[90, 10]]}}, "start < end"), ({"core_roles": []}, "core_roles"),
