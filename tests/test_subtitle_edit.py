@@ -63,6 +63,18 @@ def test_review_export_has_notes_that_do_not_come_back(tmp_path: Path) -> None:
     assert [(c.index, c.fix) for c in found] == [(2, {"gender": "female"})]
 
 
+def test_review_export_shows_the_note_of_entries_without_other_signals(tmp_path: Path) -> None:
+    folder = _episode(tmp_path)
+    (folder / "review.json").write_text(json.dumps([
+        {"line": 1, "speaker_check": True, "note": "Смешанный кластер (mixed_with: S09)"},
+        {"line": 2, "heard": "female (0.96)", "distorted_gender_hint": True, "note": "Пол не изменён {радио}"},
+    ], ensure_ascii=False))
+    text = se.export_ass(folder, folder / "r.ass", review=True).read_text(encoding="utf-8-sig")
+    assert text.count("Dialogue:") == 2
+    assert "{Смешанный кластер (mixed_with: S09)}Привет всем." in text  # a note alone is not an empty comment
+    assert "{слышно female (0.96); Пол не изменён (радио)}Я здесь." in text
+
+
 def test_srt_by_time_speaker_prefix_and_warnings(tmp_path: Path) -> None:
     folder = _episode(tmp_path)
     path = se.export_srt(folder, folder / "ep.srt")

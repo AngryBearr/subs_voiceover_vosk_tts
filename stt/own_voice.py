@@ -46,6 +46,7 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
+from stt.acoustic import cues_fingerprint
 from stt.ref_quality import acoustic_penalty, clean_cloning_centroid, measure_speech_manner, span_acoustic_penalty
 from utils.atomic_io import write_text_atomic
 
@@ -68,6 +69,7 @@ PAUSE_S = 0.3  # silence ``make_manual_clip`` puts between pieces
 OTHER_OVERLAP_S = 0.1  # a span this long under another speaker's word is not clean
 FILE_VERSION = 2  # bump when the prompt's making changes (2: acoustic hygiene, media-time spans, prompt text)
 SCENE_BUCKET_S = 60.0  # spans this close in time count as one scene for the clean centroid
+REPORT = "report.json"  # own_voice/report.json: every speaker's prompt status, for stt.review
 RADIO_DEGRADED = "band_limited_radio"  # ``degraded`` of a prompt cut from radio / TV / phone sound
 # tags trusted on a prompt after the vocal separation: the separator cuts the highs and lows of the background, so
 # ``band_limited_radio`` fires on clean separated voices (measured on Survivor) and is judged before the separation only
@@ -495,10 +497,12 @@ def build_prompts(episode_dir: Path, speakers: list[str], config: dict[str, Any]
     media, offset = _media_offset(episode_dir)
     out_dir = episode_dir / "own_voice"
     acoustic_data = _episode_acoustic(episode_dir, cues)
+    cues_sha1 = cues_fingerprint(cues)  # the report belongs to these cues: local ids mean nothing after a new split
     audio: np.ndarray | None = None
     models: Any = None
     prompts: dict[str, Path] = {}
     why = reasons if reasons is not None else {}
+    report: dict[str, dict[str, Any]] = {}  # own_voice/report.json: what happened to every speaker (stt.review)
     for speaker in speakers:
         spans = collect_spans(words, cues, speaker)
         if audio is None and spans:
@@ -515,6 +519,12 @@ def build_prompts(episode_dir: Path, speakers: list[str], config: dict[str, Any]
                                  penalties=[float(m.get("total") or 0.0) for m in marks] if marks else None,
                                  hard_radio=[bool(m.get("hard_radio")) for m in marks] if marks else None)
         wav, meta = out_dir / f"{speaker}.wav", out_dir / f"{speaker}.json"
+        total_speech_s = round(float(sum(b - a for a, b in spans)), 2)
+        dropped_voice_s = round(float(sum(b - a for a, b in selection.dropped_voice)), 2)
+        person = speaker_person(episode_dir, speaker)
+        report[speaker] = {"status": "skipped", "reason": selection.reason, "dropped_voice_s": dropped_voice_s,
+                           "total_speech_s": total_speech_s, "degraded": selection.degraded,
+                           "acoustic_flags": list(selection.acoustic_flags), "person": person}
         if selection.reason:
             why[speaker] = selection.reason
             continue
@@ -522,10 +532,9 @@ def build_prompts(episode_dir: Path, speakers: list[str], config: dict[str, Any]
             selection.acoustic_flags = sorted({str(f) for i in selection.chosen for f in marks[i].get("flags") or []})
         ranges = cut_ranges([s for s, _ in selection.kept])
         if not ranges:
-            why[speaker] = "no range long enough to cut"
+            why[speaker] = report[speaker]["reason"] = "no range long enough to cut"
             continue
         media_ranges = ranges  # the spans are media times already (words.json): no offset is added
-        person = speaker_person(episode_dir, speaker)
         info: dict[str, Any] = {"version": FILE_VERSION, "ranges": media_ranges, "speaker": speaker, "person": person,
                                 "seconds": round(selection.seconds, 2),
                                 "cosines": [round(c, 3) for _, c in selection.kept],
@@ -534,19 +543,21 @@ def build_prompts(episode_dir: Path, speakers: list[str], config: dict[str, Any]
                                 "spans_dropped_radio": len(selection.dropped_radio),
                                 "text": prompt_text(words, speaker, [s for s, _ in selection.kept]),
                                 "dropped_cosines": [round(c, 3) for _, c in selection.dropped], "reason": None,
-                                "acoustic_flags": list(selection.acoustic_flags), "degraded": selection.degraded}
+                                "acoustic_flags": list(selection.acoustic_flags), "degraded": selection.degraded,
+                                "dropped_voice_s": dropped_voice_s, "total_speech_s": total_speech_s}
         fresh = not _reusable(meta, wav, media_ranges, person)
         if fresh:
             models = models or ClipModels(device)
             try:
                 clip = make_manual_clip(media, media_ranges, wav, device=device, text="", models=models)
             except (ValueError, FileNotFoundError) as error:
-                why[speaker] = f"the cut failed: {error}"
+                why[speaker] = report[speaker]["reason"] = f"the cut failed: {error}"
                 continue
             info["seconds"] = round(_strip_tail(wav), 2)
             info["warnings"] = clip.warnings
             if info["seconds"] < min_s:
-                why[speaker] = f"only {info['seconds']:.1f} s of speech after the vocal separation (need {min_s:.1f} s)"
+                why[speaker] = report[speaker]["reason"] = (
+                    f"only {info['seconds']:.1f} s of speech after the vocal separation (need {min_s:.1f} s)")
                 wav.unlink(missing_ok=True)
                 continue
             heard = _prompt_acoustic(wav)  # the cut prompt itself: echo and shouting only, never the radio band
@@ -557,13 +568,47 @@ def build_prompts(episode_dir: Path, speakers: list[str], config: dict[str, Any]
                             speaker, info["degraded"])
             write_text_atomic(meta, json.dumps(info, ensure_ascii=False, indent=1) + "\n")
         else:  # the length of the cached prompt (after the vocal separation), not of the spans it was cut from
-            info["seconds"] = float(_cached(meta).get("seconds") or info["seconds"])
+            cached = _cached(meta)
+            info["seconds"] = float(cached.get("seconds") or info["seconds"])
+            # what was heard in the cut prompt itself (echo, shouting) is known only from its json
+            if isinstance(cached.get("acoustic_flags"), list):
+                info["acoustic_flags"] = [str(f) for f in cached["acoustic_flags"]]
+            if "degraded" in cached:
+                info["degraded"] = cached["degraded"]
         prompts[speaker] = wav
+        report[speaker].update(status="built", reason=None, degraded=info.get("degraded"),
+                               acoustic_flags=list(info.get("acoustic_flags") or []))
         log.info("own-voice prompt %s%s: %.1f s from %d of %d spans (%d dropped as another voice, %d left out as "
                  "radio), cosines %.2f-%.2f", speaker, "" if fresh else " (reused)", info["seconds"],
                  len(selection.kept), len(spans), len(selection.dropped_voice), len(selection.dropped_radio),
                  min(c for _, c in selection.kept), max(c for _, c in selection.kept))
+    if report:
+        write_report(out_dir, report, cues_sha1)
     return prompts
+
+
+def write_report(out_dir: Path, speakers: dict[str, dict[str, Any]], cues_sha1: str | None = None) -> None:
+    """Merge ``speakers`` into ``<out_dir>/report.json`` (``{"cues_sha1", "speakers": {sid: {...}}}``): a run over
+    some speakers keeps the entries of the others.
+
+    ``cues_sha1`` (``stt.acoustic.cues_fingerprint`` of the subtitles) ties the report to one set of cues: a report
+    with another or no fingerprint was made for other subtitles, where the same ``Sxx`` may be another person, so its
+    entries are dropped. An unchanged report is not written again (``stt.run`` redoes ``review.json`` when this file
+    is newer)."""
+    path = out_dir / REPORT
+    old = _cached(path)
+    merged: dict[str, Any] = {}
+    if isinstance(old.get("speakers"), dict) and (cues_sha1 is None or old.get("cues_sha1") == cues_sha1):
+        merged = dict(old["speakers"])
+    merged.update(speakers)
+    data: dict[str, Any] = {"cues_sha1": cues_sha1 if cues_sha1 is not None else old.get("cues_sha1"),
+                            "speakers": merged}
+    if data["cues_sha1"] is None:
+        del data["cues_sha1"]
+    if data == old:
+        return
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=1) + "\n")
 
 
 def _sha256(path: Path) -> str:

@@ -1175,17 +1175,25 @@ def locate_person(episode_dir: Path, key: str, speaker: str,
 
 def other_voice_seconds(episode_dir: Path, speaker: str | Collection[str], start: float, end: float,
                         speakers_file: str = "speakers.json") -> float:
-    """Seconds of other diarized speakers inside the stretch (overlapping speech included)."""
-    found = sorted(episode_dir.glob("diarization.*.json"))
+    """Seconds of other diarized speakers inside the stretch (overlapping speech included), measured on the
+    diarization the episode's speakers came from (``stt.season_voices.active_diarization_file``)."""
+    from stt.season_voices import active_diarization_file
+
     speakers_path = episode_dir / speakers_file
-    if not found or not speakers_path.exists():
+    if not speakers_path.exists():
         return 0.0
     # a person made of several clusters (stt.season_voices) lists them in "diarizer_labels"
     labels = {s["id"]: {*(s.get("diarizer_labels") or []), s.get("diarizer_label")}
               for s in json.loads(speakers_path.read_text(encoding="utf-8"))}
     own = {label for sid in ({speaker} if isinstance(speaker, str) else set(speaker))
            for label in labels.get(sid, {None})}
-    turns = json.loads(found[0].read_text(encoding="utf-8"))["turns"]
+    own_labels = {str(label) for label in own if label is not None}
+    found = active_diarization_file(episode_dir, own_labels or None)
+    if found is None and own_labels:  # season-voice states ("P:Name") are in no diarization: any active one
+        found = active_diarization_file(episode_dir)
+    if found is None:
+        return 0.0
+    turns = json.loads(found.read_text(encoding="utf-8"))["turns"]
     return sum(max(0.0, min(end, t["end"]) - max(start, t["start"])) for t in turns if t["speaker"] not in own)
 
 

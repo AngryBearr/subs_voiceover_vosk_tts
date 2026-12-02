@@ -842,3 +842,21 @@ def test_clip_states_show_pool_only_people_with_their_clip_marks(tmp_path: Path)
     assert kim["cross_episode"] is True and kim["degraded"] == "band_limited_radio"
     assert kim["acoustic_flags"] == ["band_limited_radio"]
     assert tai["state"] == "missing" and tai["speech_s"] == 14.0 and "degraded" not in tai
+
+
+def test_other_voice_seconds_reads_the_active_diarization(tmp_path: Path) -> None:
+    """Not the alphabetically first ``diarization.*.json``: the one ``voice.*.json`` names (a regrouped refinement)."""
+    import json
+
+    folder = tmp_path / "ep"
+    folder.mkdir()
+    (folder / "speakers.json").write_text(json.dumps([{"id": "S01", "diarizer_label": "SPEAKER_00"},
+                                                      {"id": "S02", "diarizer_label": "SPEAKER_01"}]))
+    # the raw file (sorted first) has other labels and another speaker in 0-9 s
+    (folder / "diarization.a.json").write_text(json.dumps({"turns": [
+        {"speaker": "7", "start": 0.0, "end": 9.0}, {"speaker": "8", "start": 0.0, "end": 9.0}]}))
+    (folder / "diarization.a.refined.r.json").write_text(json.dumps({"turns": [
+        {"speaker": "SPEAKER_00", "start": 0.0, "end": 9.0}, {"speaker": "SPEAKER_01", "start": 6.0, "end": 9.0}]}))
+    (folder / "voice.a.json").write_text(json.dumps({"diarization": "diarization.a.refined.r.json"}))
+    assert voice_bank.other_voice_seconds(folder, "S01", 0.0, 9.0) == 3.0
+    assert voice_bank.other_voice_seconds(folder, {"S01", "S02"}, 0.0, 9.0) == 0.0

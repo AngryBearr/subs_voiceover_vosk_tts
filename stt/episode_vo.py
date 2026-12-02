@@ -38,6 +38,24 @@ def _sha256(path: Path) -> str:
 
 
 
+REVIEW_SOURCES = ("subs.ru.json", "line_gender.json", "own_voice/report.json")  # what review.json is made from
+
+
+def _review_is_stale(folder: Path) -> bool:
+    """Whether ``review.json`` is missing or older than the translation or the hints it lists (the distorted lines
+    of ``line_gender.json``, the mixed speakers of ``own_voice/report.json``; the last two may be absent)."""
+    review = folder / "review.json"
+    if not review.exists():
+        return True
+    made = review.stat().st_mtime
+    for name in REVIEW_SOURCES:
+        source = folder / name
+        if name == "subs.ru.json" or source.exists():
+            if made < source.stat().st_mtime:
+                return True
+    return False
+
+
 class VoiceoverMixin:
     """``Episode`` methods of the voice-over: voices, engine settings and the stages after the translation."""
 
@@ -397,8 +415,7 @@ class VoiceoverMixin:
                                                                          "--root", str(_repo_root())])
         review = self.out / "review.json"
         with self.lock or nullcontext():  # the other lane may be writing it
-            if self.config.get("review", True) and (
-                    not review.exists() or review.stat().st_mtime < (self.out / "subs.ru.json").stat().st_mtime):
+            if self.config.get("review", True) and _review_is_stale(self.out):
                 try:  # lines to check by ear: a help for a person, never a reason to stop the episode
                     self._module("review", "stt.review", [str(self.out.resolve())])
                 except SystemExit as error:

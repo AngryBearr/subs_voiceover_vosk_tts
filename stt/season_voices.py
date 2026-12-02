@@ -32,6 +32,7 @@ import fnmatch
 import hashlib
 import json
 import logging
+import math
 import re
 import shutil
 import sys
@@ -60,6 +61,8 @@ MIN_WORDS = 20  # words a person needs over the season
 SWITCH_PENALTY = 0.3  # the penalties of the first pass (x1.0); the diarizer's cluster change is a cheap switch
 TURN_BONUS = 0.15
 FILES = ("words", "speakers", "subs.en")  # the files the stage replaces (all .json)
+DISSOLVE_REJECT_COS = 0.45  # a word of a dissolved cluster this unlike every known person is a stranger's
+DISSOLVE_MIN_WORDS = 5  # stranger words a dissolved cluster needs to stay as a residual state of its own
 
 
 # ---------------------------------------------------------------- names -> people
@@ -382,21 +385,63 @@ def _stale_embeddings(path: Path, words: list[Word]) -> bool:
         return True
 
 
+def _diarization_speakers(path: Path) -> set[str] | None:
+    """The speakers of the diarization file ``path``; None when it cannot be read."""
+    try:
+        return set(Diarization.from_dict(load_json(path)).speakers)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def active_diarization_file(episode_dir: Path, labels: Collection[str] | None = None) -> Path | None:
+    """The diarization file the episode's speakers were built from, whose speakers cover ``labels`` when given.
+
+    The newest ``voice.*.json`` names it (``"diarization"``, written by ``stt.worker``): that follows ``regroup_turns``
+    and ``--refine-speakers none`` even with an older ``.refined.`` file left on disk. Without such a record: the
+    refined files, then the raw ones, newest first."""
+    wanted = {str(x) for x in labels} if labels else set()
+
+    def covers(path: Path) -> bool:
+        speakers = _diarization_speakers(path)
+        return speakers is not None and wanted <= speakers
+
+    def newest_first(paths: Any) -> list[Path]:
+        found = []
+        for path in paths:
+            try:
+                found.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
+        return [p for _, p in sorted(found, key=lambda x: (-x[0], x[1].name))]
+
+    for voice in newest_first(episode_dir.glob("voice.*.json")):
+        try:
+            name = load_json(voice).get("diarization")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(name, str) and name and Path(name).name == name:
+            path = episode_dir / name
+            if path.is_file() and covers(path):
+                return path
+    refined = newest_first(episode_dir.glob("diarization.*.refined.*.json"))
+    raw = newest_first(p for p in episode_dir.glob("diarization.*.json") if ".refined." not in p.name)
+    for path in refined + raw:
+        if covers(path):
+            return path
+    return None
+
+
 def find_diarization(folder: Path, cards: list[dict[str, Any]]) -> Diarization | None:
-    """The diarization the first pass used: a refined one before a plain one, whose speakers cover the cards' labels."""
+    """The diarization the first pass used (``active_diarization_file``), whose speakers cover the cards' labels."""
     labels = {str(c["diarizer_label"]) for c in cards
               if c.get("cues") and not str(c["diarizer_label"]).startswith((STATE_PREFIX, OWN_STATE))}  # not clusters of a diarizer
-    candidates = sorted(folder.glob("diarization.*.refined.*.json"), key=lambda p: -p.stat().st_mtime)
-    candidates += sorted((p for p in folder.glob("diarization.*.json") if ".refined." not in p.name),
-                         key=lambda p: -p.stat().st_mtime)
-    for path in candidates:
-        try:
-            diarization = Diarization.from_dict(load_json(path))
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-        if labels <= set(diarization.speakers):
-            return diarization
-    return None
+    path = active_diarization_file(folder, labels)
+    if path is None:
+        return None
+    try:
+        return Diarization.from_dict(load_json(path))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def subtitle_hints(data: EpisodeData, *, nonpersons: Collection[str] | None = None, cast: dict[str, Any] | None = None,
@@ -574,14 +619,15 @@ def build_voices(folders: list[Path], model: str = "resnet293", min_words: int =
     label_counts: Counter[str] = Counter()
     cards: dict[str, tuple[int, dict[str, Any]]] = {}
     person_ids: dict[str, str] = {}  # person key -> the first permanent id (stt.voice_bank) a card of theirs carries
-    from stt.speakers import _is_mixed
+    from stt.speakers import _is_mixed, normalize_mixed_with
     from stt.voice_bank import person_key
 
     for episode in episodes:
         person: dict[int, str] = {}
         # a card the naming itself calls mixed ("contestant; mixed-speaker cluster", S02E05: 151 cues of several people
         # named Kimmi) keeps its name but gives the person's voice no words: they would pull other people's words to it
-        mixed = {c["id"] for c in episode.cards if _is_mixed(c)}
+        # a card with ``mixed_with`` (another person's voice inside) gives no words either: it would blur the centroid
+        mixed = {c["id"] for c in episode.cards if _is_mixed(c) or normalize_mixed_with(c.get("mixed_with"))}
         for i, (name, word, raw) in enumerate(zip(episode.word_keys(), episode.words, episode.raw_words)):
             if name and word.source != "ocr" and raw.get("speaker") not in mixed:
                 person[i] = key_of[name]
@@ -721,11 +767,26 @@ def _cast_gender(voices: SeasonVoices, name: str) -> str | None:
     return gender if gender in ("male", "female") else None
 
 
+def _retire_mixed_with(card: dict[str, Any], *, keep: bool) -> None:
+    """Keep ``mixed_with`` (``keep``) or move it to ``mixed_with_previous`` when the card's words changed."""
+    if keep:
+        return
+    if card.get("mixed_with"):
+        card["mixed_with_previous"] = card.pop("mixed_with")
+    else:
+        card.pop("mixed_with", None)
+
+
 def _card_for(label: str, ids: dict[str, str], cues: list[Cue], old: EpisodeData, voices: SeasonVoices,
               labels_of: dict[str, list[str]], card_person: dict[str, str | None],
               own_labels: dict[str, list[str]] | None = None, *,
-              words_unchanged: bool | None = None) -> dict[str, Any]:
-    """The speaker card of a new speaker (a person "V:<name>" or an unnamed cluster)."""
+              words_unchanged: bool | None = None, residual: bool = False) -> dict[str, Any]:
+    """The speaker card of a new speaker (a person "V:<name>" or an unnamed cluster).
+
+    ``mixed_with`` (the naming's note of other voices in the old cluster) stays only while the card holds the same
+    words; otherwise it describes words the card may no longer have and moves to ``mixed_with_previous``.
+    ``residual``: the label is a dissolved cluster that kept only words unlike every known person
+    (``residual_states``); the card says so in ``dissolved_residual``."""
     own = [c for c in cues if c.speaker == label]
     person = label[len(STATE_PREFIX):] if label.startswith(STATE_PREFIX) else None
     if person is not None:
@@ -761,6 +822,7 @@ def _card_for(label: str, ids: dict[str, str], cues: list[Cue], old: EpisodeData
             card.pop("embedding_stale", None)
         else:
             card["embedding_stale"] = True
+        _retire_mixed_with(card, keep=bool(same_words))
     else:
         wanted = [label, *((own_labels or {}).get(label[len(OWN_STATE):], []) if label.startswith(OWN_STATE) else [])]
         base = next((c for c in old.cards if c.get("diarizer_label") in wanted), None)
@@ -779,6 +841,11 @@ def _card_for(label: str, ids: dict[str, str], cues: list[Cue], old: EpisodeData
             card["embedding_stale"] = True
         elif words_unchanged is True:
             card.pop("embedding_stale", None)
+        _retire_mixed_with(card, keep=words_unchanged is not False and not residual)
+        if residual:
+            card["dissolved_residual"] = True
+        else:
+            card.pop("dissolved_residual", None)
     card.update({
         "id": ids[label], "same_as": None, "cues": len(own), "words": sum(len(c.words) for c in own),
         "first_seen": round(own[0].start + old.offset, 3) if own else None, "sample": own[0].text[:120] if own else None,
@@ -818,7 +885,7 @@ def _gender_bias(
     """Penalize cross-gender Viterbi moves away from confident non-mixed clusters (speaker/loudspeaker protection)."""
     if penalty <= 0 or not own or not states:
         return {}
-    from stt.speakers import _is_mixed
+    from stt.speakers import _is_mixed, normalize_mixed_with
 
     card_by_lbl: dict[str, dict[str, Any]] = {}
     for card in old.cards:
@@ -831,6 +898,7 @@ def _gender_bias(
         if card.get("gender") in ("male", "female")
         and float(card.get("gender_conf") or 0.0) >= GENDER_CONF_MIN
         and not _is_mixed(card)
+        and not normalize_mixed_with(card.get("mixed_with"))  # the other voice inside may be of the other gender
     }
     if not src_gender:
         return {}
@@ -930,16 +998,66 @@ def dropped_candidates(voices: SeasonVoices, evidence: set[str]) -> list[str]:
     return [name for name in voices.names if name not in core and name not in evidence]
 
 
+def residual_states(emb: np.ndarray, own: list[str | None], sources: list[str | None], gone: Collection[str],
+                    known: list[np.ndarray], reject: float = DISSOLVE_REJECT_COS,
+                    min_words: int = DISSOLVE_MIN_WORDS) -> dict[str, tuple[np.ndarray, int]]:
+    """``{label: (unit vector, words)}`` of the dissolved clusters (``gone``) that hold a stranger: at least
+    ``min_words`` of their words (on-screen captions and empty or broken embeddings aside) are less similar than
+    ``reject`` to every ``known`` person, and the mean of those words is too. Single 1-second word windows are noisy
+    (Survivor S51: a known person's words have a median cosine of ~0.40 to their own voice, while the mean of 5+ such
+    words reaches ~0.80), so only the centroid tells a stranger (< ``reject``) from a known person's weak words. The
+    vector is the mean of the unit-normed rejected words, so the other words of the cluster still go to known people.
+    Nothing with ``reject <= 0``, no known people or no dissolved cluster."""
+    if reject <= 0 or not gone or not known or len(emb) == 0:
+        return {}
+    matrix = np.stack([np.asarray(v, dtype=np.float64) for v in known])
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    usable_known = np.isfinite(norms[:, 0]) & (norms[:, 0] > 1e-9)
+    if not usable_known.any():
+        return {}
+    matrix = matrix[usable_known] / norms[usable_known]
+    out: dict[str, tuple[np.ndarray, int]] = {}
+    for label in sorted(gone):
+        idx = [i for i, lbl in enumerate(own) if lbl == label and sources[i] != "ocr"]
+        if len(idx) < min_words:
+            continue
+        words = np.asarray(emb[idx], dtype=np.float64)
+        with np.errstate(invalid="ignore", over="ignore"):
+            word_norms = np.linalg.norm(words, axis=1)
+        good = np.isfinite(word_norms) & (word_norms > 1e-9) & np.all(np.isfinite(words), axis=1)
+        if int(good.sum()) < min_words:
+            continue
+        idx = [i for i, ok in zip(idx, good) if ok]
+        words = words[good] / word_norms[good][:, None]
+        best = (words @ matrix.T).max(axis=1)
+        rejected = best < reject
+        if int(rejected.sum()) < min_words:
+            continue
+        total = words[rejected].mean(axis=0)
+        norm = float(np.linalg.norm(total))
+        if not math.isfinite(norm) or norm <= 1e-9:
+            continue
+        residual_vec = total / norm
+        if float((residual_vec @ matrix.T).max()) >= reject:  # the weak words still average to a known person
+            continue
+        out[label] = (residual_vec, int(rejected.sum()))
+    return out
+
+
 def apply_episode(folder: Path, voices: SeasonVoices, *, model: str = "resnet293", dry_run: bool = False,
                   options: CueOptions | None = None, caption_bonus: float = TURN_BONUS, tribe_prior: float = 0.0,
-                  dissolve: str = "none", guests: str = "everywhere") -> Result:
+                  dissolve: str = "none", guests: str = "everywhere",
+                  dissolve_reject: float = DISSOLVE_REJECT_COS) -> Result:
     """Assign the words of one episode again over the season's people and rewrite its transcript (see the module doc).
     ``caption_bonus``: the reward of a switch at a ">>" caption mark (a diarizer change gets ``TURN_BONUS``).
     ``tribe_prior``: how much less likely a person is at the camp of a tribe they were never in (``stt.tribes``; 0: off).
     ``dissolve``: unnamed clusters that are no state of their own, so their words go to the season's people: "mixed" (the
     ones the naming calls a mix of voices), "unnamed" (all of them) or "none".
     ``guests``: "home": a person who is not core (``core_people``) is a candidate only in the episodes with first-pass
-    evidence of them (a card, a name card on screen, a subtitle label); "everywhere": every person in every episode."""
+    evidence of them (a card, a name card on screen, a subtitle label); "everywhere": every person in every episode.
+    ``dissolve_reject``: a dissolved cluster whose words include at least ``DISSOLVE_MIN_WORDS`` words less similar
+    than this to every known person keeps a residual state (the mean of those words) under its label, so a stranger's
+    words are not forced onto a known person; 0 dissolves such clusters whole."""
     from stt.speakers import update_records
     from stt.transcribe import assemble_cues, write_transcript
 
@@ -1009,6 +1127,14 @@ def apply_episode(folder: Path, voices: SeasonVoices, *, model: str = "resnet293
             total = old.emb[usable].sum(axis=0)
             states[OWN_STATE + name] = total / (np.linalg.norm(total) + 1e-9)
             fixed.update({i: OWN_STATE + name for i in usable})
+    # after the guests were dropped and the subtitle-only people added: a stranger is unlike every person still known
+    residuals = residual_states(old.emb, own, [w.source for w in old.words], gone,
+                                [vec for st, vec in states.items() if st.startswith((STATE_PREFIX, OWN_STATE))],
+                                dissolve_reject)
+    for label, (vec, count) in residuals.items():
+        states[label] = vec
+        log.info("[%s] season voices: dissolved cluster %s keeps %d words unlike every known person as its own voice",
+                 folder.name, label, count)
     turns = {i: TURN_BONUS for i in range(1, n) if own[i] and own[i - 1] and own[i] != own[i - 1]}
     for i in (hints.turns if hints else ()):  # the ">>" marks of captions; the larger bonus where both say so
         turns[i] = max(turns.get(i, 0.0), caption_bonus)
@@ -1058,7 +1184,7 @@ def apply_episode(folder: Path, voices: SeasonVoices, *, model: str = "resnet293
 
     cues, ids, records = assemble_cues(words, diarization, options, offset=old.offset, gender_of=gender_of)
     cards = [_card_for(label, ids, cues, old, voices, labels_of, card_person, own_labels,
-                       words_unchanged=_unchanged_words(label))
+                       words_unchanged=_unchanged_words(label), residual=label in residuals)
              for label, _ in sorted(ids.items(), key=lambda kv: kv[1])]
     update_records(records, cards)
     _line_genders(records, old.records, cards)
@@ -1081,8 +1207,11 @@ def apply_episode(folder: Path, voices: SeasonVoices, *, model: str = "resnet293
         **({"not_persons": sorted(set(rejected))} if rejected else {}),
         "per_person": {name: {"before": before.get(name, 0), "after": after.get(name, 0)} for name in sorted({*before, *after})},
     }
-    report["output"] = _output_digest(words, ids, records, cards)
-    if _same_as_current(folder, words, ids, records, cards):
+    stage_params = {"dissolve": dissolve, "dissolve_reject": float(dissolve_reject), "guests": guests,
+                    "caption_bonus": float(caption_bonus), "tribe_prior": float(tribe_prior)}
+    report["params"] = stage_params
+    report["output"] = _output_digest(words, ids, records, cards, stage_params)
+    if _same_as_current(folder, words, ids, records, cards, stage_params):
         return Result("unchanged", "the transcript is already what the stage gives", report)
     if dry_run:
         return Result("would-apply", report=report)
@@ -1110,10 +1239,12 @@ def _old_cue_states(cues: list[Cue], words: list[Word], old_state: list[str | No
 
 
 def _output_digest(words: list[Word], ids: dict[str, str], records: list[dict[str, Any]],
-                   cards: list[dict[str, Any]]) -> str:
-    """A fingerprint of what this stage writes (cues, cards, word speakers), kept in its report."""
+                   cards: list[dict[str, Any]], params: dict[str, Any] | None = None) -> str:
+    """A fingerprint of what this stage writes (cues, cards, word speakers), kept in its report; ``params`` (the
+    stage's settings, e.g. ``dissolve_reject``) join it so a changed setting never counts as the stage's last output."""
     speakers = [ids.get(w.speaker) if w.speaker else None for w in words]
-    text = json.dumps([records, cards, speakers], ensure_ascii=False, sort_keys=True, default=str)
+    payload: list[Any] = [records, cards, speakers] + ([params] if params is not None else [])
+    text = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
@@ -1133,7 +1264,7 @@ def clear_output_digest(folder: Path) -> None:
 
 
 def _same_as_current(folder: Path, words: list[Word], ids: dict[str, str], records: list[dict[str, Any]],
-                     cards: list[dict[str, Any]]) -> bool:
+                     cards: list[dict[str, Any]], params: dict[str, Any] | None = None) -> bool:
     """Whether the files in the folder already hold exactly this transcript (nothing to write, no marks to touch).
 
     The stage's own last output counts as current while its words and required outputs are still in place: the steps
@@ -1141,7 +1272,7 @@ def _same_as_current(folder: Path, words: list[Word], ids: dict[str, str], recor
     Without that record the files are compared; after ``subtitles_first`` the cues are compared with its ASR copy."""
     try:
         if (written_by_stage(folder) and (folder / "subs.en.json").exists() and (folder / "speakers.json").exists()
-                and load_json(folder / REPORT).get("output") == _output_digest(words, ids, records, cards)):
+                and load_json(folder / REPORT).get("output") == _output_digest(words, ids, records, cards, params)):
             return True
     except (OSError, ValueError, AttributeError):
         pass
@@ -1200,7 +1331,8 @@ def apply_season(all_folders: list[Path], targets: list[Path], voices_path: Path
                  tribe_prior: float = 0.0, dissolve: str = "none", voice_source: str = "all",
                  guests: str = "everywhere", nonperson_guard: Any = None,
                  short_hint_repair: bool = False, merge_identities: bool = True,
-                 core_roles: tuple[str, ...] | None = None) -> dict[str, Result]:
+                 core_roles: tuple[str, ...] | None = None,
+                 dissolve_reject: float = DISSOLVE_REJECT_COS) -> dict[str, Result]:
     """Build (or reuse) the season voices from ``all_folders`` and apply them to ``targets``. Returns a Result per folder.
     ``core_roles``: role words of the people who are candidates in every episode (``show.core_roles``).
     A dry run computes no word embeddings (episodes without them are left out) and writes nothing.
@@ -1216,7 +1348,8 @@ def apply_season(all_folders: list[Path], targets: list[Path], voices_path: Path
     for folder in targets:
         try:
             results[folder.name] = apply_episode(folder, voices, model=model, dry_run=dry_run, caption_bonus=caption_bonus,
-                                                 tribe_prior=tribe_prior, dissolve=dissolve, guests=guests)
+                                                 tribe_prior=tribe_prior, dissolve=dissolve, guests=guests,
+                                                 dissolve_reject=dissolve_reject)
         except Exception as error:  # noqa: BLE001 - one episode must not stop the season; the first pass stays
             log.exception("[%s] season voices failed", folder.name)
             results[folder.name] = Result("skipped", f"error: {error}")
@@ -1245,6 +1378,9 @@ def main(argv: list[str] | None = None) -> None:
                         help="clean: a person's voice from the words under their name cards and named lines when enough")
     parser.add_argument("--dissolve", choices=["none", "mixed", "unnamed"], default="none",
                         help="Unnamed clusters whose words go to the season's people: the mixed ones, all, or none")
+    parser.add_argument("--dissolve-reject", type=float, default=DISSOLVE_REJECT_COS,
+                        help="A dissolved cluster keeps the words less similar than this to every known person as a "
+                             "voice of its own (at least %d words); 0: dissolve whole" % DISSOLVE_MIN_WORDS)
     parser.add_argument("--guests", choices=list(GUESTS), default="everywhere",
                         help="home: a person who is no contestant or host of the cast is a candidate only in the episodes "
                              "with a card, name card or subtitle label of them; everywhere: in every episode")
@@ -1271,7 +1407,8 @@ def main(argv: list[str] | None = None) -> None:
                                      tribe_prior=args.tribe_prior, dissolve=args.dissolve,
                                      voice_source=args.voice_source, guests=args.guests,
                                      nonperson_guard=NonpersonGuard.from_args(args.nonpersons, args.nonperson_extra),
-                                     short_hint_repair=args.short_hint_repair).items():
+                                     short_hint_repair=args.short_hint_repair,
+                                     dissolve_reject=args.dissolve_reject).items():
         print(summary(name, result))  # CLI output
     if args.dry_run:
         print("dry run: nothing written")

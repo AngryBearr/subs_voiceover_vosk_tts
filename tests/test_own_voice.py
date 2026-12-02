@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 
 from stt import own_voice
+from stt.acoustic import cues_fingerprint
 from stt.own_voice import capped_end, collect_spans, cut_ranges, embed_spans, select_spans, speech_spans
 
 
@@ -658,3 +659,105 @@ def test_the_source_language_reaches_the_manner_and_a_change_makes_the_sample_ag
     meta_path.write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
     sample("en")
     assert len(calls) == 3
+
+
+def test_build_prompts_writes_a_merged_report_for_review(tmp_path: Path, monkeypatch: Any) -> None:
+    import json
+
+    words = _said("hello there my friend", 101.0) + _said("it was fine today", 110.0)
+    cues = [{"index": 0, "speaker": "S1", "start": 100900, "end": 103300},
+            {"index": 1, "speaker": "S1", "start": 109900, "end": 112300}]
+    folder, _ = _prompt_episode(tmp_path, monkeypatch, words, cues, loud=[(1.0, 3.15), (10.0, 12.15)])
+    (folder / "own_voice").mkdir()
+    (folder / "own_voice" / "report.json").write_text(json.dumps(
+        {"cues_sha1": cues_fingerprint(cues), "speakers": {"S9": {"status": "skipped"}}}), encoding="utf-8")
+    own_voice.build_prompts(folder, ["S1"], {"min_s": 1.5, "max_s": 10.0}, "cpu", {}, _SpanEmbedder())
+    report = json.loads((folder / "own_voice" / "report.json").read_text(encoding="utf-8"))["speakers"]
+    assert set(report) == {"S1", "S9"}  # a run over some speakers keeps the others
+    s1 = report["S1"]
+    assert s1["status"] == "built" and s1["reason"] is None and s1["dropped_voice_s"] == 0.0
+    assert 4.0 < s1["total_speech_s"] < 4.6 and s1["degraded"] is None
+    meta = json.loads((folder / "own_voice" / "S1.json").read_text(encoding="utf-8"))
+    assert meta["total_speech_s"] == s1["total_speech_s"] and meta["dropped_voice_s"] == 0.0
+
+
+def _two_lines() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    words = _said("hello there my friend", 101.0) + _said("it was fine today", 110.0)
+    cues = [{"index": 0, "speaker": "S1", "start": 100900, "end": 103300},
+            {"index": 1, "speaker": "S1", "start": 109900, "end": 112300}]
+    return words, cues
+
+
+def _report(folder: Path) -> dict[str, Any]:
+    import json
+
+    return json.loads((folder / "own_voice" / "report.json").read_text(encoding="utf-8"))
+
+
+def test_the_report_starts_afresh_when_the_cues_changed_and_keeps_the_person(tmp_path: Path, monkeypatch: Any) -> None:
+    import json
+
+    words, cues = _two_lines()
+    folder, _ = _prompt_episode(tmp_path, monkeypatch, words, cues, loud=[(1.0, 3.15), (10.0, 12.15)])
+    (folder / "speakers.json").write_text(json.dumps([{"id": "S1", "person_id": "p7", "name": "Ann Lee"}]),
+                                          encoding="utf-8")
+    config = {"min_s": 1.5, "max_s": 10.0}
+    stale = {"S9": {"status": "skipped", "reason": "mixed voices: two voices"}}
+    report_path = folder / "own_voice" / "report.json"
+    report_path.parent.mkdir()
+    for old in ({"speakers": stale}, {"cues_sha1": "000000000000", "speakers": stale}):  # no or another fingerprint
+        report_path.write_text(json.dumps(old), encoding="utf-8")
+        own_voice.build_prompts(folder, ["S1"], config, "cpu", {}, _SpanEmbedder())
+        report = _report(folder)
+        assert report["cues_sha1"] == cues_fingerprint(cues)
+        assert set(report["speakers"]) == {"S1"}  # S9 of the other subtitles may be anyone now
+        assert report["speakers"]["S1"]["person"] == {"person_id": "p7", "name": "Ann Lee"}
+    # a speaker without a prompt has its person too
+    own_voice.build_prompts(folder, ["S2"], config, "cpu", {}, _SpanEmbedder())
+    report = _report(folder)
+    assert set(report["speakers"]) == {"S1", "S2"}  # the same cues: the earlier entry stays
+    assert report["speakers"]["S2"]["status"] == "skipped" and report["speakers"]["S2"]["person"] == {}
+    # new subtitles (a line moved): the old entries go
+    moved = [cues[0], {**cues[1], "end": 112400}]
+    (folder / "subs.en.json").write_text(json.dumps(moved), encoding="utf-8")
+    own_voice.build_prompts(folder, ["S2"], config, "cpu", {}, _SpanEmbedder())
+    report = _report(folder)
+    assert set(report["speakers"]) == {"S2"} and report["cues_sha1"] == cues_fingerprint(moved)
+
+
+def test_write_report_without_a_fingerprint_merges_as_before(tmp_path: Path) -> None:
+    own_voice.write_report(tmp_path, {"S1": {"status": "built"}}, "abc")
+    own_voice.write_report(tmp_path, {"S2": {"status": "skipped"}})
+    import json
+
+    data = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert data == {"cues_sha1": "abc", "speakers": {"S1": {"status": "built"}, "S2": {"status": "skipped"}}}
+
+
+def test_a_reused_prompt_keeps_the_flags_heard_after_the_separation(tmp_path: Path, monkeypatch: Any) -> None:
+    import json
+    import os
+
+    words, cues = _two_lines()
+    folder, cut = _prompt_episode(tmp_path, monkeypatch, words, cues, loud=[(1.0, 3.15), (10.0, 12.15)])
+    heard: list[Path] = []
+
+    def prompt_acoustic(wav: Path) -> dict[str, Any]:
+        heard.append(wav)
+        return {"flags": ["reverb_proxy"]}
+
+    monkeypatch.setattr(own_voice, "_prompt_acoustic", prompt_acoustic)
+    config = {"min_s": 1.5, "max_s": 10.0}
+    own_voice.build_prompts(folder, ["S1"], config, "cpu", {}, _SpanEmbedder())
+    assert _report(folder)["speakers"]["S1"]["acoustic_flags"] == ["reverb_proxy"]
+    report_path = folder / "own_voice" / "report.json"
+    os.utime(report_path, (1_000_000, 1_000_000))
+    own_voice.build_prompts(folder, ["S1"], config, "cpu", {}, _SpanEmbedder())
+    assert len(cut) == 1 and len(heard) == 1  # reused: the prompt was not cut or heard again
+    assert _report(folder)["speakers"]["S1"]["acoustic_flags"] == ["reverb_proxy"]  # not lost with the cache hit
+    assert report_path.stat().st_mtime == 1_000_000  # nothing new: the file is left alone (review.json stays fresh)
+    meta_path = folder / "own_voice" / "S1.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta_path.write_text(json.dumps({**meta, "degraded": own_voice.RADIO_DEGRADED}), encoding="utf-8")
+    own_voice.build_prompts(folder, ["S1"], config, "cpu", {}, _SpanEmbedder())
+    assert len(cut) == 1 and _report(folder)["speakers"]["S1"]["degraded"] == own_voice.RADIO_DEGRADED

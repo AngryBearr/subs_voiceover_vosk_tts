@@ -629,8 +629,38 @@ def test_dissolved_clusters_give_their_words_to_the_people(season: list[Path]) -
         if card["diarizer_label"] == "Z":
             card["role"] = "merged contestant voices"
     save_json(sv.before_path(season[0], "speakers"), cards)
+    sv.apply_episode(season[0], voices, model=MODEL, dissolve="mixed", dissolve_reject=0.0)
+    assert set(spoken(season[0])[42:57]) <= {"Alice Smith", "Bob Jones"}  # no reject threshold: dissolved whole
     sv.apply_episode(season[0], voices, model=MODEL, dissolve="mixed")
-    assert set(spoken(season[0])[42:57]) <= {"Alice Smith", "Bob Jones"}
+    assert set(spoken(season[0])[42:57]) == {"Z"}  # Z is C, unlike every known person: a stranger keeps the words
+
+
+def test_dissolve_keeps_a_stranger_but_gives_known_words_to_their_people(tmp_path: Path, season: list[Path]) -> None:
+    """A mixed unnamed cluster with Alice's words and a stranger's: Alice's words go to her, the stranger's stay."""
+    voices = sv.build_voices(season, MODEL, 20)
+    e4 = make_episode(tmp_path / "work", "e4", [("P", "A", 20), ("Z", "A", 10), ("Z", "C", 12), ("Q", "B", 20)],
+                      {"P": "Alice Smith", "Q": "Bob Jones", "Z": None}, seed=7)
+    cards = load_json(e4 / "speakers.json")
+    for card in cards:
+        if card["diarizer_label"] == "Z":
+            card["role"] = "mixed voices"
+    save_json(e4 / "speakers.json", cards)
+    sv.apply_episode(e4, voices, model=MODEL, dissolve="mixed")
+    said = spoken(e4)
+    assert set(said[20:30]) == {"Alice Smith"} and set(said[30:42]) == {"Z"}
+    sv.apply_episode(e4, voices, model=MODEL, dissolve="mixed", dissolve_reject=0.0)
+    assert "Z" not in spoken(e4)
+
+
+def test_residual_states_need_enough_stranger_words() -> None:
+    known = [np.eye(DIM)[0], np.eye(DIM)[1]]
+    emb = np.stack([np.eye(DIM)[0]] * 6 + [np.eye(DIM)[2]] * 4 + [np.eye(DIM)[3]] * 6)
+    own: list[str | None] = ["X"] * 10 + ["Y"] * 6
+    sources: list[str | None] = [None] * 16
+    out = sv.residual_states(emb, own, sources, {"X", "Y"}, known)
+    assert set(out) == {"Y"} and out["Y"][1] == 6 and np.isclose(out["Y"][0][3], 1.0)  # X: only 4 stranger words
+    assert sv.residual_states(emb, own, sources, {"Y"}, known, reject=0.0) == {}
+    assert sv.residual_states(emb, own, ["ocr"] * 16, {"Y"}, known) == {}  # on-screen captions do not count
 
 
 def test_dissolve_mixed_keeps_named_guest_clusters(season: list[Path]) -> None:
@@ -949,3 +979,129 @@ def test_merge_identities_off_keeps_spellings_apart_but_follows_the_cast() -> No
     voices = sv.SeasonVoices(["Jon Misch", "John Misch"], np.zeros((2, 2)), [30, 20], MODEL, merge_identities=False)
     assert voices.person_of("Jon Misch") == "Jon Misch" and voices.person_of("Jon") is None
     assert sv.SeasonVoices(["Jon Misch"], np.zeros((1, 2)), [30], MODEL).person_of("Jon") == "Jon Misch"
+
+
+# ---------------------------------------------------------------- M6C review: residual states, mixed_with, diarization
+def test_residual_states_skip_known_people_whose_single_words_are_weak() -> None:
+    """S51: single 1-second word prints of a known person sit at ~0.40 to their voice, their mean at ~0.80. Words each
+    under ``reject`` that still average to a known person are that person's noisy words: no residual state."""
+    known = [np.eye(DIM)[0]]
+    noisy = [0.4 * np.eye(DIM)[0] + 0.9 * np.eye(DIM)[k] for k in range(1, 7)]  # each ~0.41 to the person
+    emb = np.stack(noisy)
+    own: list[str | None] = ["X"] * 6
+    words_alone = (emb / np.linalg.norm(emb, axis=1, keepdims=True)) @ known[0]
+    assert np.all(words_alone < sv.DISSOLVE_REJECT_COS)
+    assert sv.residual_states(emb, own, [None] * 6, {"X"}, known, min_words=5) == {}
+
+
+def test_residual_states_drop_broken_words_and_norm_before_the_mean() -> None:
+    known = [np.eye(DIM)[0], np.eye(DIM)[1]]
+    stranger = [np.eye(DIM)[3] * 100.0] + [np.eye(DIM)[4]] * 5  # one loud word must not own the mean
+    broken = [np.zeros(DIM), np.full(DIM, np.nan), np.full(DIM, np.inf)]
+    emb = np.stack(stranger + broken)
+    own: list[str | None] = ["Y"] * 9
+    out = sv.residual_states(emb, own, [None] * 9, {"Y"}, known)
+    assert set(out) == {"Y"} and out["Y"][1] == 6
+    assert out["Y"][0][4] > out["Y"][0][3] > 0  # unit-normed words: 5 of axis 4 outweigh one loud word of axis 3
+    # four good words and three broken ones are not enough (DISSOLVE_MIN_WORDS good words are needed)
+    assert sv.DISSOLVE_MIN_WORDS == 5
+    assert sv.residual_states(np.stack(stranger[2:] + broken), ["Y"] * 7, [None] * 7, {"Y"}, known) == {}
+
+
+def test_residuals_are_judged_against_subtitle_only_people(season: list[Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    """A dissolved cluster whose words are a person only the subtitles name (``OWN_STATE``) is no stranger."""
+    seen: list[list[np.ndarray]] = []
+    real = sv.residual_states
+
+    def spy(emb: Any, own: Any, sources: Any, gone: Any, known: list[np.ndarray], *a: Any, **k: Any) -> Any:
+        seen.append(known)
+        return real(emb, own, sources, gone, known, *a, **k)
+
+    monkeypatch.setattr(sv, "residual_states", spy)
+    hints = type("H", (), {"persons": {"DIRK": list(range(0, WordHints.min_words))}, "turns": []})()
+    monkeypatch.setattr(sv, "episode_hints", lambda data, voices: hints)
+    voices = sv.build_voices(season, MODEL, 20)
+    monkeypatch.setattr(type(voices), "by_first_name", lambda self, label: None)
+    monkeypatch.setattr(type(voices), "own_name", lambda self, label: "Dirk")
+    sv.apply_episode(season[0], voices, model=MODEL, dissolve="mixed", dry_run=True)
+    assert seen and len(seen[-1]) == len(voices.names) + 1  # every season person plus the subtitle-only Dirk
+
+
+def test_cards_with_mixed_with_give_no_words_to_the_voice(season: list[Path]) -> None:
+    plain = sv.build_voices(season, MODEL, 20)
+    cards = load_json(season[0] / "speakers.json")
+    for card in cards:
+        if card["diarizer_label"] == "X":
+            card["mixed_with"] = ["S02"]  # named Alice, role "contestant": a partial mix, still one person
+    save_json(season[0] / "speakers.json", cards)
+    clean = sv.build_voices(season, MODEL, 20)
+    alice = clean.names.index("Alice Smith")
+    assert plain.counts[plain.names.index("Alice Smith")] - clean.counts[alice] == 30
+    assert clean.vectors[alice][AXIS["B"]] < plain.vectors[plain.names.index("Alice Smith")][AXIS["B"]]
+
+
+def test_gender_bias_skips_cards_with_mixed_with() -> None:
+    from types import SimpleNamespace
+
+    states = {"V:Ann": np.eye(DIM)[0]}
+    card = {"diarizer_label": "X", "gender": "male", "gender_conf": 0.99, "role": "contestant", "name": "Bo"}
+    old = SimpleNamespace(cards=[card])
+    assert sv._gender_bias(old, ["X", "X"], states, {"V:Ann": "female"})  # a clean male cluster: penalised
+    card["mixed_with"] = ["S07"]
+    assert sv._gender_bias(old, ["X", "X"], states, {"V:Ann": "female"}) == {}
+
+
+def test_output_digest_follows_the_stage_params() -> None:
+    plain = sv._output_digest([], {}, [], [])
+    assert sv._output_digest([], {}, [], [], None) == plain
+    a = sv._output_digest([], {}, [], [], {"dissolve_reject": 0.45})
+    b = sv._output_digest([], {}, [], [], {"dissolve_reject": 0.5})
+    assert len({plain, a, b}) == 3
+
+
+def test_dissolve_reject_is_in_the_config_and_the_report(season: list[Path]) -> None:
+    config = json.loads((Path(__file__).resolve().parents[1] / "stt_config.json").read_text(encoding="utf-8"))
+    assert config["season_voices"]["dissolve_reject"] == pytest.approx(sv.DISSOLVE_REJECT_COS)
+    voices = sv.build_voices(season, MODEL, 20)
+    result = sv.apply_episode(season[0], voices, model=MODEL, dissolve="mixed", dissolve_reject=0.3, dry_run=True)
+    assert result.report["params"]["dissolve_reject"] == pytest.approx(0.3)
+
+
+def _diar(folder: Path, name: str, speakers: list[str], mtime: float) -> Path:
+    import os
+
+    path = folder / name
+    save_json(path, {"turns": [{"start": float(k), "end": float(k) + 1.0, "speaker": s}
+                               for k, s in enumerate(speakers)]})
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+def test_active_diarization_follows_the_voice_record(tmp_path: Path) -> None:
+    import os
+
+    raw = _diar(tmp_path, "diarization.d.json", ["A", "B"], 1000)
+    refined = _diar(tmp_path, "diarization.d.refined.r.json", ["A", "B"], 2000)
+    assert sv.active_diarization_file(tmp_path) == refined  # no record: refined first
+    voice = tmp_path / "voice.d.json"
+    save_json(voice, {"diarization": raw.name})  # --refine-speakers none: an old refined file stays on disk
+    assert sv.active_diarization_file(tmp_path) == raw
+    assert sv.active_diarization_file(tmp_path, {"A"}) == raw
+    # a record whose file misses the labels falls back to the files that cover them
+    regrouped = _diar(tmp_path, "diarization.d.refined.g.json", ["SPEAKER_00", "SPEAKER_01"], 500)
+    assert sv.active_diarization_file(tmp_path, {"SPEAKER_01"}) == regrouped
+    save_json(voice, {"diarization": regrouped.name})
+    os.utime(voice, (3000, 3000))
+    assert sv.active_diarization_file(tmp_path) == regrouped
+    save_json(voice, {"diarization": "../elsewhere.json"})  # never outside the episode folder
+    assert sv.active_diarization_file(tmp_path) == refined
+    assert sv.active_diarization_file(tmp_path, {"Z"}) is None
+
+
+def test_find_diarization_uses_the_active_file(tmp_path: Path) -> None:
+    raw = _diar(tmp_path, "diarization.d.json", ["A", "B"], 1000)
+    _diar(tmp_path, "diarization.d.refined.r.json", ["A", "B", "C"], 2000)
+    save_json(tmp_path / "voice.d.json", {"diarization": raw.name})
+    cards = [{"diarizer_label": "A", "cues": 3}, {"diarizer_label": "V:Ann", "cues": 2}]
+    found = sv.find_diarization(tmp_path, cards)
+    assert found is not None and set(found.speakers) == {"A", "B"}

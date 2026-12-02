@@ -186,7 +186,8 @@ def _selection(folder: Path, review: bool) -> tuple[list[Line], dict[int, str]]:
     notes = {}
     for item in load_json(folder / "review.json"):
         heard = [f"слышно {item['heard']}" if item.get("heard") else "",
-                 f"похоже на {item['sounds_like']}" if item.get("sounds_like") else ""]
+                 f"похоже на {item['sounds_like']}" if item.get("sounds_like") else "",
+                 str(item.get("note") or "")]  # speaker_check and distorted_gender_hint entries may have a note only
         notes[int(item["line"])] = "; ".join(h for h in heard if h)
     return [line for line in lines if line.index in notes], notes
 

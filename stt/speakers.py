@@ -55,6 +55,8 @@ For EVERY speaker ID return:
   the name. Strong textual evidence overrides a low-confidence or conflicting voice estimate.
 - "gender_evidence": short explanation, e.g. "voice 0.97 + 'she' in S04 line 12".
 - "same_as": ID of another speaker that is very likely the same person, else null.
+- "mixed_with": list of other speaker IDs or names mixed into this cluster (e.g. ["S09"] or ["TV announcer"]),
+  or null when it is one person.
 - "confidence": 0..1 overall confidence in this card.
 
 "voice_bank" (when present) lists people named in earlier episodes of the same season whose voice
@@ -172,6 +174,22 @@ def apply_cards(speakers: list[dict[str, Any]], cards: list[dict[str, Any]]) -> 
                 ),
             }
         )
+        mixed_with = normalize_mixed_with(card.get("mixed_with"))
+        if mixed_with:
+            speaker["mixed_with"] = mixed_with
+        else:
+            speaker.pop("mixed_with", None)
+
+
+def normalize_mixed_with(value: Any) -> list[str]:
+    """The LLM's ``mixed_with`` as a list of non-empty strings (a single string becomes a list of one; else empty)."""
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    if isinstance(value, (list, tuple)):
+        # bool is an int subclass: True/False are no speaker; duplicates keep their first place
+        return list(dict.fromkeys(str(x).strip() for x in value
+                                  if isinstance(x, (str, int)) and not isinstance(x, bool) and str(x).strip()))
+    return []
 
 
 def russian_names(folder: Path) -> dict[str, str]:
@@ -250,9 +268,36 @@ NOT_HOST_ROLE = re.compile(
 MIXED_ROLE = re.compile(r"merged|mixed|multiple|several|different|background|crowd|chorus|voices", re.I)
 
 
+PARTIAL_MIXED_ROLE = re.compile(
+    r"\b(?:partially|slightly|minor|briefly|occasionally)\s+(?:merged|mixed)\b"
+    r"|\bmostly\s+(?!merged\b|mixed\b)\w+.*?(?:merged|mixed)\b", re.I)  # "mostly mixed" is a mix, not partial
+GROUP_ROLE = re.compile(r"\b(?:crowd|chorus|background|multiple|several)\b", re.I)
+
+
+def is_partially_mixed(speaker: dict[str, Any]) -> bool:
+    """One person with a little of another voice in the cluster ("contestant (partially merged with S09)", or a named
+    card with ``mixed_with`` whose role is no group of voices): the card still describes that person. A card an
+    override marks ``{"mixed": true}`` is never partial, nor is an unnamed card or a group role ("crowd"). A named card
+    with ``mixed_with`` whose role itself says mixed ("mixed-speaker cluster", "merged voices") stays a mix."""
+    if speaker.get("mixed") or not speaker.get("name"):
+        return False
+    role = str(speaker.get("role") or "")
+    if GROUP_ROLE.search(role):
+        return False
+    if PARTIAL_MIXED_ROLE.search(role):
+        return True
+    return bool(normalize_mixed_with(speaker.get("mixed_with"))) and not MIXED_ROLE.search(role)
+
+
 def _is_mixed(speaker: dict[str, Any]) -> bool:
-    """A card whose role the LLM wrote as a group of voices, or that a ``{"mixed": true}`` override marks: no one person."""
-    return bool(speaker.get("mixed")) or bool(MIXED_ROLE.search(str(speaker.get("role") or "")))
+    """A card whose role the LLM wrote as a group of voices, or that a ``{"mixed": true}`` override marks: no one
+    person. A partial mix (``is_partially_mixed``) is one person; an unnamed card with ``mixed_with`` is a mix."""
+    if speaker.get("mixed"):
+        return True
+    if is_partially_mixed(speaker):
+        return False
+    return (bool(MIXED_ROLE.search(str(speaker.get("role") or "")))
+            or (not speaker.get("name") and bool(normalize_mixed_with(speaker.get("mixed_with")))))
 
 
 def apply_cast_host(speakers: list[dict[str, Any]], cast: dict[str, Any] | None,
