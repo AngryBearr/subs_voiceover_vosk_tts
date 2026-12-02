@@ -21,6 +21,14 @@ S51 contestant lines it changed 33: 31 fixed, 2 broken (86.2% -> 89.4% right gen
 changed cue gets ``"gender_by_voice": {"p_female", "speaker_gender"}`` and is listed by ``stt.review`` for a
 person; ``corrections.json`` ``{"gender": ...}`` wins over it (``stt.dub``).
 
+Distorted lines (M6C-2): with an ``acoustic.json`` (``stt.acoustic``) next to the subtitles, a line heard through a
+radio / TV, shouted or cried, or spoken in a strongly echoing hall (``cue_distortion_flags``) is not trusted as much:
+the override never changes such a line of a known speaker by itself (it is kept as a hint for ``stt.review`` in
+``line_gender.voice_override.distorted_hints``), and in the vote of an unknown speaker it weighs
+``DISTORTED_VOTE_WEIGHT`` instead of 1. Without ``acoustic.json`` everything works as before. ``--calibrate`` (off by
+default, not measured yet) additionally pulls p(female) of short and distorted lines towards 0.5
+(``calibrate_p_female``).
+
     subs_env/bin/python -m stt.line_gender <episode folder> [--device cuda] [--voice-override 0.9] [--skip-speakers S01,S02]
 """
 
@@ -29,10 +37,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import logging
+import math
 import os
 import sys
 import re
 from collections import Counter, defaultdict
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +58,10 @@ CONFIDENT = 0.9  # p(female) >= CONFIDENT is female, <= 1 - CONFIDENT male
 VOTE_LINES, VOTE_SHARE = 3, 0.7  # a speaker's gender from its lines: at least this many, this share agreeing
 OVERRIDE_P = 0.9  # speakers of known gender: the averaged p must be this sure of the other gender
 OVERRIDE_MIN_MS = 500  # shorter lines carry too little voice
+DISTORTED_TAGS = ("band_limited_radio", "scream_cry")  # stt.acoustic tags that distort the voice when active
+STRONG_REVERB_SCORE = 0.70  # reverb_proxy counts only from this score: a strongly echoing hall, not a light reverb
+DISTORTED_VOTE_WEIGHT = 0.35  # weight of a distorted line in the gender vote of an unknown speaker (a clean one: 1)
+DISTORTED_UNKNOWN_LINE_P = 0.95  # a distorted line of a speaker left unknown keeps its own gender only this sure
 MODELS = Path(__file__).resolve().parents[1] / "models"
 CLASSIFIER = MODELS / "gender" / "resnet293-ft-gender.npz"  # the older local pair, used when the download fails
 VOICE_WEIGHTS = MODELS / "speaker" / "resnet293-ft" / "avg_model.pt"
@@ -85,22 +99,109 @@ def heard(p_female: float) -> str | None:
     return "female" if p_female >= CONFIDENT else "male" if p_female <= 1 - CONFIDENT else None
 
 
-def decide(cues: list[dict[str, Any]], speakers: list[dict[str, Any]], p_female: dict[int, float]
+def _tag_ok(profile: Mapping[str, Any], name: str) -> tuple[bool, float]:
+    """(active with a trusted measurement, score) of one tag of a saved ``AcousticProfile``."""
+    tags = profile.get("tags")
+    tag = tags.get(name) if isinstance(tags, Mapping) else None
+    if not isinstance(tag, Mapping) or not tag.get("active") or tag.get("status") != "ok":
+        return False, 0.0
+    try:
+        score = float(tag.get("score") or 0.0)
+    except (TypeError, ValueError):
+        score = 0.0
+    return True, score if math.isfinite(score) else 0.0
+
+
+def cue_distortion_flags(acoustic_data: Mapping[str, Any] | None, cue: Mapping[str, Any], pos: int = 0) -> list[str]:
+    """Active distorting tags of a cue in a loaded ``acoustic.json``: radio / TV voice, shout or cry, strong echo.
+
+    Profiles are keyed as ``stt.acoustic.analyze_cues`` writes them: by the cue's ``index`` (``5.0`` -> ``"5"``),
+    by the position ``pos`` only when the cue has no ``index``. Only tags measured with ``status == "ok"`` count,
+    ``reverb_proxy`` only from ``STRONG_REVERB_SCORE``. No data, no profile -> ``[]`` (the cue is treated as clean)."""
+    if not acoustic_data:
+        return []
+    profiles = acoustic_data.get("cues")
+    if not isinstance(profiles, Mapping):
+        return []
+    key = cue["index"] if "index" in cue else pos
+    profile = profiles.get(str(key))
+    if profile is None and not isinstance(key, bool):
+        try:
+            norm_key = int(key)
+        except (TypeError, ValueError, OverflowError):
+            norm_key = None
+        if norm_key is not None and norm_key == key and str(norm_key) != str(key):
+            profile = profiles.get(str(norm_key))
+    if not isinstance(profile, Mapping):
+        return []
+    flags = [name for name in DISTORTED_TAGS if _tag_ok(profile, name)[0]]
+    reverb, score = _tag_ok(profile, "reverb_proxy")
+    if reverb and score >= STRONG_REVERB_SCORE:
+        flags.append("reverb_proxy")
+    return flags
+
+
+def calibrate_p_female(p_female: float, duration_ms: int, *, acoustic_flags: Sequence[str] = (),
+                       short_ms: int = 1200, min_ms: int = OVERRIDE_MIN_MS) -> float:
+    """``p_female`` pulled towards 0.5 for short and distorted lines (temperature scaling of its logit).
+
+    The temperature is 1 for a clean line of ``short_ms`` or longer (the value is returned unchanged), grows by up to
+    0.5 as the line shortens to ``min_ms`` and by 0.45 per distorting tag (at most two count). Monotonic in
+    ``p_female``; 0.5 stays 0.5. A value that is not a finite number (``NaN``, ``inf``) says nothing: 0.5."""
+    if not math.isfinite(p_female):
+        return 0.5
+    p = min(max(float(p_female), 1e-5), 1.0 - 1e-5)
+    temperature = 1.0
+    if duration_ms < short_ms:
+        temperature += 0.5 * max(0.0, (short_ms - max(duration_ms, min_ms)) / max(1, short_ms - min_ms))
+    if acoustic_flags:
+        temperature += 0.45 * min(len(acoustic_flags), 2)
+    if temperature == 1.0:
+        return p
+    return 1.0 / (1.0 + math.exp(-math.log(p / (1.0 - p)) / temperature))
+
+
+def decide(cues: list[dict[str, Any]], speakers: list[dict[str, Any]], p_female: dict[int, float], *,
+           acoustic_data: Mapping[str, Any] | None = None, distorted_weight: float = DISTORTED_VOTE_WEIGHT,
            ) -> tuple[dict[str, str], dict[int, str]]:
-    """({speaker id: gender} voted from the lines, {cue index: gender} for lines of still-unknown speakers)."""
+    """({speaker id: gender} voted from the lines, {cue index: gender} for lines of still-unknown speakers).
+
+    With ``acoustic_data`` (a loaded ``acoustic.json``) a distorted line (``cue_distortion_flags``) votes with
+    ``distorted_weight`` instead of 1, never goes against the gender its speaker was voted, and for a speaker left
+    unknown keeps its own gender only from ``DISTORTED_UNKNOWN_LINE_P``. A speaker gets a gender only when at least
+    one clean line voted for it: radio or shouted lines alone, however many, never fill the speaker card. Without
+    ``acoustic_data`` every line is clean and nothing changes."""
     unknown = {s["id"] for s in speakers if s.get("gender") not in ("male", "female")}
     votes: dict[str, Counter] = defaultdict(Counter)
-    for cue in cues:
+    clean_votes: dict[str, Counter] = defaultdict(Counter)  # lines without distortion, per gender
+    confident: list[tuple[dict[str, Any], str, bool]] = []  # (cue, heard gender, distorted)
+    for pos, cue in enumerate(cues):
         g = heard(p_female[cue["index"]]) if cue["index"] in p_female else None
         if cue.get("speaker") in unknown and g:
-            votes[cue["speaker"]][g] += 1
+            distorted = bool(cue_distortion_flags(acoustic_data, cue, pos))
+            votes[cue["speaker"]][g] += distorted_weight if distorted else 1
+            if not distorted:
+                clean_votes[cue["speaker"]][g] += 1
+            confident.append((cue, g, distorted))
     voted = {}
     for sid, counts in votes.items():
         g, n = counts.most_common(1)[0]
-        if n >= VOTE_LINES and n / sum(counts.values()) >= VOTE_SHARE:
+        total = sum(counts.values())
+        # 1e-9: weighted votes are floats (7 * 0.35 / 3.5 must count as the 70% it is)
+        if n >= VOTE_LINES - 1e-9 and n / total >= VOTE_SHARE - 1e-9 and clean_votes[sid][g] >= 1:
             voted[sid] = g
-    lines = {cue["index"]: g for cue in cues  # a confident line keeps its own voice: these clusters often mix people
-             if cue.get("speaker") in unknown and cue["index"] in p_female and (g := heard(p_female[cue["index"]]))}
+    lines: dict[int, str] = {}  # a confident line keeps its own voice: these clusters often mix people
+    for cue, g, distorted in confident:
+        if distorted:
+            sid = cue["speaker"]
+            if sid in voted:
+                if g != voted[sid]:  # the clean vote of the speaker is more reliable than a distorted line
+                    continue
+            else:
+                p = p_female[cue["index"]]
+                if not (p >= DISTORTED_UNKNOWN_LINE_P - 1e-9 or p <= 1 - DISTORTED_UNKNOWN_LINE_P + 1e-9):
+                    continue
+        lines[cue["index"]] = g
     return voted, lines
 
 
@@ -176,9 +277,22 @@ def _gap_ms(prev_cue: dict[str, Any], cur_cue: dict[str, Any]) -> int | None:
     return int(c_start) - int(p_end)
 
 
+def _duration_ms(cue: Mapping[str, Any]) -> int:
+    """Length of a cue in ms from ``duration``, else ``end - start``; 0 when neither is usable."""
+    try:
+        if cue.get("duration") is not None:
+            return int(cue["duration"])
+        return int(cue["end"]) - int(cue["start"])
+    except (KeyError, TypeError, ValueError):
+        return 0
+
+
 def override(cues: list[dict[str, Any]], speakers: list[dict[str, Any]], p_female: dict[int, float],
              threshold: float = OVERRIDE_P, skip_speakers: set[str] | frozenset[str] = frozenset(),
              *, smooth_monologue: bool = True,
+             acoustic_data: Mapping[str, Any] | None = None,
+             hints_out: list[dict[str, Any]] | None = None,
+             calibrate: bool = False,
              ) -> list[dict[str, Any]]:
     """Give a cue of a speaker of known gender the other gender when ``p_female`` is sure of it; returns the changes.
 
@@ -187,11 +301,20 @@ def override(cues: list[dict[str, Any]], speakers: list[dict[str, Any]], p_femal
     With ``smooth_monologue`` (default), a single isolated gender flip sandwiched between two non-flipped lines of the
     same speaker (within ``_MONOLOGUE_GAP_MS``) or continuing an unfinished non-flipped sentence of the same speaker
     (within ``_CONT_GAP_MS``) is suppressed, preventing mid-monologue male/female jumps on loudspeakers, crying, or
-    voice imitations.
+    voice imitations. A flip blocked as distorted (below) changes nothing, so it does not count as a flipped
+    neighbour of a clean flip: in ``[ok, clean flip, blocked, ok]`` the clean flip is still a single one and is
+    smoothed. A blocked flip itself is judged against all flips, so two or more radio lines in a row keep their hints.
+
+    With ``acoustic_data`` (a loaded ``acoustic.json``) a line that would be changed but is distorted
+    (``cue_distortion_flags``: radio / TV, shout or cry, strong echo) keeps its speaker's gender and gets no
+    ``gender_by_voice``; it is appended to ``hints_out`` (when given) as ``{"index", "speaker", "speaker_gender",
+    "heard_gender", "p_female", "acoustic_flags"}`` for ``stt.review``. ``calibrate`` first passes every ``p_female``
+    through ``calibrate_p_female`` (the cue's duration and flags). Without both, the result is the same as before.
     """
     known = {s["id"]: s["gender"] for s in speakers if s.get("gender") in ("male", "female")}
     raw_flips: dict[int, tuple[str, float]] = {}
-    for cue in cues:
+    flip_flags: dict[int, list[str]] = {}
+    for pos, cue in enumerate(cues):
         sid = cue.get("speaker")
         if sid not in known:
             continue
@@ -200,10 +323,16 @@ def override(cues: list[dict[str, Any]], speakers: list[dict[str, Any]], p_femal
         p = p_female.get(cue["index"])
         if p is None or sid in skip_speakers or cue.get("ocr"):
             continue
+        flags: list[str] | None = None
+        if calibrate:
+            flags = cue_distortion_flags(acoustic_data, cue, pos)
+            p = calibrate_p_female(p, _duration_ms(cue), acoustic_flags=flags)
         heard_g = "female" if p >= threshold - 1e-9 else "male" if p <= 1 - threshold + 1e-9 else None
         if heard_g and heard_g != known[sid]:
             raw_flips[cue["index"]] = (heard_g, p)
+            flip_flags[cue["index"]] = cue_distortion_flags(acoustic_data, cue, pos) if flags is None else flags
 
+    active_flips = {idx for idx in raw_flips if not flip_flags[idx]}  # the lines allowed to change their gender
     suppressed: set[int] = set()
     if smooth_monologue and raw_flips:
         n = len(cues)
@@ -218,8 +347,10 @@ def override(cues: list[dict[str, Any]], speakers: list[dict[str, Any]], p_femal
             next_gap = _gap_ms(cue, cues[i + 1]) if i + 1 < n and cues[i + 1].get("speaker") == sid else None
             prev_same = prev_gap is not None and prev_gap <= _MONOLOGUE_GAP_MS
             next_same = next_gap is not None and next_gap <= _MONOLOGUE_GAP_MS
-            prev_flip = prev_same and cues[i - 1]["index"] in raw_flips
-            next_flip = next_same and cues[i + 1]["index"] in raw_flips
+            # a clean flip looks only at neighbours that really change; a blocked one at every flip heard
+            flipped: Collection[int] = active_flips if idx in active_flips else raw_flips
+            prev_flip = prev_same and cues[i - 1]["index"] in flipped
+            next_flip = next_same and cues[i + 1]["index"] in flipped
             sandwiched = (prev_same and not prev_flip) and (next_same and not next_flip)
             mid_sentence = (
                 prev_same
@@ -240,6 +371,11 @@ def override(cues: list[dict[str, Any]], speakers: list[dict[str, Any]], p_femal
             continue
         sid = cue["speaker"]
         heard_g, p = raw_flips[idx]
+        if flip_flags[idx]:  # a distorted voice misleads the classifiers: leave the decision to a person
+            if hints_out is not None:
+                hints_out.append({"index": idx, "speaker": sid, "speaker_gender": known[sid], "heard_gender": heard_g,
+                                  "p_female": round(p, 3), "acoustic_flags": list(flip_flags[idx])})
+            continue
         cue["gender"] = heard_g
         cue["gender_by_voice"] = {"p_female": round(p, 3), "speaker_gender": known[sid]}
         changes.append({"index": idx, "speaker": sid, "speaker_gender": known[sid], "gender": heard_g,
@@ -310,6 +446,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-speakers", default=None,
                         help="Speaker ids (comma separated) never changed by the override (the host); "
                              "default: speakers whose card role says host")
+    parser.add_argument("--calibrate", action="store_true",
+                        help="Pull p_female of short and distorted lines towards 0.5 before the override "
+                             "(calibrate_p_female; off by default until measured)")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
     subs_path, speakers_path = args.folder / "subs.en.json", args.folder / "speakers.json"
@@ -345,21 +484,38 @@ def main(argv: list[str] | None = None) -> int:
             if adult_female_share(probs) is None:
                 continue
             p_female[cue["index"]] = round(float(probs[0]), 3)
-    voted, lines = decide(cues, speakers, p_female)
+    from stt.acoustic import cues_fingerprint, load_acoustic
+
+    acoustic_path = args.folder / "acoustic.json"
+    acoustic_data: dict[str, Any] | None = None
+    if acoustic_path.exists():
+        acoustic_data = load_acoustic(acoustic_path, cues=cues)
+        if acoustic_data is None:
+            log.warning("line gender: %s is unreadable or out of sync with the subtitles; distortion checks skipped",
+                        acoustic_path)
+    voted, lines = decide(cues, speakers, p_female, acoustic_data=acoustic_data)
     changed = apply(cues, speakers, voted, lines)
     hosts = set(args.skip_speakers.split(",")) if args.skip_speakers else host_speakers(speakers)
-    swapped = override(cues, speakers, voice_p, threshold or 2.0, hosts)  # 2.0: never sure, only clears old marks
+    distorted_hints: list[dict[str, Any]] = []
+    swapped = override(cues, speakers, voice_p, threshold or 2.0, hosts,  # 2.0: never sure, only clears old marks
+                       acoustic_data=acoustic_data, hints_out=distorted_hints, calibrate=args.calibrate)
     save_json(speakers_path, speakers)
     save_json(subs_path, cues)
-    save_json(args.folder / "line_gender.json", {"unknown_speakers": sorted(unknown), "voted": voted,
+    # cues_sha1: stt.review checks that the hints below belong to the subtitles it reads
+    save_json(args.folder / "line_gender.json", {"cues_sha1": cues_fingerprint(cues),
+                                                 "unknown_speakers": sorted(unknown), "voted": voted,
                                                  "lines": {str(k): v for k, v in lines.items()},
                                                  "p_female": {str(k): v for k, v in p_female.items()},
                                                  "voice_override": {"threshold": threshold, "hosts": sorted(hosts),
                                                                     "judged": len(voice_p), "changed": len(swapped),
-                                                                    "cues": swapped}})
+                                                                    "cues": swapped,
+                                                                    "distorted_hints": distorted_hints}})
     log.info("line gender: %d unknown speakers, %d voted %s, %d more lines from their own voice, %d cues changed; "
              "known speakers: %d lines judged by voice, %d changed", len(unknown), len(voted), voted, len(lines),
              changed, len(voice_p), len(swapped))
+    if distorted_hints:
+        log.info("line gender: %d distorted lines (radio, shout, echo) kept their speaker's gender, left as review "
+                 "hints", len(distorted_hints))
     return 0
 
 
