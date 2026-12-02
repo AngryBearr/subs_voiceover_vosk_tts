@@ -116,6 +116,27 @@ def query_vram() -> tuple[float, float] | None:
         finally:
             nvml.nvmlShutdown()
     except Exception as error:  # noqa: BLE001 - no driver, no module: the card is unknown
+        log.debug("NVML memory query failed: %s", error)
+    try:
+        torch = sys.modules.get("torch")
+        if torch is not None and bool(getattr(torch.cuda, "is_initialized", lambda: False)()):
+            if not torch.cuda.is_available():
+                return None
+            # PyTorch re-indexes CUDA_VISIBLE_DEVICES from 0, so logical 0 is always the first visible GPU.
+            free, total = torch.cuda.mem_get_info(0)
+            return total / 2**20, free / 2**20
+        # A child releases the CUDA context instead of leaving one in this process.
+        code = ("import torch\n"
+                "if torch.cuda.is_available():\n"
+                "    free, total = torch.cuda.mem_get_info(0)\n"
+                "    print(f'{total / 2**20},{free / 2**20}')\n")
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=15, check=True)
+        lines = [line.strip() for line in out.stdout.splitlines() if line.strip()]
+        if not lines:
+            return None
+        total, free = (float(part) for part in lines[-1].split(","))
+        return total, free
+    except Exception as error:  # noqa: BLE001 - unavailable CUDA is an unknown card
         log.debug("GPU memory unknown: %s", error)
         return None
 

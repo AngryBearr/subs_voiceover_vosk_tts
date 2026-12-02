@@ -45,7 +45,7 @@ REPO_ROOT = settings.REPO_ROOT
 LAST_JOB = REPO_ROOT / "output" / "ui_last_job.json"  # the file ``ui.dub_app`` keeps its last job in
 UI_LOG = REPO_ROOT / "output" / "ui_app.log"
 UI_PORT = 7861
-JOB_TITLE = "Обработка серий (запущено из Claude)"
+JOB_TITLE = "Обработка серий (запущено через /dub-run)"
 LAUNCH_ENGINES = ("f5", "teratts", "vosk")  # the order they run in: the heroes' voices first
 KEYS = ("OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "HF_TOKEN")
 BY_KEY: dict[str, settings.Setting] = {".".join(s.path): s for s in settings.SETTINGS}
@@ -281,7 +281,18 @@ def _env_info(results: Path) -> dict[str, Any]:
         name, total, free = [part.strip() for part in out.stdout.splitlines()[0].split(",")]
         gpu = {"name": name, "memory_total_mib": int(total), "memory_free_mib": int(free)}
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
-        pass
+        try:
+            code = ("import json, torch\n"
+                    "if torch.cuda.is_available():\n"
+                    "    free, total = torch.cuda.mem_get_info(0)\n"
+                    "    print(json.dumps([torch.cuda.get_device_name(0), total, free]))\n")
+            out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=15, check=True)
+            lines = [line.strip() for line in out.stdout.splitlines() if line.strip()]
+            if lines:
+                name, total, free = json.loads(lines[-1])
+                gpu = {"name": name, "memory_total_mib": int(total // 2**20), "memory_free_mib": int(free // 2**20)}
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            pass
     file_env = dotenv()
     keys = {k: bool(os.environ.get(k) or file_env.get(k)) for k in KEYS}
     keys["HF_TOKEN"] = keys["HF_TOKEN"] or (Path.home() / ".cache" / "huggingface" / "token").is_file()
@@ -294,6 +305,7 @@ def _env_info(results: Path) -> dict[str, Any]:
     except OSError:
         free_gb = None
     return {"f5_env": (REPO_ROOT / "f5_env" / "bin" / "python").is_file(),
+            "xvoice_env": (REPO_ROOT / "xvoice_env" / "bin" / "python").is_file(),
             "diarizen_env": (REPO_ROOT / "diarizen_env" / "bin" / "python").is_file(),
             "lava_env": (REPO_ROOT / "lava_env" / "bin" / "python").is_file(), "gpu": gpu, "keys": keys,
             "opencode": opencode, "disk_free_gb": free_gb}
@@ -321,9 +333,12 @@ def _launch_defaults(effective: dict[str, Any]) -> dict[str, Any]:
                     "stages": llm.get("stages")}}
 
 
-def _show_of(effective: dict[str, Any], season: seasons.Season) -> str | None:
+def _show_of(effective: dict[str, Any], season: seasons.Season, forced: str | None = None) -> str | None:
     names = seasons.video_names(season.source)
-    return show_of(effective, season.source / names[0]) if names else None
+    try:
+        return show_of(effective, season.source / names[0] if names else season.source, forced=forced)
+    except SystemExit as exc:
+        raise CliError("bad_show", str(exc), shows=list((effective.get("shows") or {}))) from exc
 
 
 def cmd_show(args: argparse.Namespace) -> dict[str, Any]:
@@ -332,7 +347,7 @@ def cmd_show(args: argparse.Namespace) -> dict[str, Any]:
     config_std = settings.read_json(settings.DEFAULTS)
     config_global = season_settings.global_config()
     effective = season_settings.effective(config_global, season.results)
-    show = _show_of(effective, season)
+    show = _show_of(effective, season, forced=args.show)
     profile = (effective.get("shows") or {}).get(show) or {} if show else {}
     show_settings = _flatten(profile.get("settings") or {})
     episodes = episode_dicts(season)
@@ -349,6 +364,9 @@ def cmd_show(args: argparse.Namespace) -> dict[str, Any]:
         "settings": _setting_rows(config_std, config_global, season.results, show_settings),
         "presets": [{"name": name, "label": (p or {}).get("label", name), "settings": _flatten((p or {}).get("settings") or {})}
                     for name, p in (effective.get("presets") or {}).items()],
+        "shows": [{"name": name, "label": (p or {}).get("label", name), "auto_match": (p or {}).get("auto_match", True),
+                   "settings": _flatten((p or {}).get("settings") or {})}
+                  for name, p in (effective.get("shows") or {}).items()],
         "launch_defaults": _launch_defaults(effective),
         "env": _env_info(season.results),
         "running": running(),
@@ -537,6 +555,7 @@ def cmd_launch(args: argparse.Namespace) -> dict[str, Any]:
         raise CliError("no_episodes", "Нечего запускать: все серии уже готовы. Укажите --episodes или --all.")
     overrides = _split_pairs([item for group in args.set or [] for item in group])
     config = build_config(season, args.preset, args.transport, overrides)
+    show = _show_of(config, season, forced=args.show)
     # without --engines: the engines ticked by default after the preset (``fast`` keeps only Vosk)
     engines = [e.strip() for e in (args.engines or "").split(",") if e.strip()] or _launch_defaults(config)["engines"]
     bad = [e for e in engines if e not in LAUNCH_ENGINES]
@@ -545,6 +564,8 @@ def cmd_launch(args: argparse.Namespace) -> dict[str, Any]:
     engines = [e for e in LAUNCH_ENGINES if e in engines]
     root = season.results
     extra: list[str] = []
+    if args.show:
+        extra += ["--show", args.show]
     preview = None
     if args.preview_minutes:
         root = root / "_проба"  # as start_job: a short piece in its own folder
@@ -578,12 +599,11 @@ def cmd_launch(args: argparse.Namespace) -> dict[str, Any]:
         if value != settings.get(standard, setting.path):
             changed[key] = value
     changed.update({key: value for key, value in overrides})
-    show = _show_of(config, season)
     result: dict[str, Any] = {
         "started": False, "dry_run": bool(args.dry_run), "unit": unit, "pid": None, "detached": None,
         "episodes": [seasons.episode_label(n) for n in names], "files": [str(f) for f in files], "engines": engines,
         "out_root": str(root), "config": str(config_path), "log": str(log_path), "command": cmd, "preview": preview,
-        "preset": args.preset, "show": show, "changed_from_standard": changed,
+        "preset": args.preset, "show": show, "show_forced": args.show, "changed_from_standard": changed,
         "stop": f"systemctl --user stop {unit}", "warnings": warnings}
     if args.dry_run:
         return result
@@ -629,6 +649,8 @@ def build_parser() -> argparse.ArgumentParser:
     for name, func in (("show", cmd_show), ("status", cmd_status), ("forget-season", cmd_forget)):
         p = sub.add_parser(name)
         p.add_argument("target", nargs="?")
+        if name == "show":
+            p.add_argument("--show")
         p.set_defaults(func=func)
     p = sub.add_parser("save")
     p.add_argument("--scope", choices=["global", "season"], required=True)
@@ -640,6 +662,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all", action="store_true")
     p.add_argument("--engines")
     p.add_argument("--preset")
+    p.add_argument("--show")
     p.add_argument("--transport", choices=["subscription", "openrouter"])
     p.add_argument("--set", nargs="+", action="append", metavar="KEY=VALUE")
     p.add_argument("--preview-from", type=float, default=None, help="minutes")

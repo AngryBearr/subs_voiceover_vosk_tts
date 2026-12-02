@@ -4,17 +4,100 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
+import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 from stt import gpu_budget
 from stt import transcribe as tr
+from stt.gpu_budget import query_vram
 
 GB = 1024.0
+
+
+# ---- querying without importing torch into the parent
+
+@pytest.mark.parametrize("available, broken", [(True, False), (False, False), (True, True)])
+def test_query_vram_uses_loaded_torch(monkeypatch: pytest.MonkeyPatch, available: bool, broken: bool) -> None:
+    monkeypatch.setitem(sys.modules, "pynvml", None)
+    run = Mock(side_effect=FileNotFoundError)
+    monkeypatch.setattr(gpu_budget.subprocess, "run", run)
+    memory = Mock(return_value=(1234 * 2**20, 8192 * 2**20))
+    if broken:
+        memory.side_effect = RuntimeError("CUDA failed")
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        cuda=SimpleNamespace(is_initialized=lambda: True, is_available=lambda: available, mem_get_info=memory)))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+    assert query_vram() == ((8192.0, 1234.0) if available and not broken else None)
+    assert run.call_count == 1  # only nvidia-smi: no child when CUDA is already initialized
+    if available:
+        memory.assert_called_once_with(0)
+    else:
+        memory.assert_not_called()
+
+
+def test_query_vram_uses_child_when_torch_imported_but_cuda_uninitialized(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "pynvml", None)
+    memory = Mock(return_value=(1234 * 2**20, 8192 * 2**20))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        cuda=SimpleNamespace(is_initialized=lambda: False, is_available=lambda: True, mem_get_info=memory)))
+
+    def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "nvidia-smi":
+            raise FileNotFoundError
+        return subprocess.CompletedProcess(cmd, 0, stdout="16384.0,12000.0\n")
+
+    monkeypatch.setattr(gpu_budget.subprocess, "run", run)
+    assert query_vram() == (16384.0, 12000.0)
+    memory.assert_not_called()  # parent must not create a CUDA context just to probe VRAM
+
+
+@pytest.mark.parametrize("reply", [
+    "8192.5,1234.25\n", "warning line\n8192.5,1234.25\n", "", "bad output",
+    FileNotFoundError(), subprocess.CalledProcessError(1, "torch"),
+    subprocess.TimeoutExpired("torch", 15),
+])
+def test_query_vram_torch_child(monkeypatch: pytest.MonkeyPatch, reply: str | Exception) -> None:
+    monkeypatch.setitem(sys.modules, "pynvml", None)
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+
+    def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert "torch" not in sys.modules
+        if cmd[0] == "nvidia-smi":
+            raise FileNotFoundError
+        assert cmd[:2] == [sys.executable, "-c"]
+        assert "import torch" in cmd[2] and "torch.cuda.is_available()" in cmd[2]
+        assert "torch.cuda.mem_get_info(0)" in cmd[2]
+        assert kwargs == {"capture_output": True, "text": True, "timeout": 15, "check": True}
+        if isinstance(reply, Exception):
+            raise reply
+        return subprocess.CompletedProcess(cmd, 0, stdout=reply)
+
+    monkeypatch.setattr(gpu_budget.subprocess, "run", run)
+    expected = (8192.5, 1234.25) if isinstance(reply, str) and reply.endswith("8192.5,1234.25\n") else None
+    assert query_vram() == expected
+    assert "torch" not in sys.modules
+
+
+def test_query_vram_keeps_driver_queries_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="8192,1234\n"))
+    monkeypatch.setattr(gpu_budget.subprocess, "run", run)
+    assert query_vram() == (8192.0, 1234.0)
+    run.side_effect = FileNotFoundError
+    shutdown = Mock()
+    monkeypatch.setitem(sys.modules, "pynvml", SimpleNamespace(
+        nvmlInit=lambda: None, nvmlShutdown=shutdown, nvmlDeviceGetHandleByIndex=lambda index: index,
+        nvmlDeviceGetMemoryInfo=lambda handle: SimpleNamespace(total=8192 * 2**20, free=1234 * 2**20)))
+    assert query_vram() == (8192.0, 1234.0)
+    shutdown.assert_called_once_with()
 
 
 def card(monkeypatch: pytest.MonkeyPatch, total_gb: float | None, free_gb: float | None = None) -> None:

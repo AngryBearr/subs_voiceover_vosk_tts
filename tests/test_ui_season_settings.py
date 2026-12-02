@@ -225,3 +225,15 @@ def test_the_names_in_the_notes_are_the_names_stt_run_writes(tmp_path: Path) -> 
     assert episode.out == tmp_path / "STT_Season_48" / "e1"
     assert episode.voice_bank.name == "Season_48.voices.json" and episode.season.name == "Season_48.glossary.json"
     assert voice_bank.references_dir(episode.voice_bank).name == "Season_48.references"
+
+
+def test_season_snapshot_preserves_null_tts_profile_over_global_auto(tmp_path: Path) -> None:
+    results = tmp_path / "STT_Season_48"
+    results.mkdir()
+    global_cfg = settings.read_json(settings.DEFAULTS)
+    settings.put(global_cfg, ("translate", "tts_profile"), "auto")
+    season_settings.save_own(settings.form_values(settings.read_json(settings.DEFAULTS)), results, base=global_cfg)
+    own = season_settings.read_own(results)
+    assert "tts_profile" in own["translate"] and own["translate"]["tts_profile"] is None
+    eff = season_settings.effective(global_cfg, results)
+    assert eff["translate"]["tts_profile"] is None

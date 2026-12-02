@@ -2,8 +2,17 @@
 
 The questions of the skill, in the order they are asked, with the Russian texts to show. Every question
 maps its answers to keys of `ui.settings.SETTINGS` (the "Настройки" tab of the UI), so they can be saved for the
-project or the season with `ui.run_setup save`. Launch-only choices (preset, transport, test piece) are passed to
+project or the season with `ui.run_setup save`. Launch-only choices (`--show`, preset, transport, test piece) are passed to
 `ui.run_setup launch` and are never saved.
+
+How the groups differ (tell the user this when they ask «что из этого важно?»):
+
+| Group | What it is | Ask when |
+|---|---|---|
+| **A. Обязательно спросить / важное** | Тип видео (профиль шоу), движки, модель перевода, распознавание, субтитры, проверки текста, оплата. Меняет то, как звучит дубляж и сколько он стоит. | «Важное» and «Пройтись по всему»; A0 whenever the video type is unclear. |
+| **B. Влияет на время и диск** | Шаги ESpeech, проверки звука, параллельность, размер видео, кэш вокала. Звук почти не меняется. | «Пройтись по всему», or when the user is short on time or disk. |
+| **C. Новые улучшения и тонкая настройка** | Новые улучшения M6 (акустика, фильтр пения, перегруппировка спикеров, длина перевода под движок, динамика громкости) и мелкие настройки (выкрики, дорожки, субтитры, громкость). | «Пройтись по всему», or when the cheat sheet recommends a change for this content type. |
+| **Не трогать / только в интерфейсе** | Подписи на экране не озвучиваются, «нейтральный голос» не предлагать, функции профилей шоу (`voice_bank.identities`, `stitch`, пулы подменных голосов) не спрашивать; голоса героев, безымянные голоса, правка реплик, карточки стиля — в интерфейсе. | Never as questions; mention the UI once (step 5 of SKILL.md). |
 
 Rules for every question:
 
@@ -51,11 +60,26 @@ limit): ~$0.03-0.05 per episode.
 What is free: a model whose name matches a pattern in `launch_defaults.llm.opencode` (e.g. `openai/*`) goes through
 the ChatGPT subscription (opencode) and costs $0, as long as `env.opencode` is found and the run uses the
 subscription transport; `opencode-go/*` models go through the OpenCode Go plan the same way. Everything else goes
-through `llm.router` (OpenRouter, the only paid router) and is paid; a subscription model falls back to it when the
-subscription fails or its limit is used up. With the user's usual settings (Sol through the ChatGPT subscription, the
+through `llm.router` (OpenRouter, the only paid router) and is paid. With the user's usual settings (Sol through the ChatGPT subscription, the
 stress vote of Gemini Argon through OpenCode Go and gpt-6-astra through ChatGPT) the run is free except the cast
-lookup per season and, while the Go limit is used up, Argon's votes through OpenRouter (~$0.03-0.05 per episode). Compute this from
-`launch_defaults.llm` of the season instead of repeating these words blindly.
+lookup per season. When a subscription does not answer or its limit is used up, the run **stops** (exit code 75) instead
+of paying; OpenRouter is used only after the user's explicit yes for that launch (then Argon's votes ~$0.03-0.05 per
+episode, Sol ~$1 per episode). Compute this from `launch_defaults.llm` of the season instead of repeating these words
+blindly.
+
+## Шпаргалка: рекомендуемые настройки под тип видео
+
+Show the matching row when the user is unsure, and when the saved values differ from the recommendation. «Сам
+включает» = what the show profile turns on by itself (it wins over saved settings at run time); «Советую» = what to
+offer; «Не включать» = what to warn against.
+
+| Тип видео | Профиль | Сам включает | Советую | Не включать |
+|---|---|---|---|---|
+| **Survivor (базовый профиль)** | ничего не передавать | — (это одобренный на слух стандарт) | Как сохранено: три движка, Sol через подписку, точное распознавание, субтитры с интернетом, все проверки текста. При нехватке времени — ESpeech 7 шагов. По желанию: перегруппировка спикеров (+чистота голосов на 10 из 10 серий), длина перевода под движок. | Не менять стандарт без просьбы; фильтр пения не нужен (почти нет песен). |
+| **The Amazing Race (`amazing race`)** | находится сам по пути | Команды вместо племён, «личности» голосов и сшивка кусков голоса, подменные голоса TeraTTS для ESpeech. | Как Survivor; субтитры обязательно (по именам и меткам `>>` узнаются говорящие). | Не выключать профиль: без него своих голосов в 1,5 раза меньше. |
+| **Аниме (`--show anime`)** | сам только если в пути есть «anime», иначе передать `--show anime` | Японская речь, сначала готовые субтитры, Whisper без второй расшифровки, без голосов сезона (`season_voices`), без слияния разных персонажей по голосу (банк голосов остаётся включён по имени персонажа), род реплики по голосу не меняется, фильтр пения (OP/ED), без задержки начала реплики. | Положить готовые субтитры в папку сезона или взять из видео: перевод идёт от них; сохранять «только для сезона». | **Перегруппировку спикеров НЕ включать** (на аниме она путает героев); не выключать фильтр пения. |
+| **Фильм (`--show movie`)** | никогда сам — всегда `--show movie` | Сначала готовые субтитры, состав по одному фильму, без голосов сезона и банка голосов, сведение кусками по 15 мин (2-3-часовой фильм не съедает память). | Пробный кусок 5 мин перед полным запуском; кэш вокала, если после просмотра будете править реплики; сжатие видео для больших файлов. | Не ставить «Подготовить весь сезон» (серий нет); не включать банк голосов. |
+| **Быстрая проба / тест** | как у видео | — | «Пробный кусок 5 минут» с теми же настройками, или набор «Быстрый» (только Vosk, без проверок) для проверки, что всё запускается. | Не судить о качестве по набору «Быстрый»: говорящие и ударения там заметно хуже. |
 
 ---
 
@@ -92,7 +116,22 @@ settings for this run only (`launch --preset <name>`); after picking one, go str
 
 ---
 
-## A. Качество озвучки и деньги
+## A. Качество озвучки, тип видео и деньги
+
+### A0 Show profile (launch only, `--show`) — header `Тип видео`
+
+Ask only when no profile matched but the video looks like anime or a film, or the user mentions it (SKILL.md,
+Step 1). Not saved: the profile is chosen per launch; `amazing race` and `anime` (with «anime» in the path) match by
+themselves. «Какой это тип видео? От этого зависят настройки распознавания, говорящих и сведения.»
+
+| Label | Launch | Description |
+|---|---|---|
+| Реалити-шоу (как Survivor) | — | Обычные настройки, одобренные на слух. |
+| Аниме | `--show anime` | Японская речь, сначала готовые субтитры, фильтр пения в заставках, без голосов сезона. |
+| Фильм | `--show movie` | Один длинный фильм: готовые субтитры, герои только этого фильма, сведение кусками по 15 мин (хватит памяти на 2-3 часа). |
+| The Amazing Race | `--show "amazing race"` | Команды участников, свои голоса чаще. Обычно находится сам. |
+
+Show only the options that make sense (2-4); put the profile that matched (or «как Survivor») first with ` · сейчас`.
 
 ### A1 `ui.engines` — header `Движки`, multiSelect
 
@@ -142,7 +181,7 @@ Warn and drop ESpeech when `env.f5_env` is false. Value: list of `f5`, `teratts`
 
 | Label | Key | Description |
 |---|---|---|
-| Голосование за ударения | `voiceover.stress_check` | Спорные ударения решают модели голосованием (Gemini Argon через OpenCode Go и GPT-6 Astra через подписку ChatGPT, исправление — только если согласны обе): ~28 исправлений на серию. Бесплатно; если лимит OpenCode Go исчерпан, Argon идёт через OpenRouter, около $0.03-0.05 за серию. |
+| Голосование за ударения | `voiceover.stress_check` | Спорные ударения решают две модели голосованием (Gemini Argon через подписку OpenCode Go и GPT-6 Astra через подписку ChatGPT; исправление — только если согласны обе): ~28 исправлений на серию. Бесплатно. Если лимит подписки исчерпан, запуск останавливается и ничего не платит; через OpenRouter (около $0.03-0.05 за серию) — только с вашего разрешения. |
 | Вычитка ударений (Sol) | `voiceover.stress_proofread` | Sol дважды перечитывает все реплики: ещё ~10 исправлений на серию, +3 мин. |
 | Вычитка перевода (Sol) | `translate.proofread` | Sol ищет ошибки в русском переводе перед озвучкой. |
 | Одно ударение имени на сезон | `voiceover.season_stress` | Имя героя звучит одинаково во всех сериях (файл `<сезон>.stress.json`). Бесплатно. |
@@ -161,7 +200,7 @@ Ask only when `launch_defaults.llm.opencode` is not empty. «Как отправ
 
 ---
 
-## B. Почти не меняет звук, но меняет время
+## B. Влияет на время и диск (звук почти не меняется)
 
 ### B1 `voiceover.engines.f5.nfe` — header `ESpeech` (only when ESpeech is selected)
 
@@ -176,7 +215,7 @@ Ask only when `launch_defaults.llm.opencode` is not empty. «Как отправ
 
 | Label | Key | Description |
 |---|---|---|
-| Проверять речь распознаванием | `voiceover.speech_check` | GigaAM слушает каждую реплику и переозвучивает, если пропали слова. ~0,2 с на реплику в каждой дорожке (около 2 мин). |
+| Проверять речь распознаванием | `voiceover.speech_check` | GigaAM слушает каждую реплику и переозвучивает, если пропали слова (~0,2 с на реплику, около 2 мин). Проверенные дубли кэшируются по хешу, так что при повторной озвучке после правок проверяются только новые. |
 | Слушать ударения в дублях | `voiceover.listen_stress` | Переозвучивает реплики, где имя или омограф прозвучали с неверным ударением (1-7 на дорожку). ~0,3 с на реплику (около 3 мин на дорожку). |
 | Читать надписи на экране | `ocr.enabled` | Имена из титров помогают узнать говорящего, надписи переводятся отдельной дорожкой субтитров. ~7 мин на 90-минутную серию на видеокарте, обычно параллельно с другим. Без неё пропадает перевод надписей. |
 
@@ -199,9 +238,33 @@ Ask only when `launch_defaults.llm.opencode` is not empty. «Как отправ
 
 The user may type another size through "Other" (target_gb).
 
+### B4b `mix.keep_separation_cache` — header `Кэш вокала`
+
+Ask together with B4 when there is a second call, or alone; recommend «Хранить» for a movie or when the user plans to
+fix lines after listening. «Хранить ли разделённый звук (голоса отдельно от музыки) после сведения?»
+
+| Label | Value | Description |
+|---|---|---|
+| Не хранить | false | Стандарт. Остаётся только компактный вокал (~30 МБ на час видео) для проверки реплик; после правки реплик сведение снова разделяет звук (несколько минут на серию). |
+| Хранить | true | ~0,75 ГБ на час видео на диске, зато после правок в «Проверке и правке реплик» новое сведение занимает секунды. |
+
 ---
 
-## C. Мелкие улучшения
+## C. Новые улучшения и тонкая настройка
+
+### C-M6 New quality improvements — header `Улучшения`, multiSelect
+
+«Новые улучшения речи и говорящих. Отмеченные включаются.» Unticked = false (for `translate.tts_profile`: null).
+Put the show-profile value in the description when it overrides the choice (anime: «Фильтр пения» is always on).
+At most 4 options per call: put `mix.match_dynamics` in the next call with C1-C3 if all five are needed.
+
+| Label | Key | What changes in the dub · when ON · when OFF |
+|---|---|---|
+| Акустическая чистка | `acoustic.enabled` | Находит куски с «радио/телефонным» звуком, эхом, криком и плачем и не берёт их как образцы голоса для ESpeech и для определения пола: клоны чище, реже путается мужской/женский голос. Быстро, без интернета. **Стандарт — вкл.** Выключать только для сравнения. |
+| Фильтр пения | `acoustic.audio_tagger` | Нейросеть (AST) находит чистое пение и музыку (заставки, песни) и не озвучивает их, а речь поверх музыки оставляет. ~5 с на серию. **Вкл.** для аниме (профиль включает сам), мюзиклов, шоу с песнями. **Выкл.** для Survivor: песен почти нет. |
+| Перегруппировка спикеров | `speaker_refine.regroup_turns` | Заново собирает отрезки речи по голосам с запретом склеивать явно разных людей: реплики реже уходят не тому герою (лучше на 10 из 10 серий Survivor). **Можно вкл.** для реалити-шоу. **НЕ включать для аниме** — там она путает героев. |
+| Длина перевода под движок | `translate.tts_profile` = `"auto"` | Перевод укорачивается по измеренной скорости речи выбранного движка (`calibration.json`), а не по общим 14 знакам в секунду: меньше ускоренной речи и обрезанных фраз. **Вкл.**, если серия уже озвучивалась этим движком (есть замер) или при повторной озвучке. Без замера работает как выключено. |
+| Динамика громкости | `mix.match_dynamics` | Озвучка повторяет, где оригинал говорит тише или громче. На Survivor в слепом прослушивании разницы не было (8 из 8 сцен). **Вкл.** — для фильмов с шёпотом и криками, по желанию. **Стандарт — выкл.** |
 
 ### C1 `dub.interjections` + `crowd.enabled` — header `Выкрики`
 
@@ -250,7 +313,17 @@ Numbers typed through "Other" are saved as given (`mix.voice_gain_db`, `mix.rest
 
 ---
 
-## What only the UI has (for the «Ещё улучшения» step)
+## Только в интерфейсе и само собой (for the «Ещё улучшения» step)
+
+Things that need no question but are worth one sentence when relevant:
+
+- **Карточки стиля героев** — файл `<сезон>.styles.json` рядом с глоссарием сезона или `character_styles.json` в
+  папке серии: манера речи героя, «ты» или «вы» с кем, любимые словечки. Перевод учитывает их; после правки карточки
+  серия переводится заново с учётом обновлённого стиля.
+- **Быстрая переозвучка после правок** — правки в `corrections.json` (вкладка «Проверка и правка реплик») при новом
+  запуске переозвучивают только изменённые реплики: проверка речи помнит уже проверенные дубли, переименование
+  говорящего не зовёт языковую модель, смена пола запускает только исправление рода. С кэшем вокала (B4b) сведение —
+  секунды.
 
 | Tab | What it gives the dub |
 |---|---|

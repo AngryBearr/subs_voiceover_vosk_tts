@@ -40,6 +40,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
     monkeypatch.setattr(run_setup, "LAST_JOB", tmp_path / "out" / "ui_last_job.json")
     monkeypatch.setattr(run_setup, "stt_run_processes", lambda: [])
     monkeypatch.setattr(run_setup, "video_minutes", lambda path: 40.0)
+    monkeypatch.setattr(run_setup, "_env_info", lambda results: {})
     return {"source": source, "results": results, "tmp": tmp_path}
 
 
@@ -95,6 +96,126 @@ def test_source_global_vs_standard(world: dict[str, Path], tmp_path: Path) -> No
     assert rows["mix.duck_db"]["source"] == "global" and rows["mix.duck_db"]["season"] is None
     assert rows["mix.rest_duck_db"]["source"] == "standard"
     assert rows["voiceover.engines.vosk.voices.female"]["choices"] is None
+
+
+@pytest.mark.parametrize("forced", [None, "movie", "anime", "none", "unknown"])
+def test_show_profile_selection(world: dict[str, Path], monkeypatch: pytest.MonkeyPatch, forced: str | None) -> None:
+    config = season_settings.global_config()
+    config["shows"] = {
+        "season 01": {"label": "Movie", "auto_match": False, "settings": {"mix": {"block_minutes": 15}}},
+        "movie": {"auto_match": False, "settings": {"season_voices": {"enabled": False}}},
+        "anime": {"label": "Anime", "settings": {"acoustic": {"audio_tagger": True}}},
+    }
+    monkeypatch.setattr(season_settings, "global_config", lambda: config)
+    extra = ["--show", forced] if forced else []
+    code, out = _run("show", *extra)
+    if forced == "unknown":
+        assert code == 2 and out["error"] == "bad_show" and out["shows"] == list(config["shows"])
+        return
+    assert code == 0 and out["season"]["show"] == (forced if forced not in (None, "none") else None)
+    assert out["shows"] == [
+        {"name": "season 01", "label": "Movie", "auto_match": False, "settings": {"mix.block_minutes": 15}},
+        {"name": "movie", "label": "movie", "auto_match": False, "settings": {"season_voices.enabled": False}},
+        {"name": "anime", "label": "Anime", "auto_match": True, "settings": {"acoustic.audio_tagger": True}},
+    ]
+    expected = {"movie": {"season_voices.enabled": False}, "anime": {"acoustic.audio_tagger": True}}
+    assert out["season"]["show_settings"] == expected.get(forced, {})
+
+
+@pytest.mark.parametrize("forced", [None, "movie", "anime", "none", "unknown"])
+def test_launch_profile_forwarding(world: dict[str, Path], monkeypatch: pytest.MonkeyPatch, forced: str | None) -> None:
+    config = season_settings.global_config()
+    config["shows"]["season 01"] = {"settings": {}}
+    monkeypatch.setattr(season_settings, "global_config", lambda: config)
+    started: list[list[str]] = []
+
+    def start(cmd: list[str], log_path: Path, unit: str) -> dict[str, Any]:
+        started.append(cmd)
+        return {"pid": 4242, "detached": "systemd", "warnings": []}
+
+    monkeypatch.setattr(run_setup, "start_process", start)
+    code, out = _run("launch", *(["--show", forced] if forced else []))
+    if forced == "unknown":
+        assert code == 2 and out["error"] == "bad_show" and out["shows"] == list(config["shows"])
+        assert not started and not (world["results"] / ".ui").exists()
+        return
+    assert code == 0 and out["show"] == (None if forced == "none" else forced or "season 01")
+    assert out["show_forced"] == forced
+    assert started == [out["command"]]
+    extra = json.loads(run_setup.LAST_JOB.read_text(encoding="utf-8"))["extra"]
+    assert extra == (["--show", forced] if forced else [])
+    if forced:
+        assert out["command"][-2:] == ["--show", forced]
+    else:
+        assert "--show" not in out["command"]
+
+
+def test_new_settings_defaults_and_null_choice(world: dict[str, Path]) -> None:
+    expected = {"acoustic.enabled": True, "acoustic.audio_tagger": False, "speaker_refine.regroup_turns": False,
+                "translate.tts_profile": None, "mix.match_dynamics": False, "mix.keep_separation_cache": False}
+    config = settings.read_json(settings.DEFAULTS)
+    for key, default in expected.items():
+        setting = run_setup.BY_KEY[key]
+        assert settings.FALLBACKS[setting.path] is default
+        assert settings.get(config, setting.path) is default
+        assert settings.get({}, setting.path) is default
+    setting = run_setup.BY_KEY["translate.tts_profile"]
+    label = "Фиксированная скорость (14 симв/с, стандарт)"
+    assert settings.to_form(setting, None) == label
+    assert settings.from_form(setting, label) is None
+    run_setup._check_value(setting, "translate.tts_profile", None)
+    assert _run("save", "--scope", "season", "translate.tts_profile=auto")[0] == 0
+    assert season_settings.read_own(world["results"])["translate"]["tts_profile"] == "auto"
+    assert _run("save", "--scope", "season", "translate.tts_profile=null")[0] == 0
+    assert settings.get(season_settings.effective(config, world["results"]), setting.path) is None
+    assert _run("save", "--scope", "season", "translate.tts_profile=bad")[1]["error"] == "bad_value"
+    assert run_setup.BY_KEY["voiceover.stress_check"].label == "Проверять ударения (голосование языковых моделей)"
+
+
+@pytest.mark.parametrize("reply", [
+    '["GPU, name", 8589934715, 1293942907]', "", "not json", "{}",
+    FileNotFoundError(), subprocess.CalledProcessError(1, "torch"), subprocess.TimeoutExpired("torch", 15),
+])
+def test_env_info_torch_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: str | Exception) -> None:
+    monkeypatch.setattr(run_setup, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(run_setup, "dotenv", lambda: {})
+    python = tmp_path / "xvoice_env" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("")
+    calls: list[list[str]] = []
+
+    def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[0] == "nvidia-smi":
+            raise FileNotFoundError
+        assert cmd[:2] == [sys.executable, "-c"]
+        assert all(part in cmd[2] for part in (
+            "torch.cuda.is_available()", "torch.cuda.get_device_name(0)", "torch.cuda.mem_get_info(0)"))
+        assert kwargs == {"capture_output": True, "text": True, "timeout": 15, "check": True}
+        if isinstance(reply, Exception):
+            raise reply
+        return subprocess.CompletedProcess(cmd, 0, stdout=reply)
+
+    monkeypatch.setattr(run_setup.subprocess, "run", run)
+    out = run_setup._env_info(tmp_path)
+    assert len(calls) == 2 and out["xvoice_env"] is True
+    assert out["gpu"] == ({"name": "GPU, name", "memory_total_mib": 8192, "memory_free_mib": 1234}
+                          if isinstance(reply, str) and reply.startswith("[") else None)
+
+
+def test_env_info_prefers_nvidia_smi_and_checks_xvoice_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run_setup, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(run_setup, "dotenv", lambda: {})
+    (tmp_path / "xvoice_env" / "bin" / "python").mkdir(parents=True)
+
+    def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert cmd[0] == "nvidia-smi"
+        return subprocess.CompletedProcess(cmd, 0, stdout="GPU, 8192, 1234\n")
+
+    monkeypatch.setattr(run_setup.subprocess, "run", run)
+    out = run_setup._env_info(tmp_path)
+    assert out["gpu"] == {"name": "GPU", "memory_total_mib": 8192, "memory_free_mib": 1234}
+    assert out["xvoice_env"] is False
 
 
 def test_save_global_writes_only_differences(world: dict[str, Path], tmp_path: Path) -> None:
