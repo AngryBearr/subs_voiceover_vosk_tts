@@ -37,8 +37,10 @@ applied by ``stt.dub``; ``stt.run`` redoes the dubbing script and the voice-over
 from __future__ import annotations
 
 import argparse
+import hashlib
 import logging
 import math
+import re
 import sys
 from pathlib import Path
 from collections.abc import Collection, Mapping, Sequence
@@ -70,13 +72,15 @@ def _clock(seconds: float) -> str:
 
 def suspects(records: list[dict[str, Any]], speakers: list[dict[str, Any]], audio: np.ndarray, rate: int,
              gender_of: Any, embed: Any, skip: set[int] = frozenset(), offset: float = 0.0,
-             voices: np.ndarray | None = None, fixed_gender: set[str] = frozenset()) -> list[dict[str, Any]]:
+             voices: np.ndarray | None = None, fixed_gender: set[str] = frozenset(),
+             line_prints: Mapping[tuple[int, int], np.ndarray] | None = None) -> list[dict[str, Any]]:
     """Suspicious voiced lines; ``gender_of(audio) -> (p_female, p_male)``, ``embed(audio, rate) -> unit vector``.
 
     ``offset``: media time of the first sample of ``audio`` (a test piece starts mid-episode);
     ``voices``: the audio's separated voices (same rate and length), heard by the gender model;
     ``fixed_gender``: line numbers (as in ``corrections.json``) a person already gave a gender: their
-    ``gender_by_voice`` is not listed again."""
+    ``gender_by_voice`` is not listed again; ``line_prints``: prints already made, by ``(start, end)`` of the line in
+    ms (``stt.line_prints``), used instead of ``embed``."""
     from stt.voice_bank import _unit
 
     cards = {s["id"]: s for s in speakers}
@@ -95,8 +99,9 @@ def suspects(records: list[dict[str, Any]], speakers: list[dict[str, Any]], audi
         entry: dict[str, Any] = {}
         own = r.get("speaker")
         sims: dict[str, float] = {}
-        if end - start >= MIN_VOICE_S and own in prints and len(prints) > 1:
-            vector = embed(segment, rate)
+        if _wants_print(r, own, prints):
+            saved = line_prints.get((int(r["start"]), int(r["end"]))) if line_prints is not None else None
+            vector = saved if saved is not None else embed(segment, rate)
             sims = {sid: float(vector @ p) for sid, p in prints.items()}
         if end - start >= MIN_GENDER_S and voice in ("male", "female") and sims.get(own, 0.0) < OWN_VOICE_OK:
             p_female, p_male = gender_of(voice_only[: int(MAX_GENDER_S * rate)])
@@ -122,13 +127,69 @@ def suspects(records: list[dict[str, Any]], speakers: list[dict[str, Any]], audi
         if entry:
             card = cards.get(own, {})
             out.append({
-                "line": r["index"], "time": _clock(start), "end_time": _clock(end),
+                "line": r["index"], "cue_key": stable_cue_key(r), "time": _clock(start), "end_time": _clock(end),
                 "speaker": r.get("speaker_name") or card.get("name") or own, "speaker_id": own,
                 "voice": voice, **entry, "overlap": bool(r.get("overlap")),
                 "both_signals": "heard" in entry and "sounds_like" in entry,
                 "text_en": " ".join(r.get("text_en") or []), "text_ru": " ".join(r["text"]),
             })
     return out
+
+
+def _wants_print(r: Mapping[str, Any], own: Any, prints: Collection[str]) -> bool:
+    """Whether ``suspects`` compares line ``r`` with the speakers' prints."""
+    return (r["end"] - r["start"]) / 1000 >= MIN_VOICE_S and own in prints and len(prints) > 1
+
+
+def _segment(audio: np.ndarray, rate: int, r: Mapping[str, Any], offset: float) -> np.ndarray:
+    """The audio of line ``r`` (``offset``: media time of the first sample, s)."""
+    return audio[max(0, int((r["start"] / 1000 - offset) * rate)):max(0, int((r["end"] / 1000 - offset) * rate))]
+
+
+def _checkpoint_sha256() -> str:
+    """Identity of the voice-print weights ``SegmentEmbedder`` runs: the print space's name plus the content hash of
+    the fine-tuned checkpoint (``STT_SPEAKER_CHECKPOINT``) when one is set, so new weights at the same path are not
+    mistaken for the old ones."""
+    from stt.refine_speakers import runtime_checkpoint
+    from stt.voice_bank import embedding_model_name
+
+    name = embedding_model_name()
+    path = runtime_checkpoint()
+    if path is None:
+        return name
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return f"{name}:{digest.hexdigest()}"
+
+
+def cached_line_prints(folder: Path, records: list[dict[str, Any]], speakers: list[dict[str, Any]],
+                       audio: np.ndarray, rate: int, embedder: Any, skip: Collection[int] = frozenset(),
+                       offset: float = 0.0) -> dict[tuple[int, int], np.ndarray]:
+    """Prints of the lines ``suspects`` compares with the speakers, by ``(start, end)`` ms, kept in
+    ``line_prints.review.segment.npz`` (``stt.line_prints``): a rerun or renumbered lines are not embedded again.
+    ``embedder()`` returns the ``embed(audio, rate)`` function; it is called only when a line is missing."""
+    from stt.line_prints import LinePrintCache
+
+    prints = {s["id"] for s in speakers if s.get("embedding")}
+    spans: list[tuple[int, int]] = []
+    for r in records:
+        if r["index"] in skip or not " ".join(r.get("text") or []).strip():
+            continue
+        if _wants_print(r, r.get("speaker"), prints) and len(_segment(audio, rate, r, offset)) >= rate // 10:
+            spans.append((int(r["start"]), int(r["end"])))
+    if not spans:
+        return {}
+    cache = LinePrintCache.open(folder, "review.segment", audio_path=folder / "audio.wav", offset_ms=offset * 1000.0,
+                                model_sha256=_checkpoint_sha256())
+
+    def compute(missing: list[tuple[int, int]]) -> np.ndarray:
+        embed = embedder()
+        return np.stack([np.asarray(embed(_segment(audio, rate, {"start": s, "end": e}, offset), rate),
+                                    dtype=np.float32).reshape(-1) for s, e in missing])
+
+    return cache.get_or_compute(spans, compute)
 
 
 def _ru_number(value: float) -> str:
@@ -139,7 +200,7 @@ def _base_entry(r: dict[str, Any], cards: dict[str, dict[str, Any]]) -> dict[str
     """A ``review.json`` entry of line ``r`` with no signal yet (the fields every entry has)."""
     own = r.get("speaker")
     card = cards.get(own, {})
-    return {"line": r["index"], "time": _clock(r["start"] / 1000), "end_time": _clock(r["end"] / 1000),
+    return {"line": r["index"], "cue_key": stable_cue_key(r), "time": _clock(r["start"] / 1000), "end_time": _clock(r["end"] / 1000),
             "speaker": r.get("speaker_name") or card.get("name") or own, "speaker_id": own, "voice": r.get("gender"),
             "overlap": bool(r.get("overlap")), "both_signals": False,
             "text_en": " ".join(r.get("text_en") or []), "text_ru": " ".join(r.get("text") or [])}
@@ -346,6 +407,26 @@ def separated_voices(audio: np.ndarray, rate: int, device: str = "cuda") -> np.n
     return soxr.resample(vocals, separator.rate, rate)[: len(audio)].astype(np.float32)
 
 
+def load_cached_separated_voices(folder: Path, rate: int, n_samples: int, *,
+                                 offset_s: float = 0.0) -> np.ndarray | None:
+    """The episode's separated voices cached in ``<folder>/separation`` (by the mix or an earlier review) as mono
+    float32 at ``rate``, ``n_samples`` long; None when there is none made for this audio. ``offset_s``: media time of
+    the audio's first sample. One reader for every stage: ``stt.mix.load_cached_vocals_mono``."""
+    from stt.mix import load_cached_vocals_mono
+
+    return load_cached_vocals_mono(Path(folder) / "separation", rate, n_samples, expected_start_s=offset_s,
+                                   audio_path=Path(folder) / "audio.wav")
+
+
+def save_separated_voices(folder: Path, voices: np.ndarray, rate: int, *, offset_s: float = 0.0) -> None:
+    """Keep ``voices`` (separated here because the cache was missing or rejected) in ``<folder>/separation``, replacing
+    a stale copy: ``stt.mix.write_vocals_16k`` with ``force=True``."""
+    from stt.mix import write_vocals_16k
+
+    write_vocals_16k(Path(folder) / "separation", voices, rate, start_s=offset_s,
+                     audio_path=Path(folder) / "audio.wav", force=True)
+
+
 def review(folder: Path, device: str = "cuda") -> list[dict[str, Any]]:
     import soundfile as sf
 
@@ -358,7 +439,13 @@ def review(folder: Path, device: str = "cuda") -> list[dict[str, Any]]:
     audio, rate = sf.read(str(folder / "audio.wav"), dtype="float32")
     source = folder / "source.json"
     offset = float(load_json(source).get("start") or 0.0) if source.exists() else 0.0
-    voices = separated_voices(audio, rate, device)
+    voices = load_cached_separated_voices(folder, rate, len(audio), offset_s=offset)
+    if voices is None:
+        voices = separated_voices(audio, rate, device)
+        try:
+            save_separated_voices(folder, voices, rate, offset_s=offset)
+        except Exception as exc:  # a full disk must not lose the review
+            log.warning("review: separated voices not cached (%s)", exc)
     estimator = AgeGenderEstimator(device)
     estimator.load()
 
@@ -367,9 +454,21 @@ def review(folder: Path, device: str = "cuda") -> list[dict[str, Any]]:
         return float(probs[0]), float(probs[1])
 
     corrections = folder / "corrections.json"
-    fixed_gender = {k for k, v in load_json(corrections).items() if "gender" in v} if corrections.exists() else set()
-    items = suspects(records, speakers, audio, rate, gender_of, SegmentEmbedder(device), skip, offset, voices,
-                     fixed_gender)
+    fixed_gender: set[str] = set()
+    if corrections.exists():
+        fixes = load_json(corrections)
+        fixed_gender = {str(r["index"]) for _, fix, r in resolve_corrections(records, fixes)
+                        if r is not None and "gender" in fix}
+    embedder: list[Any] = []  # loaded only when a line's print is not cached
+
+    def get_embed() -> Any:
+        if not embedder:
+            embedder.append(SegmentEmbedder(device))
+        return embedder[0]
+
+    line_prints = cached_line_prints(folder, records, speakers, audio, rate, get_embed, skip, offset)
+    items = suspects(records, speakers, audio, rate, gender_of, lambda seg, sr: get_embed()(seg, sr), skip, offset,
+                     voices, fixed_gender, line_prints=line_prints)
     english = folder / "subs.en.json"  # what stt.line_gender numbered its hints by; the same lines as the Russian
     current = load_json(english) if english.exists() else records
     items = merge_review_hints(items, review_hints(records, speakers,
@@ -382,23 +481,152 @@ def review(folder: Path, device: str = "cuda") -> list[dict[str, Any]]:
     return items
 
 
+ANCHOR_IOU = 0.5  # a line still is the corrected one when its time overlaps the anchor this much
+_TIME_KEY = re.compile(r"^t:(-?\d+)-(-?\d+)$")
+
+
+def stable_cue_key(record: Mapping[str, Any]) -> str:
+    """A ``corrections.json`` key that survives renumbering: the line's time, ``"t:<start>-<end>"`` (ms)."""
+    return f"t:{int(record['start'])}-{int(record['end'])}"
+
+
+def _text_sha1(record: Mapping[str, Any]) -> str:
+    text = " ".join(str(t) for t in (record.get("text_en") or record.get("text") or [])).strip().lower()
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:10]
+
+
+def make_correction_anchor(record: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``"_anchor"`` of a fix: the line's time and a hash of its English text, which find the line again when the
+    lines are renumbered."""
+    return {"start_ms": int(record["start"]), "end_ms": int(record["end"]), "text_en_sha1": _text_sha1(record)}
+
+
+def _iou(a_start: float, a_end: float, b_start: float, b_end: float) -> float:
+    inter = min(a_end, b_end) - max(a_start, b_start)
+    union = max(a_end, b_end) - min(a_start, b_start)
+    return inter / union if inter > 0 and union > 0 else 0.0
+
+
+def _find_by_time(records: Sequence[dict[str, Any]], start: int, end: int,
+                  sha1: str | None = None) -> dict[str, Any] | None:
+    """The line at exactly ``start``-``end``, else the one overlapping it most (IoU >= ``ANCHOR_IOU``), a line with
+    the same text hash (``sha1``) first."""
+    exact = [r for r in records if int(r["start"]) == start and int(r["end"]) == end]
+    if exact:
+        return next((r for r in exact if sha1 and _text_sha1(r) == sha1), exact[0])
+    best: tuple[bool, float] | None = None
+    found = None
+    for r in records:
+        iou = _iou(start, end, int(r["start"]), int(r["end"]))
+        if iou < ANCHOR_IOU:
+            continue
+        rank = (bool(sha1) and _text_sha1(r) == sha1, iou)
+        if best is None or rank > best:
+            best, found = rank, r
+    return found
+
+
+def _anchor_of(fix: Mapping[str, Any]) -> tuple[int, int, str | None] | None:
+    anchor = fix.get("_anchor")
+    if not isinstance(anchor, Mapping):
+        return None
+    try:
+        start, end = int(anchor["start_ms"]), int(anchor["end_ms"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    sha1 = anchor.get("text_en_sha1")
+    return start, end, str(sha1) if sha1 else None
+
+
+def _fits_anchor(record: Mapping[str, Any], anchor: tuple[int, int, str | None]) -> bool:
+    """Whether ``record`` still is the anchored line: its time must overlap the anchor (IoU >= ``ANCHOR_IOU``). The
+    text hash only breaks ties between overlapping lines (``_find_by_time``): the same short text ("Yeah.") elsewhere
+    in the episode is another line."""
+    start, end, _sha1 = anchor
+    return _iou(start, end, int(record["start"]), int(record["end"])) >= ANCHOR_IOU
+
+
+def correction_sort_key(key: str) -> tuple[int, int, str]:
+    """Order of ``corrections.json`` keys: line numbers by number, then line times (``"t:<start>-<end>"``) by start,
+    then anything else; never fails on an odd key."""
+    text = str(key).strip()
+    try:
+        return 0, int(text), text
+    except ValueError:
+        pass
+    match = _TIME_KEY.match(text)
+    if match:
+        return 1, int(match.group(1)), text
+    return 2, 0, text
+
+
+def resolve_corrections(records: Sequence[dict[str, Any]], corrections: Mapping[str, Mapping[str, Any]],
+                        ) -> list[tuple[str, Mapping[str, Any], dict[str, Any] | None]]:
+    """``(key, fix, line or None)`` of each correction. A ``"t:<start>-<end>"`` key finds its line by time (exact,
+    else the best overlap, the ``_anchor`` text hash first); a number is the line's number, as before, unless the fix
+    has an ``_anchor`` the line of that number no longer fits (the lines were renumbered): then the anchor finds it.
+
+    An entry that is not an object, or a key that is neither (``"abc"``, ``"t:1.5-2"``), is logged and left out (a bad
+    hand edit must not stop the dubbing); two keys on one line are logged (both are returned, the later one wins)."""
+    by_index = {r["index"]: r for r in records}
+    out: list[tuple[str, Mapping[str, Any], dict[str, Any] | None]] = []
+    targeted: dict[int, str] = {}
+    for key, fix in corrections.items():
+        if not isinstance(fix, Mapping):
+            log.warning("corrections: entry %s is not an object (%r); skipped", key, fix)
+            continue
+        anchor = _anchor_of(fix)
+        text = str(key).strip()
+        match = _TIME_KEY.match(text)
+        record: dict[str, Any] | None
+        if match:
+            record = _find_by_time(records, int(match.group(1)), int(match.group(2)), anchor[2] if anchor else None)
+            if record is None:
+                log.warning("corrections: no line at %s", key)
+        else:
+            try:
+                index = int(text)
+            except ValueError:
+                log.warning("corrections: key %r is neither a line number nor t:<start>-<end> (ms); skipped", key)
+                continue
+            record = by_index.get(index)
+            if anchor is not None and (record is None or not _fits_anchor(record, anchor)):
+                moved = _find_by_time(records, anchor[0], anchor[1], anchor[2])
+                if moved is not None:
+                    log.info("corrections: line %s is now line %s (found by its time %d-%d ms)", key,
+                             moved["index"], anchor[0], anchor[1])
+                else:
+                    log.warning("corrections: line %s no longer is the line it was made for (%d-%d ms) and that line "
+                                "is gone; skipped", key, anchor[0], anchor[1])
+                record = moved
+            elif record is None:
+                log.warning("corrections: no line %s", key)
+        if record is not None:
+            first = targeted.setdefault(int(record["index"]), str(key))
+            if first != str(key):
+                log.warning("corrections: multiple keys target line %d (%s, %s)", int(record["index"]), first, key)
+        out.append((str(key), fix, record))
+    return out
+
+
 def apply_corrections(records: list[dict[str, Any]], corrections: dict[str, dict[str, Any]],
                       speakers: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], set[int]]:
     """Apply ``corrections.json`` to translated lines: (corrected records, line numbers to skip). Lines given a new
-    time (``start`` / ``end`` in ms) are put in order of their start."""
+    time (``start`` / ``end`` in ms) are put in order of their start.
+
+    Keys are line numbers (``"42"``) or line times (``"t:<start>-<end>"``, ``stable_cue_key``); a fix may carry an
+    ``"_anchor"`` (``make_correction_anchor``) that finds its line after the lines were renumbered
+    (``resolve_corrections``). Lines are found before any fix is applied, so a retimed line does not move another
+    fix's target."""
     from stt.voice_bank import same_person
 
-    by_index = {r["index"]: r for r in records}
     skip: set[int] = set()
     moved = False
-    for key, fix in corrections.items():
-        index = int(key)
-        record = by_index.get(index)
+    for key, fix, record in resolve_corrections(records, corrections):
         if record is None:
-            log.warning("corrections: no line %s", key)
             continue
         if fix.get("skip"):
-            skip.add(index)
+            skip.add(record["index"])
         if "speaker" in fix:
             wanted = str(fix["speaker"])
             card = next((s for s in speakers if wanted in (s["id"], s.get("label_ru"))

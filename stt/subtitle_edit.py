@@ -330,6 +330,7 @@ def changes(folder: Path, edited: list[Edited]) -> tuple[list[Change], list[str]
     speakers = load_json(folder / "speakers.json")
     path = folder / "corrections.json"
     existing = load_json(path) if path.exists() else {}
+    fixes = fixes_by_line(list(original.values()), existing)
     policy = _policy()
     pairs, unmatched = match(lines, edited)
     warnings = [f"{_srt_time(e.start)[:8]} «{e.text[:40]}»: нет такой реплики в серии (новые реплики не добавляются)"
@@ -337,7 +338,7 @@ def changes(folder: Path, edited: list[Edited]) -> tuple[list[Change], list[str]
     out: list[Change] = []
     for line, item in pairs:
         base = original[line.index]
-        fix = dict(existing.get(str(line.index), {}))
+        fix = dict(fixes.get(line.index, {}))
         what: list[str] = []
         skip = item.skip or not item.text or (line.skip and not item.marks_skip)
         if skip != line.skip:
@@ -409,16 +410,56 @@ def _moved_window(line: Line, start: int, end: int) -> int:
     return (end - start) + max(0, line.window_ms - (line.end - line.start))
 
 
+def keys_by_line(records: list[dict[str, Any]], corrections: dict[str, Any]) -> dict[int, list[str]]:
+    """The ``corrections.json`` keys of each line of ``records`` (subs.ru.json), as ``stt.review`` resolves them: a
+    line number, a ``"t:<start>-<end>"`` time or a fix whose ``"_anchor"`` moved to another line."""
+    from stt.review import resolve_corrections
+
+    out: dict[int, list[str]] = {}
+    for key, _fix, record in resolve_corrections(records, corrections):
+        if record is not None:
+            out.setdefault(int(record["index"]), []).append(key)
+    return out
+
+
+def fixes_by_line(records: list[dict[str, Any]], corrections: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    """The correction of each line of ``records``: the fixes of all its keys merged in file order (the later wins,
+    as ``apply_corrections`` applies them)."""
+    out: dict[int, dict[str, Any]] = {}
+    for index, keys in keys_by_line(records, corrections).items():
+        merged: dict[str, Any] = {}
+        for key in keys:
+            merged.update(corrections[key])
+        out[index] = merged
+    return out
+
+
+def _real_fix(fix: dict[str, Any]) -> bool:
+    """Whether ``fix`` changes anything (an ``"_anchor"`` alone does not)."""
+    return any(key != "_anchor" for key in fix)
+
+
+def save_corrections(path: Path, corrections: dict[str, Any]) -> None:
+    """``corrections.json`` with its keys in order (``stt.review.correction_sort_key``: any key kind is fine)."""
+    from stt.review import correction_sort_key
+
+    save_json(path, dict(sorted(corrections.items(), key=lambda kv: correction_sort_key(kv[0]))))
+
+
 def apply(folder: Path, found: list[Change]) -> dict[str, Any]:
-    """Write the changes into corrections.json (a line back to its original loses its correction)."""
+    """Write the changes into corrections.json (a line back to its original loses its correction). A line already
+    corrected under another key (``"t:<start>-<end>"``, a moved ``"_anchor"``) keeps that one key."""
     path = folder / "corrections.json"
     corrections = load_json(path) if path.exists() else {}
+    keys = keys_by_line(load_json(folder / "subs.ru.json"), corrections) if corrections else {}
     for change in found:
-        if change.fix:
-            corrections[str(change.index)] = change.fix
-        else:
-            corrections.pop(str(change.index), None)
-    save_json(path, dict(sorted(corrections.items(), key=lambda kv: int(kv[0]))))
+        old = keys.get(change.index, [])
+        for key in old:
+            corrections.pop(key, None)
+        corrections.pop(str(change.index), None)
+        if change.fix and _real_fix(change.fix):
+            corrections[old[0] if len(old) == 1 else str(change.index)] = change.fix
+    save_corrections(path, corrections)
     return corrections
 
 
@@ -441,11 +482,14 @@ def set_line(folder: Path, index: int, *, text: str | None = None, speaker: str 
 
 
 def reset_line(folder: Path, index: int) -> None:
+    """Drop every correction of line ``index`` (whatever key it is under)."""
     path = folder / "corrections.json"
     if path.exists():
         corrections = load_json(path)
+        for key in keys_by_line(load_json(folder / "subs.ru.json"), corrections).get(int(index), []):
+            corrections.pop(key, None)
         corrections.pop(str(index), None)
-        save_json(path, corrections)
+        save_corrections(path, corrections)
 
 
 def main(argv: list[str] | None = None) -> int:

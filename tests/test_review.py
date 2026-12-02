@@ -262,3 +262,210 @@ def test_review_is_redone_when_its_hint_files_are_newer(tmp_path: Path) -> None:
     touch("own_voice/report.json", 150)
     touch("subs.ru.json", 300)
     assert _review_is_stale(tmp_path)
+
+
+# --- cached separated voices -----------------------------------------------------------------------------------------
+
+
+def test_separated_voices_cache_is_the_mix_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import stt.mix
+    from stt.review import load_cached_separated_voices, save_separated_voices
+
+    calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+    cached = np.full(160, 0.25, dtype=np.float32)
+
+    def fake_load(*args: Any, **kwargs: Any) -> np.ndarray:
+        calls.append(("load", args, kwargs))
+        return cached
+
+    def fake_write(*args: Any, **kwargs: Any) -> bool:
+        calls.append(("write", args, kwargs))
+        return True
+
+    monkeypatch.setattr(stt.mix, "load_cached_vocals_mono", fake_load, raising=False)
+    monkeypatch.setattr(stt.mix, "write_vocals_16k", fake_write, raising=False)
+    assert load_cached_separated_voices(tmp_path, 16000, 160, offset_s=12.5) is cached
+    voices = np.zeros(80, dtype=np.float32)
+    save_separated_voices(tmp_path, voices, 8000, offset_s=12.5)
+    (_, load_args, load_kwargs), (_, write_args, write_kwargs) = calls
+    assert load_args == (tmp_path / "separation", 16000, 160)
+    assert load_kwargs == {"expected_start_s": 12.5, "audio_path": tmp_path / "audio.wav"}
+    assert write_args[0] == tmp_path / "separation" and write_args[1] is voices and write_args[2] == 8000
+    assert write_kwargs == {"start_s": 12.5, "audio_path": tmp_path / "audio.wav", "force": True}
+
+
+def test_line_print_cache_key_hashes_the_checkpoint_content(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt.review import _checkpoint_sha256
+
+    monkeypatch.delenv("STT_SPEAKER_CHECKPOINT", raising=False)
+    plain = _checkpoint_sha256()
+    checkpoint = tmp_path / "ft.pt"
+    checkpoint.write_bytes(b"weights v1")
+    monkeypatch.setenv("STT_SPEAKER_CHECKPOINT", str(checkpoint))
+    first = _checkpoint_sha256()
+    checkpoint.write_bytes(b"weights v2")  # new weights at the same path
+    second = _checkpoint_sha256()
+    assert len({plain, first, second}) == 3 and str(checkpoint) not in first
+
+
+# --- cached line prints ----------------------------------------------------------------------------------------------
+
+
+def test_cached_line_prints_are_reused_after_renumbering(tmp_path: Path) -> None:
+    from stt.review import cached_line_prints
+
+    rate = 100
+    audio = np.zeros(20 * rate, dtype=np.float32)
+    (tmp_path / "audio.wav").write_bytes(b"RIFF")
+    records = [_rec(1, 0, 1.5, "S01", "male"), _rec(2, 2, 4, "S01", "male"), _rec(3, 5, 5.5, "S01", "male")]
+    made: list[int] = []
+
+    def embedder() -> Any:
+        made.append(1)
+        return lambda segment, sr: np.array([1.0, 0.0, 0.0])
+
+    first = cached_line_prints(tmp_path, records, SPEAKERS, audio, rate, embedder)
+    assert set(first) == {(0, 1500), (2000, 4000)} and made == [1]  # line 3 is too short to compare
+    renumbered = [dict(r, index=r["index"] + 10) for r in records]
+    second = cached_line_prints(tmp_path, renumbered, SPEAKERS, audio, rate, embedder)
+    assert set(second) == set(first) and made == [1]  # no embedder loaded on the rerun
+    items = suspects(renumbered, SPEAKERS, audio, rate, lambda seg: (0.5, 0.5),
+                     lambda seg, sr: pytest.fail("embedded again"), line_prints=second)
+    assert items == []
+
+
+def test_review_entries_carry_a_stable_cue_key() -> None:
+    rate = 100
+    audio = np.zeros(10 * rate, dtype=np.float32)
+    items = suspects([_rec(2, 2, 4, "S01", "male")], SPEAKERS, audio, rate, lambda seg: (0.95, 0.05),
+                     lambda seg, sr: np.array([0.0, 0.0, 1.0]))
+    assert items[0]["cue_key"] == "t:2000-4000"
+
+
+# --- stable keys in corrections.json ---------------------------------------------------------------------------------
+
+
+def test_corrections_by_time_key() -> None:
+    from stt.review import stable_cue_key
+
+    records = [_rec(i, i, i + 1, "S01", "male") for i in range(1, 4)]
+    assert stable_cue_key(records[1]) == "t:2000-3000"
+    fixed, skip = apply_corrections(records, {"t:2000-3000": {"gender": "female"}, "t:3050-4050": {"skip": True},
+                                              "t:9000-9500": {"skip": True}}, SPEAKERS)
+    assert [r["gender"] for r in fixed] == ["male", "female", "male"]
+    assert skip == {3}  # 3050-4050 overlaps line 3 (3000-4000) best; 9000-9500 matches nothing
+
+
+def test_corrections_time_key_prefers_the_same_text() -> None:
+    from stt.review import make_correction_anchor
+
+    a = _rec(1, 1, 3, "S01", "male")
+    b = dict(_rec(2, 1.2, 3.2, "S01", "male"), text_en=["Other words"])
+    anchor = make_correction_anchor(b)
+    fixed, _ = apply_corrections([a, b], {"t:1100-3100": {"gender": "female", "_anchor": anchor}}, SPEAKERS)
+    assert [r["gender"] for r in fixed] == ["male", "female"]
+
+
+def test_numeric_key_with_anchor_follows_renumbered_line() -> None:
+    from stt.review import make_correction_anchor
+
+    old = [_rec(1, 1, 2, "S01", "male"), _rec(2, 5, 6, "S01", "male")]
+    corrections = {"2": {"gender": "female", "text": "Новый", "_anchor": make_correction_anchor(old[1])}}
+    # a new line was inserted before: the line that was 2 is now 3, and 2 is another line
+    renumbered = [_rec(1, 1, 2, "S01", "male"), dict(_rec(2, 3, 4, "S01", "male"), text_en=["Inserted"]),
+                  _rec(3, 5, 6, "S01", "male")]
+    fixed, skip = apply_corrections(renumbered, {"2": {**corrections["2"], "skip": True}}, SPEAKERS)
+    assert [r["gender"] for r in fixed] == ["male", "male", "female"]
+    assert fixed[2]["text"] == ["Новый"] and skip == {3}
+    # the line still in place: applied to it
+    same, _ = apply_corrections(old, corrections, SPEAKERS)
+    assert same[1]["gender"] == "female"
+    # the anchored line is gone: nothing is changed
+    gone, _ = apply_corrections([_rec(1, 1, 2, "S01", "male"), _rec(2, 8, 9, "S01", "male")],
+                                {"2": {"gender": "female", "_anchor": {"start_ms": 5000, "end_ms": 6000}}}, SPEAKERS)
+    assert [r["gender"] for r in gone] == ["male", "male"]
+
+
+def test_numeric_key_without_anchor_is_unchanged() -> None:
+    renumbered = [_rec(1, 1, 2, "S01", "male"), _rec(2, 3, 4, "S01", "male"), _rec(3, 5, 6, "S01", "male")]
+    fixed, skip = apply_corrections(renumbered, {"2": {"gender": "female", "skip": True}, "7": {"skip": True}},
+                                    SPEAKERS)
+    assert [r["gender"] for r in fixed] == ["male", "female", "male"] and skip == {2}
+
+
+def test_anchor_needs_an_overlap_in_time() -> None:
+    from stt.review import make_correction_anchor
+
+    old = [_rec(1, 1, 2, "S01", "male"), dict(_rec(2, 5, 6, "S01", "male"), text_en=["Yeah."])]
+    anchor = make_correction_anchor(old[1])
+    # renumbered; the anchored line is gone, but another "Yeah." 200 s later has the same text hash
+    now = [_rec(1, 1, 2, "S01", "male"), dict(_rec(2, 8, 9, "S01", "male"), text_en=["Hi"]),
+           dict(_rec(3, 205, 206, "S01", "male"), text_en=["Yeah."])]
+    fixed, skip = apply_corrections(now, {"2": {"gender": "female", "skip": True, "_anchor": anchor}}, SPEAKERS)
+    assert [r["gender"] for r in fixed] == ["male", "male", "male"] and skip == set()
+    fixed, _ = apply_corrections(now, {"t:5000-6000": {"gender": "female", "_anchor": anchor}}, SPEAKERS)
+    assert [r["gender"] for r in fixed] == ["male", "male", "male"]
+
+
+def test_bad_keys_and_entries_are_skipped_with_a_warning(caplog: pytest.LogCaptureFixture) -> None:
+    records = [_rec(1, 1, 2, "S01", "male"), _rec(2, 3, 4, "S01", "male")]
+    with caplog.at_level("WARNING", logger="stt.review"):
+        fixed, skip = apply_corrections(records, {"t:1.5-2": {"skip": True}, "abc": {"skip": True},
+                                                  "1": "female", "2": {"gender": "female"}}, SPEAKERS)
+    assert [r["gender"] for r in fixed] == ["male", "female"] and skip == set()
+    text = caplog.text
+    assert "'t:1.5-2'" in text and "'abc'" in text and "not an object" in text
+
+
+def test_two_keys_on_one_line_are_logged(caplog: pytest.LogCaptureFixture) -> None:
+    from stt.review import resolve_corrections
+
+    records = [_rec(5, 5, 6, "S01", "male")]
+    with caplog.at_level("WARNING", logger="stt.review"):
+        found = resolve_corrections(records, {"5": {"gender": "female"}, "t:5000-6000": {"skip": True}})
+    assert [r["index"] for _, _, r in found] == [5, 5]
+    assert "multiple keys target line 5 (5, t:5000-6000)" in caplog.text
+
+
+def test_correction_sort_key_orders_every_key_kind() -> None:
+    from stt.review import correction_sort_key
+
+    keys = ["t:5000-6000", "10", "abc", "2", "t:100-200", "t:1.5-2"]
+    assert sorted(keys, key=correction_sort_key) == ["2", "10", "t:100-200", "t:5000-6000", "abc", "t:1.5-2"]
+
+
+def _dub_episode(folder: Path, corrections: dict[str, Any]) -> None:
+    records = [dict(_rec(1, 1, 2, "S01", "male"), on_screen=True),
+               dict(_rec(2, 2, 4, "S01", "male"), on_screen=True),
+               dict(_rec(3, 5, 6, "S01", "male"), on_screen=True)]
+    (folder / "subs.ru.json").write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+    (folder / "speakers.json").write_text(json.dumps(SPEAKERS, ensure_ascii=False), encoding="utf-8")
+    (folder / "corrections.json").write_text(json.dumps(corrections, ensure_ascii=False), encoding="utf-8")
+
+
+@pytest.mark.parametrize("corrections", [
+    {"t:2000-4000": {"gender": "female"}},
+    # made when this line was number 7: its anchor finds it as line 2 now
+    {"7": {"gender": "female", "_anchor": {"start_ms": 2000, "end_ms": 4000}}},
+    # number 3 is now another line: the anchor moves the fix to line 2
+    {"3": {"gender": "female", "_anchor": {"start_ms": 2000, "end_ms": 4000}}},
+])
+def test_dub_main_takes_time_keys_and_anchors(tmp_path: Path, corrections: dict[str, Any]) -> None:
+    from stt import dub
+
+    _dub_episode(tmp_path, corrections)
+    dub.main([str(tmp_path), "--voices", "female=f_generic,male=m_generic", "--neutral-gender", "male",
+              "--on-screen-voice", "neutral", "--no-subtitle-check"])
+    out = json.loads((tmp_path / "dub.ru.json").read_text(encoding="utf-8"))
+    # on-screen lines take the neutral voice, except the corrected one (2), which keeps its corrected gender
+    assert {r["source_index"]: r["voice"] for r in out} == {1: "m_generic", 2: "f_generic", 3: "m_generic"}
+
+
+def test_dub_main_survives_a_bad_key(tmp_path: Path) -> None:
+    from stt import dub
+
+    _dub_episode(tmp_path, {"t:1.5-2": {"gender": "female"}, "2": {"gender": "female"}})
+    dub.main([str(tmp_path), "--voices", "female=f_generic,male=m_generic", "--neutral-gender", "male",
+              "--on-screen-voice", "neutral", "--no-subtitle-check"])
+    out = json.loads((tmp_path / "dub.ru.json").read_text(encoding="utf-8"))
+    assert {r["source_index"]: r["voice"] for r in out}[2] == "f_generic"

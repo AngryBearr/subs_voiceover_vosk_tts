@@ -389,31 +389,62 @@ def host_speakers(speakers: list[dict[str, Any]]) -> set[str]:
 
 
 def voice_p_female(cues: list[dict[str, Any]], audio: np.ndarray, offset_ms: float, estimator: Any,
-                   device: str) -> dict[int, float]:
+                   device: str, cache_folder: Path | None = None) -> dict[int, float]:
     """p(female) per cue: audeering (raw female share on adult voices, 6 s centre crop) averaged with the
-    voice-print classifier; child voices (``p_child >= 0.5``) abstain."""
+    voice-print classifier; child voices (``p_child >= 0.5``) abstain.
+
+    With ``cache_folder`` (the episode folder) the voice prints are kept in its ``line_prints.gender.<model>.npz``
+    (``stt.line_prints``) by line time, so a rerun or renumbered lines do not embed again; when every line is there
+    the voice-print model is not loaded at all."""
     from stt.audio import SAMPLE_RATE
-    from stt.refine_speakers import WespeakerTorch
 
     classifier, weights = gender_files()
     data = np.load(classifier)
+    weights_sha256 = ""
+    if "embedding_sha256" in data or cache_folder is not None:
+        weights_sha256 = hashlib.sha256(weights.read_bytes()).hexdigest()
     if "embedding_sha256" in data:
-        if str(data["embedding_sha256"]) != hashlib.sha256(weights.read_bytes()).hexdigest():
+        if str(data["embedding_sha256"]) != weights_sha256:
             raise ValueError(f"Gender classifier does not match its voice-print weights: {classifier}, {weights}")
     log.info("gender classifier loaded: path=%s sha256=%s", classifier,
              hashlib.sha256(classifier.read_bytes()).hexdigest())
     settings = {"max_s": float(data["max_s"]), "bucket_s": float(data["bucket_s"]), "min_s": float(data["min_s"])}
     clips: dict[int, np.ndarray] = {}
+    spans: dict[int, tuple[int, int]] = {}
     for cue in cues:
         begin, end = (cue["start"] - offset_ms) / 1000, (cue["end"] - offset_ms) / 1000
         piece = audio[max(0, int(begin * SAMPLE_RATE)):max(0, int(end * SAMPLE_RATE))]
         if len(piece) >= SAMPLE_RATE * OVERRIDE_MIN_MS // 1000:
             clips[cue["index"]] = piece.astype(np.float32)
+            spans[cue["index"]] = (int(cue["start"]), int(cue["end"]))
     if not clips:
         return {}
     ids = list(clips)
-    prints = voice_prints(WespeakerTorch(str(data["model"]), device).model.eval(), [clips[i] for i in ids],
-                          device=device, **settings)
+    model_name = str(data["model"])
+
+    def embed(part: list[int]) -> np.ndarray:
+        from stt.refine_speakers import WespeakerTorch
+
+        return voice_prints(WespeakerTorch(model_name, device).model.eval(), [clips[i] for i in part],
+                            device=device, **settings)
+
+    if cache_folder is None:
+        prints = embed(ids)
+    else:
+        from stt.line_prints import LinePrintCache
+
+        cache = LinePrintCache.open(Path(cache_folder), f"gender.{model_name}",
+                                    audio_path=Path(cache_folder) / "audio.wav", offset_ms=offset_ms,
+                                    model_sha256=weights_sha256, max_s=settings["max_s"], min_s=settings["min_s"],
+                                    bucket_s=settings["bucket_s"])
+        by_span: dict[tuple[int, int], int] = {}
+        for i in ids:
+            by_span.setdefault(spans[i], i)  # lines of the same time share one clip
+        known = cache.get_or_compute(list(by_span), lambda missing: embed([by_span[s] for s in missing]))
+        ids = [i for i in ids if spans[i] in known]
+        if not ids:
+            return {}
+        prints = np.stack([known[spans[i]] for i in ids])
     ours = 1.0 / (1.0 + np.exp(-(prints @ data["w"] + float(data["b"]))))
     n = int(settings["max_s"] * SAMPLE_RATE)
     out = {}
@@ -474,7 +505,7 @@ def main(argv: list[str] | None = None) -> int:
         estimator = AgeGenderEstimator(device=args.device)
         estimator.load()
         if threshold and own:
-            voice_p = voice_p_female(own, audio, offset_ms, estimator, args.device)
+            voice_p = voice_p_female(own, audio, offset_ms, estimator, args.device, cache_folder=args.folder)
         for cue in todo:
             begin, end = cue["start"] - offset_ms, min(cue["end"], cue["start"] + MAX_MS) - offset_ms
             piece = audio[max(0, int(begin / 1000 * SAMPLE_RATE)):max(0, int(end / 1000 * SAMPLE_RATE))]

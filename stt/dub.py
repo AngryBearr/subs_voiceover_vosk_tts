@@ -447,12 +447,15 @@ def main(argv: list[str] | None = None) -> None:
     skip: set[int] = set()
     corrected: set[int] = set()
     if (folder / "corrections.json").exists():
-        from stt.review import apply_corrections
+        from stt.review import apply_corrections, resolve_corrections
 
         corrections = load_json(folder / "corrections.json")
+        # the lines a person gave a speaker or gender, by their current number (a "t:<start>-<end>" key or a fix
+        # whose "_anchor" moved to another line included); found before the fixes retime anything
+        corrected = {int(r["index"]) for _, fix, r in resolve_corrections(records, corrections)
+                     if r is not None and ("speaker" in fix or "gender" in fix)}
         records, skip = apply_corrections(records, corrections, load_json(folder / "speakers.json"))
         log.info("corrections.json: %d lines corrected", len(corrections))
-        corrected = {int(k) for k, fix in corrections.items() if "speaker" in fix or "gender" in fix}
     if args.single_voice is not None:
         voices = {"female": args.single_voice, "male": args.single_voice, "unknown": args.single_voice}
     else:

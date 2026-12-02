@@ -474,3 +474,85 @@ def test_main_calibrate_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert line_gender.main([str(folder), "--device", "cpu", "--calibrate"]) == 0
     assert _load(folder / "line_gender.json")["voice_override"]["changed"] == 0
     assert _load(folder / "subs.en.json")[0]["gender"] == "female"
+
+
+# --- the voice prints come from stt.line_prints on a rerun -----------------------------------------------------------
+
+
+def test_voice_p_female_reuses_cached_prints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import stt.refine_speakers
+
+    folder = tmp_path / "ep"
+    folder.mkdir()
+    (folder / "audio.wav").write_bytes(b"RIFF....")
+    classifier, weights = tmp_path / "gender.npz", tmp_path / "avg_model.pt"
+    np.savez(classifier, model="resnet293-ft", w=np.array([1.0, 0.0]), b=0.0, max_s=6.0, bucket_s=0.25, min_s=0.5)
+    weights.write_bytes(b"weights")
+    monkeypatch.setattr(line_gender, "gender_files", lambda: (classifier, weights))
+    loads: list[str] = []
+    embedded: list[int] = []
+
+    class _Model:
+        def eval(self) -> "_Model":
+            return self
+
+    class _Torch:
+        def __init__(self, name: str, device: str) -> None:
+            loads.append(name)
+            self.model = _Model()
+
+    def fake_prints(model: Any, clips: list[np.ndarray], **kwargs: Any) -> np.ndarray:
+        embedded.append(len(clips))
+        return np.array([[4.0, 0.0] if clip.mean() > 0 else [-4.0, 0.0] for clip in clips], dtype=np.float32)
+
+    monkeypatch.setattr(stt.refine_speakers, "WespeakerTorch", _Torch)
+    monkeypatch.setattr(line_gender, "voice_prints", fake_prints)
+    audio = np.zeros(60 * 16000, dtype=np.float32)
+    audio[10 * 16000:12 * 16000] = 0.5  # cue 1 has a positive print
+    cues = [_cue(1, "S02", "female", end=11_500), _cue(2, "S02", "female")]
+    first = line_gender.voice_p_female(cues, audio, 0.0, _FakeEstimator(), "cpu", cache_folder=folder)
+    assert loads == ["resnet293-ft"] and embedded == [2]
+    assert (folder / "line_prints.gender.resnet293-ft.npz").exists()
+    # renumbered lines of the same times: every print from the cache, the model is not loaded
+    renumbered = [dict(cues[1], index=7), dict(cues[0], index=8)]
+    second = line_gender.voice_p_female(renumbered, audio, 0.0, _FakeEstimator(), "cpu", cache_folder=folder)
+    assert loads == ["resnet293-ft"] and embedded == [2]
+    assert second == {7: pytest.approx(first[2]), 8: pytest.approx(first[1])}
+    # without a cache folder it embeds as before
+    line_gender.voice_p_female(cues, audio, 0.0, _FakeEstimator(), "cpu")
+    assert len(loads) == 2
+    # another bucket length in the classifier: the cached prints were cropped otherwise, embedded again
+    np.savez(classifier, model="resnet293-ft", w=np.array([1.0, 0.0]), b=0.0, max_s=6.0, bucket_s=0.5, min_s=0.5)
+    line_gender.voice_p_female(cues, audio, 0.0, _FakeEstimator(), "cpu", cache_folder=folder)
+    assert embedded[-1] == 2
+
+
+def test_voice_p_female_passes_bucket_s_to_the_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import stt.line_prints
+    import stt.refine_speakers
+
+    folder = tmp_path / "ep"
+    folder.mkdir()
+    classifier, weights = tmp_path / "gender.npz", tmp_path / "avg_model.pt"
+    np.savez(classifier, model="resnet293-ft", w=np.array([1.0, 0.0]), b=0.0, max_s=6.0, bucket_s=0.75, min_s=0.5)
+    weights.write_bytes(b"weights")
+    monkeypatch.setattr(line_gender, "gender_files", lambda: (classifier, weights))
+    seen: dict[str, Any] = {}
+    real_open = stt.line_prints.LinePrintCache.open
+
+    def spy(folder_: Path, key: str, **kwargs: Any) -> Any:
+        seen.update(kwargs)
+        return real_open(folder_, key, **kwargs)
+
+    monkeypatch.setattr(stt.line_prints.LinePrintCache, "open", staticmethod(spy))
+
+    class _Torch:
+        def __init__(self, name: str, device: str) -> None:
+            self.model = type("M", (), {"eval": lambda self: self})()
+
+    monkeypatch.setattr(stt.refine_speakers, "WespeakerTorch", _Torch)
+    monkeypatch.setattr(line_gender, "voice_prints",
+                        lambda model, clips, **kw: np.ones((len(clips), 2), dtype=np.float32))
+    audio = np.zeros(60 * 16000, dtype=np.float32)
+    line_gender.voice_p_female([_cue(1, "S02", "female")], audio, 0.0, _FakeEstimator(), "cpu", cache_folder=folder)
+    assert seen["bucket_s"] == pytest.approx(0.75)

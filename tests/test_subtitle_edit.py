@@ -175,3 +175,42 @@ def test_set_line_with_time_and_validation(tmp_path: Path) -> None:
     for start, end in ((5000, 5000), (-1, 900), (6000, 5000)):
         with pytest.raises(ValueError, match="начало < конец"):
             se.set_line(folder, 2, start=start, end=end)
+
+
+def test_time_keyed_correction_is_edited_in_place_and_reset(tmp_path: Path) -> None:
+    folder = _episode(tmp_path)
+    (folder / "corrections.json").write_text(json.dumps({"t:4000-5000": {"gender": "female"},
+                                                         "3": {"skip": True}}), encoding="utf-8")
+    assert next(ln for ln in se.current_lines(folder) if ln.index == 2).gender == "female"
+    se.set_line(folder, 2, text="Я тут.")
+    saved = json.loads((folder / "corrections.json").read_text())
+    assert saved == {"3": {"skip": True}, "t:4000-5000": {"gender": "female", "text": "Я тут."}}
+    assert list(saved) == ["3", "t:4000-5000"]  # numbers first, then times
+    se.set_line(folder, 1, text="Всем привет.")  # saving another line next to a t: key does not fail
+    assert list(json.loads((folder / "corrections.json").read_text())) == ["1", "3", "t:4000-5000"]
+    se.reset_line(folder, 2)
+    assert json.loads((folder / "corrections.json").read_text()) == {"1": {"text": "Всем привет."},
+                                                                     "3": {"skip": True}}
+
+
+def test_two_keys_on_one_line_become_one(tmp_path: Path) -> None:
+    folder = _episode(tmp_path)
+    (folder / "corrections.json").write_text(json.dumps({"2": {"text": "Я тут."},
+                                                         "t:4000-5000": {"gender": "female"}}), encoding="utf-8")
+    se.set_line(folder, 2, skip=True)
+    assert json.loads((folder / "corrections.json").read_text()) == {
+        "2": {"text": "Я тут.", "gender": "female", "skip": True}}
+
+
+def test_moved_anchor_correction_shows_and_resets_on_its_line(tmp_path: Path) -> None:
+    folder = _episode(tmp_path)
+    # made when line 2 (4000-5000) was number 9
+    (folder / "corrections.json").write_text(json.dumps(
+        {"9": {"text": "Я тут.", "_anchor": {"start_ms": 4000, "end_ms": 5000}}, "abc": {"skip": True}}),
+        encoding="utf-8")
+    assert next(ln for ln in se.current_lines(folder) if ln.index == 2).text == "Я тут."
+    se.set_line(folder, 2, gender="female")
+    saved = json.loads((folder / "corrections.json").read_text())
+    assert saved["9"] == {"text": "Я тут.", "_anchor": {"start_ms": 4000, "end_ms": 5000}, "gender": "female"}
+    se.reset_line(folder, 2)
+    assert json.loads((folder / "corrections.json").read_text()) == {"abc": {"skip": True}}

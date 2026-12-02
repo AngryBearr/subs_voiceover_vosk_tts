@@ -38,6 +38,18 @@ def _corrections(folder: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
 
+def _fixes(folder: Path) -> dict[int, dict[str, Any]]:
+    """The correction of each line by its number, whatever key it is saved under (a line number, a
+    ``"t:<start>-<end>"`` time or a fix whose ``"_anchor"`` moved): ``stt.subtitle_edit.fixes_by_line``."""
+    from stt.subtitle_edit import fixes_by_line
+
+    corrections = _corrections(folder)
+    if not corrections:
+        return {}
+    records = json.loads((folder / "subs.ru.json").read_text(encoding="utf-8"))
+    return fixes_by_line(records, corrections)
+
+
 def review_note(item: dict[str, Any] | None) -> str:
     if not item:
         return ""
@@ -56,11 +68,11 @@ def edit_rows(out_root: str, episode: str | None, show: str = SHOW[0], query: st
     if not episode:
         return []
     folder = _episode(out_root, episode)
-    review, fixed, policy = _review(folder), _corrections(folder), _policy()
+    review, fixed, policy = _review(folder), _fixes(folder), _policy()
     rows = []
     for line in current_lines(folder):
         verdict = fit(line.text, line.window_ms, policy).verdict
-        fix = fixed.get(str(line.index))
+        fix = fixed.get(line.index)
         if (show == SHOW[1] and line.index not in review) or (show == SHOW[2] and not fix) \
                 or (show == SHOW[3] and verdict != "over"):
             continue
@@ -136,7 +148,7 @@ def line_form(out_root: str, episode: str, line: int) -> tuple[str, str, str | N
     choice = next((c for c in speaker_choices(out_root, episode) if c.split(":")[0] == current.speaker), None)
     note = review_note(_review(folder).get(current.index))
     hint = f"Подозрение: {note}." if note else ""
-    fix = _corrections(folder).get(str(current.index))
+    fix = _fixes(folder).get(current.index)
     if fix:
         hint += f" Уже исправлено: `{json.dumps(fix, ensure_ascii=False)}`."
     return (current.text, fit(current.text, current.window_ms).text, choice,

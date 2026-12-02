@@ -194,3 +194,28 @@ def test_a_paid_launch_resumes_through_the_subscription(tmp_path: Path, monkeypa
     free = tmp_path / "config_3.json"
     free.write_text(json.dumps({"llm": {"opencode": ["openai/*"]}}), encoding="utf-8")
     assert dub_app.back_to_subscription(free, "4") == (free, "")
+
+
+def test_edit_tab_shows_and_resets_a_time_keyed_correction(tmp_path: Path) -> None:
+    episode = tmp_path / "ep"
+    episode.mkdir()
+    (episode / "subs.ru.json").write_text(json.dumps([
+        {"index": 1, "start": 1000, "end": 2000, "text": ["Да."], "gender": "male", "speaker": "S01",
+         "speaker_name": "Джефф", "text_en": ["Yes."], "window_ms": 1000},
+        {"index": 2, "start": 3000, "end": 4000, "text": ["Нет."], "gender": "male", "speaker": "S01",
+         "speaker_name": "Джефф", "text_en": ["No."], "window_ms": 1000}], ensure_ascii=False))
+    (episode / "speakers.json").write_text(json.dumps([
+        {"id": "S01", "name": "Jeff Probst", "label_ru": "Джефф", "gender": "male", "cues": 2}], ensure_ascii=False))
+    (episode / "corrections.json").write_text(json.dumps({
+        "t:3000-4000": {"gender": "female"},
+        "8": {"text": "Ага.", "_anchor": {"start_ms": 1000, "end_ms": 2000}}}, ensure_ascii=False))
+    root = str(tmp_path)
+    rows = {r[0]: r[6] for r in dub_app.edit_rows(root, "ep", dub_app.SHOW[2])}
+    assert rows == {1: '{"text": "Ага.", "_anchor": {"start_ms": 1000, "end_ms": 2000}}',
+                    2: '{"gender": "female"}'}
+    assert "Уже исправлено" in dub_app.line_form(root, "ep", 2)[5]
+    dub_app.undo_line(root, "ep", 2)
+    assert json.loads((episode / "corrections.json").read_text()) == {
+        "8": {"text": "Ага.", "_anchor": {"start_ms": 1000, "end_ms": 2000}}}
+    dub_app.undo_line(root, "ep", 1)
+    assert json.loads((episode / "corrections.json").read_text()) == {}
