@@ -21,8 +21,10 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterable, Iterator
 from contextlib import nullcontext
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import soundfile as sf
@@ -94,20 +96,15 @@ def _dynamics_rms(audio: np.ndarray, length: int, hop: int, window: int) -> np.n
     return rms
 
 
-def match_voice_dynamics(voice: np.ndarray, reference: np.ndarray, sample_rate: int, *,
-                         min_gain_db: float = -4.0, max_gain_db: float = 3.0,
-                         strength: float = 0.6, smooth_s: float = 0.35,
-                         inplace: bool = False) -> np.ndarray:
-    """Gently match relative speech contrast, not absolute English/Russian recording levels.
+DynamicsCurve = tuple[np.ndarray, np.ndarray]  # (sample positions on the voice's timeline, gain in dB there)
 
-    Compare 150 ms RMS windows every 15 ms, with reference median over frames where both Russian
-    and original speech are above -45 dBFS (so a longer Russian tail does not pull the median down).
-    The bounded correction fades smoothly to zero when the reference drops 6..12 dB below its median
-    (protecting translated tails during English fade-outs/pauses). A forward/backward one-pole smoother
-    and sample interpolation avoid gain steps. Only the output and small frame curves span the track;
-    mono conversion, RMS scratch and gain application stay block-sized. A short reference ends in
-    silence. ``inplace`` reuses writable floating-point input, otherwise returns a float32 copy.
-    """
+
+def voice_dynamics_curve(voice: np.ndarray, reference: "Stem", sample_rate: int, *,
+                         min_gain_db: float = -4.0, max_gain_db: float = 3.0,
+                         strength: float = 0.6, smooth_s: float = 0.35) -> DynamicsCurve | None:
+    """The smoothed gain curve of ``match_voice_dynamics`` (frame positions in samples, gain in dB), or None when the
+    voice is left as it is. Small (one value per 15 ms): a long track can apply it block by block
+    (``apply_dynamics_curve``), the curve being the whole track's, not a block's."""
     if voice.ndim != 1 or reference.ndim not in (1, 2) or (
             reference.ndim == 2 and reference.shape[1] not in (1, 2)):
         raise ValueError("Expected mono voice and mono/stereo reference")
@@ -118,22 +115,21 @@ def match_voice_dynamics(voice: np.ndarray, reference: np.ndarray, sample_rate: 
     if not all(np.isfinite(v) for v in (min_gain_db, max_gain_db, strength, smooth_s)) or not (
             min_gain_db <= 0 <= max_gain_db and 0 <= strength <= 1 and smooth_s > 0):
         raise ValueError("Expected finite min_gain_db <= 0 <= max_gain_db, strength in [0, 1], smooth_s > 0")
-    out = voice if inplace and voice.flags.writeable else voice.astype(np.float32, copy=True)
     if not len(voice):
-        return out
+        return None
     hop = max(1, round(sample_rate * 0.015))
     window = max(1, round(sample_rate * 0.15))
     voice_db = 20 * np.log10(np.maximum(_dynamics_rms(voice, len(voice), hop, window), 1e-6))
     ref_db = 20 * np.log10(np.maximum(_dynamics_rms(reference, len(voice), hop, window), 1e-6))
     active = voice_db > -45.0
     if not active.any() or not strength:
-        return out
+        return None
     ref_active = active & (ref_db > -45.0)
     if not ref_active.any():
-        return out  # no usable reference speech; never attenuate Russian speech against silence
+        return None  # no usable reference speech; never attenuate Russian speech against silence
     voice_median, ref_median = float(np.median(voice_db[active])), float(np.median(ref_db[ref_active]))
     if ref_median <= -80.0:
-        return out
+        return None
     ref_rel = ref_db - ref_median
     gain = np.clip(strength * (ref_rel - (voice_db - voice_median)),
                    min_gain_db, max_gain_db)
@@ -145,29 +141,62 @@ def match_voice_dynamics(voice: np.ndarray, reference: np.ndarray, sample_rate: 
         for i in indices:
             level += alpha * (gain[i] - level)
             gain[i] = level
-    positions = np.arange(len(gain)) * hop
-    for start in range(0, len(out), MIX_BLOCK):
-        end = min(len(out), start + MIX_BLOCK)
-        block_gain = np.interp(np.arange(start, end), positions, gain)
-        out[start:end] *= np.power(10.0, block_gain / 20.0).astype(out.dtype)
+    return np.arange(len(gain)) * hop, gain
+
+
+def apply_dynamics_curve(audio: np.ndarray, curve: DynamicsCurve, offset: int = 0) -> None:
+    """Multiply ``audio`` (in place) by ``curve``; ``audio[0]`` is sample ``offset`` of the curve's timeline."""
+    positions, gain = curve
+    for start in range(0, len(audio), MIX_BLOCK):
+        end = min(len(audio), start + MIX_BLOCK)
+        block_gain = np.interp(np.arange(offset + start, offset + end), positions, gain)
+        audio[start:end] *= np.power(10.0, block_gain / 20.0).astype(audio.dtype)
+
+
+def match_voice_dynamics(voice: np.ndarray, reference: "Stem", sample_rate: int, *,
+                         min_gain_db: float = -4.0, max_gain_db: float = 3.0,
+                         strength: float = 0.6, smooth_s: float = 0.35,
+                         inplace: bool = False) -> np.ndarray:
+    """Gently match relative speech contrast, not absolute English/Russian recording levels.
+
+    Compare 150 ms RMS windows every 15 ms, with reference median over frames where both Russian
+    and original speech are above -45 dBFS (so a longer Russian tail does not pull the median down).
+    The bounded correction fades smoothly to zero when the reference drops 6..12 dB below its median
+    (protecting translated tails during English fade-outs/pauses). A forward/backward one-pole smoother
+    and sample interpolation avoid gain steps. Only the output and small frame curves span the track;
+    mono conversion, RMS scratch and gain application stay block-sized. A short reference ends in
+    silence. ``reference`` may be an ``Int16Stem``. ``inplace`` reuses writable floating-point input, otherwise
+    returns a float32 copy.
+    """
+    curve = voice_dynamics_curve(voice, reference, sample_rate, min_gain_db=min_gain_db, max_gain_db=max_gain_db,
+                                 strength=strength, smooth_s=smooth_s)
+    out = voice if inplace and voice.flags.writeable else voice.astype(np.float32, copy=True)
+    if curve is not None:
+        apply_dynamics_curve(out, curve)
     return out
 
 
-def mix(original: np.ndarray, voice: np.ndarray, sample_rate: int, *, duck_db: float = 12.0,
+def mix(original: "Stem", voice: np.ndarray, sample_rate: int, *, duck_db: float = 12.0,
         voice_gain_db: float = 0.0, extra: list[tuple[np.ndarray, float]] | None = None,
-        voices: np.ndarray | None = None, rest_duck_db: float = 3.0,
+        voices: "Stem | None" = None, rest_duck_db: float = 3.0,
         match_dynamics: bool = False, dynamics_strength: float = 0.6,
         dynamics_min_gain_db: float = -4.0, dynamics_max_gain_db: float = 3.0,
-        dynamics_smooth_s: float = 0.35, dynamics_reference: np.ndarray | None = None) -> np.ndarray:
+        dynamics_smooth_s: float = 0.35, dynamics_reference: "Stem | None" = None,
+        dynamics_curve: DynamicsCurve | None = None, dynamics_offset: int = 0) -> np.ndarray:
     """Stereo mix: original * ducking gain + voice (centered) + `extra` layers (not ducking).
 
     With ``voices`` (the original's vocal stem, same shape) only the voices are ducked by
     ``duck_db``; music and effects (original - voices) only by ``rest_duck_db``.
-    ``match_dynamics`` uses ``dynamics_reference``, then ``voices``, then ``original`` as reference.
+    ``match_dynamics`` uses ``dynamics_reference``, then ``voices``, then ``original`` as reference;
+    ``dynamics_curve`` (``voice_dynamics_curve`` of the whole track, ``voice[0]`` at its sample ``dynamics_offset``)
+    is applied instead when given. The ducking envelope always follows the voice before its dynamics are matched.
     """
     length = max([len(original), len(voice)] + [len(e) for e, _ in extra or []])
     env = speech_envelope(np.pad(voice, (0, length - len(voice))) if len(voice) < length else voice, sample_rate)
-    if match_dynamics:
+    if dynamics_curve is not None:
+        voice = voice.astype(np.float32, copy=True)
+        apply_dynamics_curve(voice, dynamics_curve, dynamics_offset)
+    elif match_dynamics:
         voice = match_voice_dynamics(
             voice, dynamics_reference if dynamics_reference is not None else (
                 voices if voices is not None else original), sample_rate,
@@ -194,7 +223,7 @@ def mix(original: np.ndarray, voice: np.ndarray, sample_rate: int, *, duck_db: f
     return out
 
 
-def _block(audio: np.ndarray, start: int, end: int) -> np.ndarray:
+def _block(audio: "Stem", start: int, end: int) -> np.ndarray:
     """``audio[start:end]`` zero-padded to ``end - start`` samples (a track shorter than the mix ends in silence)."""
     part = audio[start:end]
     if len(part) == end - start:
@@ -203,19 +232,48 @@ def _block(audio: np.ndarray, start: int, end: int) -> np.ndarray:
     return np.pad(part, pad)
 
 
+LOCAL_LIMIT_PASSES = 3  # limiter passes of ``limit_peaks(local=True)`` before the final sample clip
+
+
 def limit_peaks(audio: np.ndarray, sample_rate: int, ceiling: float = 0.97, lookahead_s: float = 0.005, *,
-                inplace: bool = False) -> np.ndarray:
+                inplace: bool = False, local: bool = False) -> np.ndarray:
     """Linked-channel 4x true-peak lookahead limiter; ``ceiling`` is a linear amplitude.
 
     Detect and smooth gain at 4x, apply it on the original sample grid, then verify the interpolated
     output and correct any residual overshoot. Quiet audio is returned unchanged. Overlapping blocks
     include the FIR and gain-filter support, retaining unmodified history even with ``inplace=True``.
     Only the optional output is episode-sized; all scratch arrays are bounded by ``MIX_BLOCK``.
+
+    The residual overshoot is corrected by one static gain over the whole input (continuous for a whole track).
+    ``local=True`` (pieces of a longer track, ``mix_chunked``) never does that, since each piece would get a gain of
+    its own and the level would jump at the seams: the limiter runs again where a peak is left, and a last hard clip
+    at ``ceiling`` takes what remains, both depending only on the neighbouring samples.
     """
     if audio.size == 0:
         return audio
     if _true_peak(audio) <= ceiling:
         return audio
+    out = _limit_pass(audio, sample_rate, ceiling, lookahead_s, inplace=inplace)
+    if local:
+        for _ in range(LOCAL_LIMIT_PASSES - 1):
+            if _true_peak(out) <= ceiling:
+                break
+            out = _limit_pass(out, sample_rate, ceiling, lookahead_s, inplace=True)
+        for start in range(0, len(out), MIX_BLOCK):
+            np.clip(out[start:start + MIX_BLOCK], -ceiling, ceiling, out=out[start:start + MIX_BLOCK])
+        return out
+    # Gain modulation can introduce a small interpolation overshoot. A linked static correction
+    # is continuous across every seam and does not require an episode-sized verification buffer.
+    correction = min(1.0, ceiling / max(_true_peak(out), 1e-9))
+    if correction < 1.0:
+        for start in range(0, len(out), MIX_BLOCK):
+            out[start:start + MIX_BLOCK] *= np.float32(correction)
+    return out
+
+
+def _limit_pass(audio: np.ndarray, sample_rate: int, ceiling: float, lookahead_s: float, *,
+                inplace: bool) -> np.ndarray:
+    """One pass of the lookahead limiter of ``limit_peaks`` (no residual correction)."""
     from scipy.ndimage import minimum_filter1d, uniform_filter1d
     from scipy.signal import resample_poly
 
@@ -240,12 +298,6 @@ def limit_peaks(audio: np.ndarray, sample_rate: int, ceiling: float = 0.97, look
         g = gain[(start - left) * 4:(end - left) * 4:4]
         out[start:end] = block[start - left:end - left] * (g[:, None] if audio.ndim == 2 else g)
         del gain, g, block
-    # Gain modulation can introduce a small interpolation overshoot. A linked static correction
-    # is continuous across every seam and does not require an episode-sized verification buffer.
-    correction = min(1.0, ceiling / max(_true_peak(out), 1e-9))
-    if correction < 1.0:
-        for start in range(0, len(out), MIX_BLOCK):
-            out[start:start + MIX_BLOCK] *= np.float32(correction)
     return out
 
 
@@ -270,16 +322,21 @@ def integrated_loudness(audio: np.ndarray, sample_rate: int) -> float:
     ``ebur128`` filter fed through a pipe; ``-inf`` for silence."""
     if audio.ndim == 1:
         audio = audio[:, None]
+    step = sample_rate * 30
+    blocks = (audio[start:start + step] for start in range(0, len(audio), step))
+    return stream_loudness(blocks, sample_rate, audio.shape[1])
+
+
+def stream_loudness(blocks: Iterable[np.ndarray], sample_rate: int, channels: int) -> float:
+    """``integrated_loudness`` of audio given as consecutive (samples, channels) blocks: only one block is in RAM."""
     cmd = [ffmpeg_exe(), "-hide_banner", "-nostats", "-f", "f32le", "-ar", str(sample_rate),
-           "-ac", str(audio.shape[1]), "-i", "-", "-af", "ebur128=peak=none", "-f", "null", "-"]
-    data = np.ascontiguousarray(audio, dtype=np.float32)
+           "-ac", str(channels), "-i", "-", "-af", "ebur128=peak=none", "-f", "null", "-"]
     with tempfile.TemporaryFile() as err:  # ebur128 logs a line every 100 ms: a pipe could fill up and stall
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err)
         assert proc.stdin is not None
-        step = sample_rate * 30
         try:
-            for start in range(0, len(data), step):
-                proc.stdin.write(data[start:start + step].tobytes())
+            for block in blocks:
+                proc.stdin.write(np.ascontiguousarray(block, dtype=np.float32).tobytes())
             proc.stdin.close()
         except BrokenPipeError:
             pass
@@ -339,6 +396,134 @@ def finish_mix(audio: np.ndarray, sample_rate: int, loudness_lufs: float | None,
     return audio, measured, gain_db
 
 
+def _hop_floor(value: int, sample_rate: int) -> int:
+    """``value`` rounded down to the 10 ms frame grid of ``speech_envelope``."""
+    hop = max(1, int(sample_rate * 0.01))
+    return value // hop * hop
+
+
+def mix_chunked(original: "Stem", voice: np.ndarray, sample_rate: int, out_path: Path, *, block_minutes: float,
+                overlap_s: float = 2.0, duck_db: float = 12.0, voice_gain_db: float = 0.0,
+                extra: list[tuple[np.ndarray, float]] | None = None, voices: "Stem | None" = None,
+                rest_duck_db: float = 3.0, loudness_lufs: float | None = None, ceiling: float = _MIX_CEILING,
+                subtype: str = "PCM_16", fmt: str = "WAV",
+                dynamics_curve: DynamicsCurve | None = None) -> tuple[int, float | None, float]:
+    """``mix`` + ``finish_mix`` of a long track block by block, streamed into ``out_path`` (never a whole-track output).
+
+    Each block of ``block_minutes`` is mixed with ``overlap_s`` of context on both sides (the ducking envelope
+    settles within the context, the limiter sees its lookahead) and only its core is written. ``original`` and
+    ``voices`` may be memory-mapped arrays or ``Int16Stem``: only the sliced blocks are read. With ``loudness_lufs``
+    a first pass measures the mix (streamed into ffmpeg), the second applies the gain and the limiter and writes;
+    the written file is measured again and corrected (at most two more passes, at most +6 dB above the first gain;
+    a step under 0.05 dB or a level that stops getting closer to the target ends it). The limiter is the local one
+    (``limit_peaks(local=True)``): no gain of a block's own, so no level jumps at the seams. The file is written as a
+    ``.partial`` beside ``out_path`` and appears only when every pass is done. ``block_minutes <= 0`` means one
+    block. ``dynamics_curve`` (``voice_dynamics_curve`` of the whole voice: its medians are the track's, not a
+    block's) is applied per block after the ducking envelope is taken from the voice as it is, as ``mix`` does.
+    Returns ``(length, loudness before, gain applied in dB)``."""
+    length = max([len(original), len(voice)] + [len(e) for e, _ in extra or []])
+    channels = int(original.shape[1])
+    block = max(1, length) if block_minutes <= 0 else max(1, int(block_minutes * 60 * sample_rate))
+    overlap = max(0, int(overlap_s * sample_rate))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    partial = out_path.with_name(f"{out_path.stem}.{os.getpid()}.{threading.get_ident()}.partial{out_path.suffix}")
+
+    def blocks(gain_db: float, limit: bool) -> Iterator[np.ndarray]:
+        for start in range(0, length, block):
+            end = min(length, start + block)
+            left, right = _hop_floor(max(0, start - overlap), sample_rate), min(length, end + overlap)
+            part = mix(_block(original, left, right), _block(voice, left, right), sample_rate, duck_db=duck_db,
+                       voice_gain_db=voice_gain_db, rest_duck_db=rest_duck_db,
+                       voices=None if voices is None else _block(voices, left, right),
+                       extra=[(_block(layer, left, right), g) for layer, g in extra or []],
+                       dynamics_curve=dynamics_curve, dynamics_offset=left)
+            if gain_db:
+                part *= np.float32(10 ** (gain_db / 20))
+            if limit:
+                part = limit_peaks(part, sample_rate, ceiling, inplace=True, local=True)
+            yield part[start - left:end - left]
+
+    def write(gain_db: float) -> None:
+        with sf.SoundFile(str(partial), "w", samplerate=sample_rate, channels=channels, subtype=subtype,
+                          format=fmt) as file:
+            for part in blocks(gain_db, True):
+                file.write(part)
+
+    def measure_file() -> float:
+        def read() -> Iterator[np.ndarray]:
+            with sf.SoundFile(str(partial)) as file:
+                for part in file.blocks(blocksize=MIX_BLOCK, dtype="float32", always_2d=True):
+                    yield part
+
+        return stream_loudness(read(), sample_rate, channels)
+
+    try:
+        if loudness_lufs is None:
+            write(0.0)
+            os.replace(partial, out_path)
+            return length, None, 0.0
+        measured = stream_loudness(blocks(0.0, False), sample_rate, channels)
+        if not np.isfinite(measured):
+            write(0.0)
+            os.replace(partial, out_path)
+            return length, measured, 0.0
+        first = gain_db = loudness_lufs - measured
+        after = measured
+        previous: float | None = None
+        for _ in range(3):
+            write(gain_db)
+            after = measure_file()
+            if not np.isfinite(after) or abs(after - loudness_lufs) <= 0.1:
+                break
+            if previous is not None and abs(after - loudness_lufs) >= abs(previous - loudness_lufs) - 0.05:
+                break  # the limiter eats the gain: another pass would not get closer
+            step = loudness_lufs - after
+            if step > 0:
+                step = min(step, first + 6.0 - gain_db)
+            if abs(step) < 0.05:
+                break
+            previous = after
+            gain_db += step
+        if not np.isfinite(after) or abs(after - loudness_lufs) > 0.2:
+            log.warning("Mix loudness %.1f LUFS misses target %.1f after limiting", after, loudness_lufs)
+        os.replace(partial, out_path)
+        return length, measured, gain_db
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+SPILL_PREFIX = ".mix-original."
+STALE_SPILL_S = 12 * 3600  # a spilled original this old is left over from a killed mix
+
+
+def _remove_stale_spills(folder: Path, max_age_s: float = STALE_SPILL_S) -> None:
+    """Delete the ``_spill_to_disk`` files of ``folder`` older than ``max_age_s`` (a mix killed before its cleanup)."""
+    now = time.time()
+    for path in folder.glob(f"{SPILL_PREFIX}*.npy"):
+        try:
+            if now - path.stat().st_mtime > max_age_s:
+                path.unlink(missing_ok=True)
+                log.info("Removed a stale spilled original %s", path.name)
+        except OSError:
+            continue
+
+
+def _spill_to_disk(audio: np.ndarray, folder: Path) -> tuple[np.ndarray, Path]:
+    """``audio`` written to a temporary ``.npy`` in ``folder`` and memory-mapped back (the RAM copy can be freed).
+    The file is removed if writing it fails; old ones of killed mixes are removed first."""
+    folder.mkdir(parents=True, exist_ok=True)
+    _remove_stale_spills(folder)
+    handle, name = tempfile.mkstemp(prefix=SPILL_PREFIX, suffix=".npy", dir=folder)
+    path = Path(name)
+    try:
+        os.close(handle)
+        np.save(path, np.ascontiguousarray(audio, dtype=np.float32))
+        return np.load(path, mmap_mode="r"), path
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
 def separation_path(cache_dir: Path, media: Path, start: float, duration: float | None, sample_rate: int) -> Path:
     """File of the cached vocal stem of an interval of ``media`` (decoded at ``sample_rate``): the key holds the media's
     identity (path, size, time), the interval, the rate, the separator and ``SEPARATION_VERSION``."""
@@ -350,23 +535,303 @@ def separation_path(cache_dir: Path, media: Path, start: float, duration: float 
     return cache_dir / f"voices.{hashlib.sha1(key.encode('utf-8')).hexdigest()[:16]}.npy"
 
 
+VOCALS_16K = "vocals.16k.wav"  # compact mono copy of the vocal stem beside the cache (``stt.review`` reuses it)
+VOCALS_16K_META = "vocals.16k.json"  # what ``VOCALS_16K`` was made from: the source, the interval, the separator
+VOCALS_RATE = 16000
+VOCALS_START_TOLERANCE_S = 0.5  # a copy whose start is further off than this is of another interval
+_INT16_SCALE = 32767.0
+
+
+class Int16Stem:
+    """Read-only float32 view of a memory-mapped int16 vocal stem: every slice comes back scaled to [-1, 1].
+
+    Behaves like the (samples, channels) float32 array the mix expects (``shape``, ``ndim``, ``dtype``, ``len``,
+    slicing, ``np.asarray``) while only the sliced block is ever materialized."""
+
+    def __init__(self, data: np.ndarray) -> None:
+        self._data = data
+        self.shape: tuple[int, ...] = tuple(data.shape)
+        self.ndim: int = data.ndim
+        self.dtype = np.dtype(np.float32)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __getitem__(self, key: Any) -> np.ndarray:
+        part = np.array(self._data[key], dtype=np.float32)
+        part *= np.float32(1.0 / _INT16_SCALE)
+        return part
+
+    def __array__(self, dtype: Any = None, copy: Any = None) -> np.ndarray:
+        whole = self[:]
+        return whole if dtype is None else whole.astype(dtype, copy=False)
+
+
+Stem = np.ndarray | Int16Stem
+
+
+def load_stem(cache: Path, shape: tuple[int, ...] | None = None) -> Stem | None:
+    """A cached vocal stem (``separation_path``), memory-mapped: float32 files (older caches) as they are, int16
+    files through ``Int16Stem``; None when missing, unreadable, of another dtype or not of ``shape``."""
+    try:
+        data = np.load(cache, mmap_mode="r")
+    except (OSError, ValueError):
+        return None
+    if shape is not None and tuple(data.shape) != tuple(shape):
+        return None
+    if data.dtype == np.float32:
+        return data
+    if data.dtype == np.int16:
+        return Int16Stem(data)
+    return None
+
+
+def _save_int16_stem(voices: np.ndarray, cache: Path) -> None:
+    """Write ``voices`` to ``cache`` as int16 (half the size of float32), block by block, whole or not at all."""
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    partial = cache.with_name(f"{cache.stem}.{os.getpid()}.{threading.get_ident()}.partial")
+    try:
+        out = np.lib.format.open_memmap(partial, mode="w+", dtype=np.int16, shape=voices.shape)
+        for start in range(0, len(voices), MIX_BLOCK):
+            block = np.clip(np.asarray(voices[start:start + MIX_BLOCK], dtype=np.float32), -1.0, 1.0)
+            out[start:start + MIX_BLOCK] = np.round(block * _INT16_SCALE).astype(np.int16)
+        out.flush()
+        del out
+        partial.replace(cache)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+_VOCALS_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _dir_lock(registry: dict[Path, threading.Lock], key: Path) -> threading.Lock:
+    """One lock per resolved path: the same folder named two ways is still one folder."""
+    with _SEPARATION_GUARD:
+        return registry.setdefault(Path(key).resolve(), threading.Lock())
+
+
+def _identity(path: Path, prefix: str) -> dict[str, Any]:
+    stat = Path(path).stat()
+    return {f"{prefix}_size": stat.st_size, f"{prefix}_mtime_ns": stat.st_mtime_ns}
+
+
+def _number(value: Any) -> float | None:
+    """A finite int/float (not a bool), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if np.isfinite(value) else None
+
+
+def _read_vocals_meta(cache_dir: Path) -> dict[str, Any] | None:
+    """``vocals.16k.json`` of ``cache_dir`` when it is a readable object with a numeric start and duration."""
+    try:
+        meta = json.loads((cache_dir / VOCALS_16K_META).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict) or _number(meta.get("start_s")) is None or _number(meta.get("duration_s")) is None:
+        return None
+    return meta
+
+
+_SOURCE_KEYS = ("audio_size", "audio_mtime_ns", "media_size", "media_mtime_ns", "media_path")
+
+
+def _same_source(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    """Are two ``vocals.16k.json`` of the same separator, source file and start?"""
+    return (old.get("separation_version") == new.get("separation_version")
+            and abs(float(old["start_s"]) - float(new["start_s"])) <= 1e-3
+            and all(old.get(key) == new.get(key) for key in _SOURCE_KEYS))
+
+
+def write_vocals_16k(cache_dir: Path, vocals: "Stem", sample_rate: int, *, start_s: float = 0.0,
+                     audio_path: Path | None = None, media_path: Path | None = None,
+                     force: bool = False) -> Path | None:
+    """``cache_dir/vocals.16k.wav``: mono PCM_16 copy of a vocal stem (mono or (samples, channels), at
+    ``sample_rate``, starting ``start_s`` seconds into the source) at 16 kHz, ~30 MB per hour, streamed block by
+    block and written whole or not at all, with ``vocals.16k.json`` beside it: ``separation_version``, ``start_s``,
+    ``duration_s``, ``sample_rate`` and the identity of the source (``audio_size`` / ``audio_mtime_ns`` of
+    ``audio_path``, the separated ``audio.wav``; ``media_size`` / ``media_mtime_ns`` / ``media_path`` of
+    ``media_path``, the video the mix separated).
+
+    A copy of the same source and start that is as long or longer is kept (a test piece must not replace the full
+    episode's); a copy of another start or source, one without (readable) metadata, or ``force`` is replaced, the
+    WAV and the JSON together (under one lock per folder; the old JSON goes first, so a reader never pairs a new
+    WAV with old metadata). Returns the WAV's path when it now holds these vocals (written or kept), None when
+    writing failed (a convenience copy: the caller goes on without it)."""
+    import soxr
+
+    from utils.atomic_io import write_text_atomic
+
+    cache_dir = Path(cache_dir)
+    wav, meta_path = cache_dir / VOCALS_16K, cache_dir / VOCALS_16K_META
+    seconds = len(vocals) / sample_rate
+    try:
+        meta: dict[str, Any] = {"separation_version": SEPARATION_VERSION, "start_s": round(float(start_s), 3),
+                                "duration_s": round(seconds, 3), "sample_rate": VOCALS_RATE}
+        if audio_path is not None and Path(audio_path).exists():
+            meta.update(_identity(Path(audio_path), "audio"))
+        if media_path is not None and Path(media_path).exists():
+            meta.update(_identity(Path(media_path), "media"))
+            meta["media_path"] = str(Path(media_path).resolve())
+    except OSError as error:
+        log.warning("Could not write %s: %s", wav, error)
+        return None
+    with _dir_lock(_VOCALS_LOCKS, cache_dir):
+        old = _read_vocals_meta(cache_dir)
+        if not force and old is not None and wav.exists() and _same_source(old, meta):
+            try:
+                existing = sf.info(str(wav)).duration
+            except (OSError, RuntimeError):
+                existing = None
+            if existing is not None and abs(existing - float(old["duration_s"])) <= 0.5 \
+                    and existing >= seconds - 0.5:
+                return wav
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        partial = wav.with_name(f"{wav.stem}.{os.getpid()}.{threading.get_ident()}.partial.wav")
+        try:
+            stream = soxr.ResampleStream(sample_rate, VOCALS_RATE, 1, dtype="float32") \
+                if sample_rate != VOCALS_RATE else None
+            with sf.SoundFile(str(partial), "w", samplerate=VOCALS_RATE, channels=1, subtype="PCM_16",
+                              format="WAV") as file:
+                for start in range(0, len(vocals), MIX_BLOCK):
+                    block = np.asarray(vocals[start:start + MIX_BLOCK], dtype=np.float32)
+                    mono = np.ascontiguousarray(block.mean(axis=1) if block.ndim == 2 else block, dtype=np.float32)
+                    if stream is not None:
+                        mono = stream.resample_chunk(mono, last=start + MIX_BLOCK >= len(vocals))
+                    file.write(np.clip(mono, -1.0, 1.0))
+            meta["duration_s"] = round(sf.info(str(partial)).duration, 3)
+            meta_path.unlink(missing_ok=True)
+            os.replace(partial, wav)
+            write_text_atomic(meta_path, json.dumps(meta, ensure_ascii=False, indent=1) + "\n")
+        except Exception as error:  # noqa: BLE001 - only a convenience copy: the mix goes on without it
+            log.warning("Could not write %s: %s", wav, error)
+            return None
+        finally:
+            partial.unlink(missing_ok=True)
+    return wav
+
+
+def _source_matches(meta: dict[str, Any], audio_path: Path | None) -> bool:
+    """Does the source recorded in ``meta`` match the episode of ``audio_path`` (its ``audio.wav``)? The audio's
+    size and time when the copy was made from it; the size and start of ``source.json`` beside it when the copy was
+    made from the video. Nothing to compare (no ``audio_path``, no such fields): a match."""
+    if audio_path is None or not Path(audio_path).exists():
+        return True
+    audio_path = Path(audio_path)
+    if "audio_size" in meta and "audio_mtime_ns" in meta:
+        stat = audio_path.stat()
+        if meta["audio_size"] != stat.st_size or meta["audio_mtime_ns"] != stat.st_mtime_ns:
+            return False
+    if "media_size" in meta or "media_mtime_ns" in meta:
+        source_path = audio_path.parent / "source.json"
+        if source_path.exists():
+            try:
+                source = json.loads(source_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return False
+            if not isinstance(source, dict):
+                return False
+            if "size" in source and source.get("size") != meta.get("media_size"):
+                return False
+            start = _number(source.get("start") or 0.0)
+            if start is None or abs(start - float(meta["start_s"])) > VOCALS_START_TOLERANCE_S:
+                return False
+    return True
+
+
+def _vocals_wav_trusted(cache_dir: Path, want_s: float, expected_start_s: float, audio_path: Path | None,
+                        tolerance_s: float) -> bool:
+    """May ``vocals.16k.wav`` of ``cache_dir`` stand for the audio asked for (see ``load_cached_vocals_mono``)?"""
+    meta = _read_vocals_meta(cache_dir)
+    if meta is None:
+        if (cache_dir / VOCALS_16K_META).exists():
+            return False  # broken metadata: of unknown audio
+        # an older copy without metadata: trusted only where nothing could tell it apart anyway
+        return expected_start_s == 0.0 and audio_path is None
+    return (meta.get("separation_version") == SEPARATION_VERSION
+            and abs(float(meta["start_s"]) - float(expected_start_s)) <= VOCALS_START_TOLERANCE_S
+            and abs(float(meta["duration_s"]) - want_s) <= tolerance_s
+            and _source_matches(meta, audio_path))
+
+
+def _mono_resampled(audio: "Stem", rate: int, target_rate: int, n_samples: int) -> np.ndarray:
+    """Mono float32 at ``target_rate``, exactly ``n_samples`` long (zero-padded), streamed block by block: only a
+    ``MIX_BLOCK`` of ``audio`` (an int16 ``Int16Stem`` too) is ever converted to float32 at a time."""
+    import soxr
+
+    out = np.zeros(n_samples, np.float32)
+    stream = soxr.ResampleStream(rate, target_rate, 1, dtype="float32") if rate != target_rate else None
+    position = 0
+    for start in range(0, len(audio), MIX_BLOCK):
+        if position >= n_samples:
+            break
+        block = np.asarray(audio[start:start + MIX_BLOCK], dtype=np.float32)
+        mono = np.ascontiguousarray(block.mean(axis=1) if block.ndim == 2 else block, dtype=np.float32)
+        del block
+        if stream is not None:
+            mono = stream.resample_chunk(mono, last=start + MIX_BLOCK >= len(audio))
+        take = min(len(mono), n_samples - position)
+        out[position:position + take] = mono[:take]
+        position += take
+    return out
+
+
+def load_cached_vocals_mono(cache_dir: Path, target_rate: int, n_samples: int, *, expected_start_s: float = 0.0,
+                            audio_path: Path | None = None, npy_rate: int = 48000,
+                            tolerance_s: float = 2.0) -> np.ndarray | None:
+    """The episode's vocal stem from a mix's ``separation/`` folder as mono float32 at ``target_rate``, exactly
+    ``n_samples`` long (trimmed or zero-padded), or None when there is none of this audio.
+
+    ``vocals.16k.wav`` comes first, when its ``vocals.16k.json`` says it is of this separator, starts within
+    ``VOCALS_START_TOLERANCE_S`` of ``expected_start_s``, lasts within ``tolerance_s`` of ``n_samples / target_rate``
+    and is of the same source as ``audio_path`` (the episode's ``audio.wav``: its size and time, or the size and
+    start of the ``source.json`` beside it). A copy without metadata is used only with ``expected_start_s == 0``
+    and no ``audio_path``. Otherwise the newest ``*.npy`` stem (assumed at ``npy_rate``, the mix's rate) of the
+    right duration, read block by block."""
+    cache_dir = Path(cache_dir)
+    want = n_samples / target_rate
+    wav = cache_dir / VOCALS_16K
+    with _dir_lock(_VOCALS_LOCKS, cache_dir):
+        if wav.exists() and _vocals_wav_trusted(cache_dir, want, expected_start_s, audio_path, tolerance_s):
+            try:
+                info = sf.info(str(wav))
+                if abs(info.duration - want) <= tolerance_s:
+                    frames = min(info.frames, int(np.ceil(n_samples * info.samplerate / target_rate)) + 1)
+                    data, rate = sf.read(str(wav), frames=frames, dtype="float32", always_2d=True)
+                    return _mono_resampled(data, int(rate), target_rate, n_samples)
+            except (OSError, RuntimeError) as error:
+                log.warning("Cached vocals %s unreadable: %s", wav, error)
+    if not cache_dir.is_dir():
+        return None
+    for npy in sorted(cache_dir.glob("*.npy"), key=lambda p: p.stat().st_mtime, reverse=True):
+        if npy.name.startswith(SPILL_PREFIX):
+            continue  # a mix's spilled original, not voices
+        stem = load_stem(npy)
+        if stem is None or abs(len(stem) / npy_rate - want) > tolerance_s:
+            continue
+        return _mono_resampled(stem, npy_rate, target_rate, n_samples)
+    return None
+
+
 def separated_voices(original: np.ndarray, sample_rate: int, cache: Path | None,
-                     peaks_file: Path | None = None) -> np.ndarray:
+                     peaks_file: Path | None = None, *, start_s: float = 0.0,
+                     media_path: Path | None = None) -> Stem:
     """The original's vocal stem (Hybrid Demucs) at ``sample_rate``, same shape as ``original``. With ``cache`` (a file
     from ``separation_path``) it is computed once: engines mixing at the same time wait for the first one and read its
-    result; the file is written whole or not at all. If the card runs out of memory the separation is tried once more
-    and then done on the CPU. The peak VRAM goes to ``peaks_file`` (see ``stt.gpu_budget``)."""
-    with _SEPARATION_GUARD:
-        lock = _SEPARATION_LOCKS.setdefault(cache, threading.Lock()) if cache else None
+    result; the file is written whole or not at all, as int16 (half the size of float32; older float32 caches are still
+    read), and every engine gets the cached copy so their mixes match. Beside it goes ``vocals.16k.wav``, a compact mono
+    copy for ``stt.review`` (``write_vocals_16k`` with ``start_s`` and ``media_path``: the interval and the video it
+    is of; read by ``load_cached_vocals_mono``). If the card runs out of memory the separation is tried once more and
+    then done on the CPU. The peak VRAM goes to ``peaks_file`` (see ``stt.gpu_budget``)."""
+    lock = _dir_lock(_SEPARATION_LOCKS, cache) if cache else None
     with lock or nullcontext():
         if cache is not None and cache.exists():
-            try:
-                voices = np.load(cache, mmap_mode="r")
-                if voices.shape == original.shape and voices.dtype == np.float32:
-                    log.info("Original voices: reused %s", cache.name)
-                    return voices
-            except (OSError, ValueError):
-                pass
+            cached = load_stem(cache, original.shape)
+            if cached is not None:
+                log.info("Original voices: reused %s", cache.name)
+                write_vocals_16k(cache.parent, cached, sample_rate, start_s=start_s, media_path=media_path)
+                return cached
             log.warning("Cached voices %s unreadable or of another shape: separating again", cache.name)
         from stt import gpu_budget
         from stt.gpu import VramPeak
@@ -384,14 +849,13 @@ def separated_voices(original: np.ndarray, sample_rate: int, cache: Path | None,
         log.info("Separated the original voices (%.1f min) in %.1f s", len(original) / sample_rate / 60,
                  time.monotonic() - started)
         if cache is not None and voices.shape == original.shape:
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            partial = cache.with_name(f"{cache.stem}.{os.getpid()}.{threading.get_ident()}.partial")
-            try:
-                with partial.open("wb") as file:
-                    np.save(file, np.ascontiguousarray(voices, dtype=np.float32))
-                partial.replace(cache)
-            finally:
-                partial.unlink(missing_ok=True)
+            _save_int16_stem(voices, cache)
+            del voices, stem
+            stored = load_stem(cache, original.shape)
+            if stored is None:
+                raise RuntimeError(f"Cached voices {cache} could not be read back")
+            write_vocals_16k(cache.parent, stored, sample_rate, start_s=start_s, media_path=media_path)
+            return stored
         return voices
 
 
@@ -525,6 +989,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--dynamics-smooth-s", type=float, default=0.35)
     parser.add_argument("--loudness-lufs", type=float, default=None,
                         help="Bring the whole mix to this integrated loudness (default: leave the level as mixed)")
+    parser.add_argument("--block-minutes", type=float, default=0.0,
+                        help="Mix and write long tracks in blocks of this many minutes (e.g. 15 for a film) to keep "
+                             "RAM flat; 0 (default): the whole track at once")
     parser.add_argument("--sample-rate", type=int, default=48000)
     parser.add_argument("--mp3", action="store_true", help="Also write an MP3 next to the WAV")
     parser.add_argument("--mux", default=None, help="Write a video copy with the mix as the first audio track")
@@ -560,37 +1027,66 @@ def main(argv: list[str] | None = None) -> None:
                                 None if args.full_duration else duration, args.sample_rate) \
             if args.separation_cache else None
         voices = separated_voices(original, args.sample_rate, cache,
-                                  Path(args.vram_peaks) if args.vram_peaks else None)
+                                  Path(args.vram_peaks) if args.vram_peaks else None,
+                                  start_s=args.start, media_path=Path(args.media))
     dynamics_reference = None
     if args.match_dynamics and voices is None and args.separation_cache:
         cache = separation_path(Path(args.separation_cache), Path(args.media), args.start,
                                 None if args.full_duration else duration, args.sample_rate)
         if cache.exists():
-            try:
-                cached = np.load(cache, mmap_mode="r")
-                if cached.shape == original.shape and cached.dtype == np.float32:
-                    dynamics_reference = cached
-            except (OSError, ValueError):
+            dynamics_reference = load_stem(cache, original.shape)
+            if dynamics_reference is None:
                 log.warning("Dynamics reference cache unreadable: %s; using original audio", cache)
     t_separated = time.monotonic()
-    out = mix(original, voice, args.sample_rate, duck_db=args.duck_db, voice_gain_db=args.voice_gain_db,
-              extra=layers, voices=voices, rest_duck_db=args.rest_duck_db,
-              match_dynamics=args.match_dynamics, dynamics_strength=args.dynamics_strength,
-              dynamics_min_gain_db=args.dynamics_min_gain_db, dynamics_max_gain_db=args.dynamics_max_gain_db,
-              dynamics_smooth_s=args.dynamics_smooth_s, dynamics_reference=dynamics_reference)
-    del original, voice, voices, layers, dynamics_reference  # free the episode-sized inputs
-    t_mixed = time.monotonic()
-    out, measured, gain_db = finish_mix(out, args.sample_rate, args.loudness_lufs, inplace=True)
-    t_finished = time.monotonic()
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    length = max([len(original), len(voice)] + [len(e) for e, _ in layers])
+    if args.block_minutes > 0 and length > args.block_minutes * 60 * args.sample_rate:
+        curve = None
+        if args.match_dynamics:  # the curve of the whole voice: its medians are the track's, not a block's
+            curve = voice_dynamics_curve(
+                voice, dynamics_reference if dynamics_reference is not None else (
+                    voices if voices is not None else original), args.sample_rate,
+                strength=args.dynamics_strength, min_gain_db=args.dynamics_min_gain_db,
+                max_gain_db=args.dynamics_max_gain_db, smooth_s=args.dynamics_smooth_s)
+        del dynamics_reference
+        original, spilled = _spill_to_disk(original, out_path.parent)  # the decoded original leaves RAM
+        try:
+            _, measured, gain_db = mix_chunked(
+                original, voice, args.sample_rate, out_path, block_minutes=args.block_minutes,
+                duck_db=args.duck_db, voice_gain_db=args.voice_gain_db, extra=layers, voices=voices,
+                rest_duck_db=args.rest_duck_db, loudness_lufs=args.loudness_lufs, dynamics_curve=curve)
+        finally:
+            del original
+            spilled.unlink(missing_ok=True)
+        del voice, voices, layers
+        t_mixed = t_finished = time.monotonic()  # mixing, loudness and limiter run together, block by block
+        if args.mp3:
+            with sf.SoundFile(str(out_path)) as src, \
+                    sf.SoundFile(str(out_path.with_suffix(".mp3")), "w", samplerate=args.sample_rate,
+                                 channels=src.channels, format="MP3") as dst:
+                for part in src.blocks(blocksize=MIX_BLOCK, dtype="float32", always_2d=True):
+                    dst.write(part)
+        mixed_s = sf.info(str(out_path)).duration
+    else:
+        out = mix(original, voice, args.sample_rate, duck_db=args.duck_db, voice_gain_db=args.voice_gain_db,
+                  extra=layers, voices=voices, rest_duck_db=args.rest_duck_db,
+                  match_dynamics=args.match_dynamics, dynamics_strength=args.dynamics_strength,
+                  dynamics_min_gain_db=args.dynamics_min_gain_db, dynamics_max_gain_db=args.dynamics_max_gain_db,
+                  dynamics_smooth_s=args.dynamics_smooth_s, dynamics_reference=dynamics_reference)
+        del original, voice, voices, layers, dynamics_reference  # free the episode-sized inputs
+        t_mixed = time.monotonic()
+        out, measured, gain_db = finish_mix(out, args.sample_rate, args.loudness_lufs, inplace=True)
+        t_finished = time.monotonic()
+        sf.write(str(out_path), out, args.sample_rate, subtype="PCM_16")
+        if args.mp3:
+            sf.write(str(out_path.with_suffix(".mp3")), out, args.sample_rate, format="MP3")
+        mixed_s = len(out) / args.sample_rate
+        del out
     if measured is not None:
         log.info("Loudness %.1f LUFS -> cumulative gain %+.1f dB toward %.1f LUFS (true-peak ceiling %.2f dBTP)",
                  measured, gain_db, args.loudness_lufs, 20 * np.log10(_MIX_CEILING))
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(out_path), out, args.sample_rate, subtype="PCM_16")
-    if args.mp3:
-        sf.write(str(out_path.with_suffix(".mp3")), out, args.sample_rate, format="MP3")
-    log.info("Mixed %.1f s -> %s", len(out) / args.sample_rate, out_path)
+    log.info("Mixed %.1f s -> %s", mixed_s, out_path)
     log.info("Mix timing: load %.0f s, separation %.0f s, mixing %.0f s, loudness+limiter %.0f s, wav write %.0f s",
              t_load - t0, t_separated - t_load, t_mixed - t_separated, t_finished - t_mixed,
              time.monotonic() - t_finished)

@@ -13,17 +13,21 @@ with the text the engine received (stress marks and punctuation removed, ё = е
 - stress is not judged here: from audio it could not be told reliably (see
   ``voiceover.stress_check``, which checks it on the text before synthesis).
 
-Writes ``speech_check.json`` and a readable ``speech_check.md`` into the voice-over folder.
+Writes ``speech_check.json`` and a readable ``speech_check.md`` into the voice-over folder. A clip whose audio and
+text did not change since the last check (``clip_sha``) keeps its result: after editing a few lines only those clips
+are heard again, and the ASR is not even loaded when nothing changed (``--force`` checks every clip again).
 
-    uv run -m voiceover.speech_check output/stt/ep01/voiceover [--device cuda]
+    uv run -m voiceover.speech_check output/stt/ep01/voiceover [--device cuda] [--force]
 """
 
 from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import json
 import logging
+import math
 import re
 import statistics
 import sys
@@ -51,6 +55,16 @@ FAST_FLAG = 8.0
 TRUNCATED_LETTERS = 2  # letters of the line's end that must be missing for "truncated_end"
 TRUNCATED_SCORE = 0.3  # clip_score penalty of a take with its end swallowed
 RETRY_FLAGS = ("pronunciation", "drawn_out", "truncated_end")  # flags worth another take
+SCHEMA = "voiceover-speech-check-v1"
+ASR_NAME = "GigaAM-v3 ctc"
+# Version of what a check decides: bump it when the flags or their thresholds change (CER_FLAG, STRETCH_FLAG,
+# SLOW_FLAG, FAST_FLAG, WORD_SIMILARITY_FLAG, TRUNCATED_LETTERS), so stored results of the old rules are not reused
+CHECK_VERSION = 2
+# What a check of a clip found (``check_clip``), reused for a clip whose ``clip_sha`` did not change
+CHECK_FIELDS = ("heard", "cer", "diffs", "syl_per_sec", "stretch", "stretched_word", "flags")
+_NUMBER_FIELDS = ("cer", "syl_per_sec", "stretch")
+_LIST_FIELDS = ("diffs", "flags")
+_TEXT_FIELDS = ("heard", "stretched_word")
 
 
 def plain_words(text: str) -> list[str]:
@@ -133,8 +147,11 @@ def final_clips(run_dir: Path) -> list[dict[str, Any]]:
     clips = []
     for p in sorted(schedule["placements"], key=lambda p: p["start_ms"]):
         row = rows1[(p["unit_id"], p["chosen_rung"])] if p.get("text_changed") else rows0[p["unit_id"]]
-        clips.append({"unit_id": p["unit_id"], "start_ms": p["start_ms"], "tempo": p.get("tempo_factor", 1.0),
-                      "tts_text": row["tts_text"], "path": row["path"], "voice": row.get("voice")})
+        clip = {"unit_id": p["unit_id"], "start_ms": p["start_ms"], "tempo": p.get("tempo_factor", 1.0),
+                "tts_text": row["tts_text"], "path": row["path"], "voice": row.get("voice")}
+        if isinstance(row.get("inline_check"), dict):  # a full check the engine already made of this take
+            clip["inline_check"] = row["inline_check"]
+        clips.append(clip)
     return clips
 
 
@@ -220,27 +237,104 @@ def check_audio(recognizer: "Recognizer", tts_text: str, audio: np.ndarray, samp
     return check_clip({"tts_text": tts_text}, heard, words, len(audio) / sample_rate)
 
 
-def check_run(run_dir: Path, root: Path, device: str = "cuda") -> dict[str, Any]:
+def _clip_sha(path: Path, tts_text: str) -> str:
+    """Stable key of a clip's check: sha256 of the audio file's bytes and the text given to the TTS (16 hex chars)."""
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1 << 20), b""):
+            digest.update(chunk)
+    digest.update(b"\0")
+    digest.update(tts_text.encode("utf-8"))
+    return digest.hexdigest()[:16]
+
+
+def _finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _complete(entry: Any) -> bool:
+    """A stored check with every field of ``CHECK_FIELDS`` of the right type (a hand-edited or broken file is not
+    trusted: it would crash the summary or the report)."""
+    return (isinstance(entry, dict) and all(k in entry for k in CHECK_FIELDS)
+            and all(_finite_number(entry[k]) for k in _NUMBER_FIELDS)
+            and all(isinstance(entry[k], list) for k in _LIST_FIELDS)
+            and all(isinstance(entry[k], str) for k in _TEXT_FIELDS))
+
+
+def _previous_checks(run_dir: Path) -> dict[str, dict[str, Any]]:
+    """{clip_sha: result} of the last ``speech_check.json`` of this folder (same schema, ASR and ``CHECK_VERSION``),
+    else {}."""
+    try:
+        data = json.loads((run_dir / "speech_check.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or data.get("schema") != SCHEMA or data.get("asr") != ASR_NAME \
+            or data.get("check_version") != CHECK_VERSION:
+        return {}
+    clips = data.get("clips")
+    if not isinstance(clips, list):
+        return {}
+    return {entry["clip_sha"]: entry for entry in clips
+            if _complete(entry) and isinstance(entry.get("clip_sha"), str) and entry["clip_sha"]}
+
+
+def _reusable(entry: Any, tts_text: str, sha: str) -> bool:
+    """A stored check of the previous run that is complete and of this very clip (its ``clip_sha``)."""
+    return (_complete(entry) and entry.get("tts_text", tts_text) == tts_text
+            and isinstance(entry.get("clip_sha", sha), str) and entry.get("clip_sha", sha) == sha)
+
+
+def _reusable_inline(entry: Any, tts_text: str, sha: str) -> bool:
+    """The engine's ``inline_check`` of a take: only with an explicit ``clip_sha`` of this very clip and made by the
+    same ASR under the same ``CHECK_VERSION`` (an engine's check of another take or older rules is not reused)."""
+    return (_complete(entry) and entry.get("clip_sha") == sha and entry.get("asr") == ASR_NAME
+            and entry.get("check_version") == CHECK_VERSION and entry.get("tts_text", tts_text) == tts_text)
+
+
+def check_run(run_dir: Path, root: Path, device: str = "cuda", *, force: bool = False) -> dict[str, Any]:
+    """Check every final clip of a voice-over folder. Clips unchanged since the last ``speech_check.json`` (or with
+    a complete ``inline_check`` from the engine) keep their results; the ASR is loaded only for the others, once.
+    ``force`` checks every clip again."""
     clips = final_clips(run_dir)
-    recognizer = Recognizer(device)
+    previous = {} if force else _previous_checks(run_dir)
+    recognizer: Recognizer | None = None
     results = []
+    cached = 0
     progress.tick(0, len(clips), "clips")
     for n, clip in enumerate(clips, 1):
         path = Path(clip["path"]) if Path(clip["path"]).is_absolute() else root / clip["path"]
-        audio, sr = sf.read(str(path), dtype="float32")
-        heard, words = recognizer(audio, sr)
-        results.append(check_clip(clip, heard, words, len(audio) / sr))
+        sha = _clip_sha(path, clip["tts_text"])
+        meta = {k: v for k, v in clip.items() if k != "inline_check"}
+        inline = clip.get("inline_check")
+        reuse = previous.get(sha) if _reusable(previous.get(sha), clip["tts_text"], sha) else (
+            inline if not force and _reusable_inline(inline, clip["tts_text"], sha) else None)
+        if reuse is not None:
+            result = {**meta, **{k: reuse[k] for k in CHECK_FIELDS}}
+            cached += 1
+        else:
+            if recognizer is None:
+                recognizer = Recognizer(device)
+            audio, sr = sf.read(str(path), dtype="float32")
+            heard, words = recognizer(audio, sr)
+            result = check_clip(meta, heard, words, len(audio) / sr)
+            # the same clip again in this run (a repeated "Да!" with the same audio) is not heard twice
+            previous[sha] = {**result, "clip_sha": sha}
+        result["clip_sha"] = sha
+        results.append(result)
         progress.tick(n, len(clips), "clips")
+    if cached:
+        log.info("speech check: %d of %d clips unchanged, results reused", cached, len(clips))
     cers = [r["cer"] for r in results]
     summary = {
         "clips": len(results),
+        "cached_clips": cached,
         "mean_cer": round(statistics.fmean(cers), 4) if cers else None,
         "clips_cer_over_flag": sum(1 for c in cers if c > CER_FLAG),
         "median_syl_per_sec": round(statistics.median(r["syl_per_sec"] for r in results), 2) if results else None,
         "flags": {flag: sum(1 for r in results if flag in r["flags"]) for flag in ("pronunciation", "drawn_out",
                                                                                      "truncated_end", "slow", "fast")},
     }
-    return {"schema": "voiceover-speech-check-v1", "asr": "GigaAM-v3 ctc", "summary": summary, "clips": results}
+    return {"schema": SCHEMA, "asr": ASR_NAME, "check_version": CHECK_VERSION, "summary": summary, "clips": results}
 
 
 def _ms(value: int) -> str:
@@ -275,9 +369,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("run_dir", type=Path, help="voiceover.pipeline output folder")
     parser.add_argument("--root", type=Path, default=Path("."), help="Folder the clip paths are relative to")
     parser.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
+    parser.add_argument("--force", action="store_true",
+                        help="Check every clip again (default: reuse the results of unchanged clips)")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
-    result = check_run(args.run_dir, args.root, args.device)
+    result = check_run(args.run_dir, args.root, args.device, force=args.force)
     write_text_atomic(args.run_dir / "speech_check.md", render_markdown(result))
     write_text_atomic(args.run_dir / "speech_check.json", json.dumps(result, ensure_ascii=False, indent=1) + "\n")
     log.info("speech check: %s -> %s", result["summary"], args.run_dir / "speech_check.md")

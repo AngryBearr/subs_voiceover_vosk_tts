@@ -18,6 +18,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -26,7 +27,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 log = logging.getLogger(__name__)
 
@@ -190,9 +191,70 @@ def wait_for_mix_ram(minutes: float | None, label: str = "", *, max_wait_s: floa
         time.sleep(poll_s)
 
 
-def decide(name: str, mode: object = "auto", *, uses_gpu: bool = True) -> Decision:
+MIN_PEAK_MB = 256  # an observed peak is never trusted below this (a job that barely touched the card)
+# Names the peaks are recorded under (``record_peak``: the stage modules' ``<stage>.<engine>``) per key of ``PEAK_MB``;
+# the largest of them is the job's observed peak
+PEAK_ALIASES: dict[str, tuple[str, ...]] = {"f5": ("f5", "voiceover.f5", "check.f5"),
+                                            "teratts": ("teratts", "voiceover.teratts", "check.teratts")}
+# Jobs whose observed peak says nothing: the encoder is a child ffmpeg the parent's measurement does not see
+UNOBSERVABLE_PEAKS = frozenset({"nvenc"})
+
+
+def _peak_value(value: object) -> float | None:
+    """A positive finite number of MiB (not a bool, not ``Infinity``), else None."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    """The JSON object of ``path``; {} when missing, unreadable or not an object."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_peaks(path: Path | None) -> dict[str, int]:
+    """Observed peaks of ``vram_peaks.json`` (``record_peak``) as {job: MiB}; {} when missing or unreadable.
+    Besides the names as recorded, every key of ``PEAK_ALIASES`` gets the largest peak of its aliases."""
+    if path is None:
+        return {}
+    peaks: dict[str, int] = {}
+    for name, value in _read_json_dict(Path(path)).items():
+        number = _peak_value(value)
+        if number is not None:
+            peaks[str(name)] = round(number)
+    for job, aliases in PEAK_ALIASES.items():
+        seen = [peaks[alias] for alias in aliases if alias in peaks]
+        if seen:
+            peaks[job] = max(seen)
+    return peaks
+
+
+def effective_peak_mb(name: str, peaks_file: Path | None = None, *, headroom: float = 1.1,
+                      peaks: dict[str, int] | None = None) -> int:
+    """Peak VRAM of job ``name`` to plan with: the static ``PEAK_MB``, raised to the observed peak of ``peaks_file``
+    times ``headroom`` when that is higher. A short test run never lowers the estimate below the static table, and
+    the jobs of ``UNOBSERVABLE_PEAKS`` keep it as it is. ``peaks`` saves re-reading the file."""
+    static = PEAK_MB.get(name, MIN_PEAK_MB)
+    if name in UNOBSERVABLE_PEAKS:
+        return static
+    observed = (load_peaks(peaks_file) if peaks is None else peaks).get(name, 0)
+    if observed > 0:
+        return max(static, MIN_PEAK_MB, round(observed * headroom))
+    return static
+
+
+def decide(name: str, mode: object = "auto", *, uses_gpu: bool = True, peaks_file: Path | None = None) -> Decision:
     """May overlap ``name`` (a key of ``OVERLAPS``) start now? Static rule: the card must hold the heaviest partner,
-    the job itself and ``MARGIN_MB``; and what is free at this moment must hold the job and the margin."""
+    the job itself and ``MARGIN_MB``; and what is free at this moment must hold the job and the margin. With
+    ``peaks_file`` the jobs' peaks observed on this machine (``effective_peak_mb``) replace the static table."""
     spec = OVERLAPS[name]
     mode = normalize_mode(mode)
     if mode == "on":
@@ -205,8 +267,9 @@ def decide(name: str, mode: object = "auto", *, uses_gpu: bool = True) -> Decisi
     if memory is None:
         return Decision(False, f"GPU memory unknown: {spec.sequential}")
     total, free = memory
-    own = PEAK_MB[spec.own]
-    required = max(PEAK_MB[p] for p in spec.partners) + own + MARGIN_MB
+    peaks = load_peaks(peaks_file)
+    own = effective_peak_mb(spec.own, peaks=peaks)
+    required = max(effective_peak_mb(p, peaks=peaks) for p in spec.partners) + own + MARGIN_MB
     if total < required:
         return Decision(False, f"{_gb(total)} GPU, {spec.label} beside the other jobs needs {_gb(required)}: "
                                f"{spec.sequential}")
@@ -216,9 +279,9 @@ def decide(name: str, mode: object = "auto", *, uses_gpu: bool = True) -> Decisi
     return Decision(True, f"{_gb(total)} GPU ({_gb(free)} free): {spec.label} runs beside the other jobs")
 
 
-def allow_overlap(name: str, mode: object = "auto", *, uses_gpu: bool = True) -> bool:
+def allow_overlap(name: str, mode: object = "auto", *, uses_gpu: bool = True, peaks_file: Path | None = None) -> bool:
     """``decide`` with the reason in the log; True if the overlap may start."""
-    decision = decide(name, mode, uses_gpu=uses_gpu)
+    decision = decide(name, mode, uses_gpu=uses_gpu, peaks_file=peaks_file)
     log.info("GPU overlap '%s': %s", name, decision.reason)
     return decision.allowed
 
@@ -232,14 +295,104 @@ def record_peak(path: Path | None, name: str, peak_mb: float | None) -> None:
         return
     from utils.atomic_io import write_text_atomic
 
+    new = _peak_value(peak_mb)
+    if new is None:
+        return
     with _peaks_lock:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
-        data[name] = round(max(float(data.get(name) or 0), float(peak_mb)))
+        data = _read_json_dict(path)
+        data[name] = round(max(_peak_value(data.get(name)) or 0.0, new))
+        path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True))
     log.info("peak VRAM of %s: %d MB", name, data[name])
+
+
+_timings_lock = threading.Lock()
+
+
+def _seconds(value: object) -> float:
+    """A finite non-negative number of seconds, else 0."""
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return number if math.isfinite(number) and number >= 0 else 0.0
+
+
+def record_stage_timing(path: Path | None, stage: str, seconds: float, *, engine: str | None = None,
+                        peak_mb: float | None = None) -> None:
+    """Add one run of ``stage`` (``engine``'s, if any) to the JSON file ``path``: its count, the total seconds of all
+    runs (``total_s``), the seconds and time of the last run (``last_s``, ``last_at``) and the largest VRAM peak seen.
+    Written atomically; nothing happens without ``path``."""
+    if path is None:
+        return
+    from utils.atomic_io import write_text_atomic
+
+    key = f"{stage}.{engine}" if engine else stage
+    with _timings_lock:
+        data = _read_json_dict(Path(path))
+        stages = data.get("stages") if isinstance(data.get("stages"), dict) else {}
+        old = stages.get(key) if isinstance(stages.get(key), dict) else {}
+        runs = old.get("runs")
+        runs = runs if isinstance(runs, int) and not isinstance(runs, bool) and runs >= 0 else 0
+        entry: dict[str, Any] = {"stage": stage, **({"engine": engine} if engine else {}),
+                                 "runs": runs + 1,
+                                 "total_s": round(_seconds(old.get("total_s")) + _seconds(seconds), 2),
+                                 "last_s": round(_seconds(seconds), 2),
+                                 "last_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+        peak = max(_peak_value(old.get("peak_mb")) or 0.0, _peak_value(peak_mb) or 0.0)
+        if peak:
+            entry["peak_mb"] = round(peak)
+        stages[key] = entry
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(Path(path), json.dumps({"schema": "stage-timings-v1", "stages": stages},
+                                                 ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+
+
+def build_run_summary(timings_path: Path | None, peaks_path: Path | None, *,
+                      out: Path | None = None) -> dict[str, Any]:
+    """Summary of a run: the stages' times (``record_stage_timing``) slowest first, each with its last run
+    (``last_s``) and all its runs together (``total_s``), the total, and the observed VRAM peaks (``record_peak``,
+    the stage names mapped to the jobs of ``PEAK_MB`` by ``PEAK_ALIASES``) next to the static budget. Saved
+    atomically as ``run_summary.json`` beside ``timings_path`` (or to ``out``) when there is anything to say."""
+    from utils.atomic_io import write_text_atomic
+
+    stages: dict[str, Any] = {}
+    if timings_path is not None:
+        found = _read_json_dict(Path(timings_path)).get("stages")
+        stages = found if isinstance(found, dict) else {}
+    rows = []
+    for key, entry in stages.items():
+        if not isinstance(entry, dict):
+            continue
+        total_s = _seconds(entry.get("total_s"))
+        last_s = _seconds(entry.get("last_s")) if "last_s" in entry else total_s
+        rows.append({**entry, "key": str(key), "total_s": round(total_s, 2), "last_s": round(last_s, 2)})
+    rows.sort(key=lambda row: -row["total_s"])
+    total = round(sum(row["total_s"] for row in rows), 2)
+    last_total = round(sum(row["last_s"] for row in rows), 2)
+    for row in rows:
+        row["share"] = round(row["total_s"] / total, 3) if total else 0.0
+    observed = load_peaks(peaks_path)
+    recorded = set(_read_json_dict(Path(peaks_path))) if peaks_path is not None else set()
+    aliases = {alias for names in PEAK_ALIASES.values() for alias in names if alias not in PEAK_ALIASES}
+    vram = []
+    for name in sorted(set(PEAK_MB) | (set(observed) - aliases)):
+        static = PEAK_MB.get(name)
+        seen = observed.get(name)
+        vram.append({"job": name, "static_mb": static, "observed_mb": seen,
+                     "planned_mb": effective_peak_mb(name, peaks=observed) if static or seen else None,
+                     "over_budget": bool(seen and static and seen > static),
+                     **({"observed_as": [a for a in PEAK_ALIASES[name] if a in recorded and a in observed]}
+                        if name in PEAK_ALIASES else {})})
+    summary: dict[str, Any] = {"schema": "run-summary-v1", "total_s": total, "last_total_s": last_total,
+                               "stages": rows, "vram": vram}
+    target = out if out is not None else (Path(timings_path).with_name("run_summary.json") if timings_path else None)
+    if target is not None and (rows or observed):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(target, json.dumps(summary, ensure_ascii=False, indent=1) + "\n")
+    return summary
 
 
 def is_gpu_oom(error: BaseException) -> bool:

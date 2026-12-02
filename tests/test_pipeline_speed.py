@@ -58,10 +58,16 @@ def test_separation_is_computed_once_for_all_engines_even_at_the_same_time(
     for thread in threads:
         thread.join()
     assert separator.created == 1
-    assert len(results) == 3 and all(np.array_equal(r, original * np.float32(0.5)) for r in results)
-    assert [p.name for p in cache.parent.iterdir()] == [cache.name]  # no partial files left
+    # every engine gets the same cached (int16) stem: identical to each other, within one step of the separation
+    assert len(results) == 3 and all(np.array_equal(r, results[0]) for r in results)
+    np.testing.assert_allclose(results[0], original * np.float32(0.5), rtol=0, atol=1 / 32767)
+    assert np.load(cache).dtype == np.int16
+    # no partial files left; the compact mono copy for stt.review lies beside the stem
+    assert sorted(p.name for p in cache.parent.iterdir()) == sorted([cache.name, stt_mix.VOCALS_16K,
+                                                                     stt_mix.VOCALS_16K_META])
     cache.write_bytes(b"broken")  # a damaged file is separated again, not trusted
-    assert np.array_equal(stt_mix.separated_voices(original, RATE, cache), original * np.float32(0.5))
+    np.testing.assert_allclose(stt_mix.separated_voices(original, RATE, cache), original * np.float32(0.5),
+                               rtol=0, atol=1 / 32767)
     assert separator.created == 2
 
 
@@ -93,9 +99,11 @@ def test_mix_main_with_cache_gives_the_same_audio_and_separates_once(
         stt_mix.main([*common, "--out", str(tmp_path / f"{name}.wav"), "--separation-cache", str(tmp_path / "sep")])
     assert separator.created == 1 + 1
     plain, _ = sf.read(str(tmp_path / "plain.wav"))
-    for name in ("a", "b", "c"):
+    first, _ = sf.read(str(tmp_path / "a.wav"))
+    np.testing.assert_allclose(first, plain, rtol=0, atol=2 / 32767)  # the int16 stem: at most a step of PCM_16
+    for name in ("b", "c"):
         cached, _ = sf.read(str(tmp_path / f"{name}.wav"))
-        assert np.array_equal(plain, cached)
+        assert np.array_equal(first, cached)  # the engines' mixes match exactly
 
 
 # ---- 2. the combined video is muxed once
@@ -839,3 +847,150 @@ def test_no_new_engine_starts_after_the_lookahead_failed(monkeypatch: pytest.Mon
     with pytest.raises(RuntimeError, match="translation exploded"):
         run.run_lanes(files, tmp_path / "out", _args(until="mix"), {"voiceover": {"parallel_cpu": False}}, ["f5", "teratts"])
     assert not [c for c in calls if c[2] == "teratts" and c[1] in ("dub", "voiceover")]
+
+
+def test_separation_cleanup_keeps_the_compact_vocals(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _fake_mix_parts(monkeypatch, [])
+    cache = _episode(tmp_path, planned=["f5"]).out / "separation"
+    cache.mkdir()
+    (cache / "voices.x.npy").write_bytes(b"1")
+    (cache / stt_mix.VOCALS_16K).write_bytes(b"2")
+    _episode(tmp_path, planned=["f5"], engine="f5").mix()
+    assert sorted(p.name for p in cache.iterdir()) == [stt_mix.VOCALS_16K]  # stt.review reads it later
+
+
+def test_keep_separation_cache_keeps_every_stem(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _fake_mix_parts(monkeypatch, [])
+    episode = _episode(tmp_path, planned=["f5"], engine="f5")
+    episode.config["mix"]["keep_separation_cache"] = True
+    cache = episode.out / "separation"
+    cache.mkdir()
+    (cache / "voices.x.npy").write_bytes(b"1")
+    episode.mix()
+    assert (cache / "voices.x.npy").exists()
+
+
+def test_block_minutes_reaches_the_mix_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    _fake_mix_parts(monkeypatch, [])
+    monkeypatch.setattr(stt_mix, "main", lambda argv: (calls.append(argv),
+                                                      Path(argv[argv.index("--out") + 1]).touch()))
+    episode = _episode(tmp_path, planned=["f5"], engine="f5")
+    episode.mix()
+    assert "--block-minutes" not in calls[-1]
+    episode.config["mix"]["block_minutes"] = 15
+    episode.mix()
+    assert calls[-1][calls[-1].index("--block-minutes") + 1] == "15"
+
+
+# ---- review fixes: the compact vocals, the compression gate, the mix RAM of a film, the speech check cache
+
+def test_mix_records_the_source_of_the_compact_vocals(separator: type[FakeSeparator], tmp_path: Path) -> None:
+    import json
+
+    n = RATE * 3
+    original = (np.random.default_rng(5).standard_normal((n, 2)) * 0.2).astype(np.float32)
+    media, voice = tmp_path / "ep.wav", tmp_path / "voice.wav"
+    sf.write(str(media), original, RATE, subtype="FLOAT")
+    sf.write(str(voice), np.zeros(n, np.float32), RATE, subtype="FLOAT")
+    stt_mix.main([str(media), str(voice), "--sample-rate", str(RATE), "--full-duration", "--duck-voices-only",
+                  "--separation-cache", str(tmp_path / "sep"), "--out", str(tmp_path / "a.wav")])
+    meta = json.loads((tmp_path / "sep" / stt_mix.VOCALS_16K_META).read_text(encoding="utf-8"))
+    assert meta["media_path"] == str(media.resolve()) and meta["media_size"] == media.stat().st_size
+    assert meta["start_s"] == 0.0 and meta["separation_version"] == stt_mix.SEPARATION_VERSION
+    assert abs(meta["duration_s"] - 3.0) < 0.01
+
+
+def test_separation_cleanup_keeps_the_vocals_metadata_and_files_being_written(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _fake_mix_parts(monkeypatch, [])
+    cache = _episode(tmp_path, planned=["f5"]).out / "separation"
+    cache.mkdir()
+    for name in ("voices.x.npy", stt_mix.VOCALS_16K, stt_mix.VOCALS_16K_META, "voices.x.123.456.partial",
+                 "vocals.16k.123.456.partial.wav"):
+        (cache / name).write_bytes(b"1")
+    _episode(tmp_path, planned=["f5"], engine="f5").mix()
+    assert sorted(p.name for p in cache.iterdir()) == sorted([
+        stt_mix.VOCALS_16K, stt_mix.VOCALS_16K_META, "voices.x.123.456.partial", "vocals.16k.123.456.partial.wav"])
+
+
+def test_separation_cleanup_survives_a_folder_that_cannot_be_removed(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _fake_mix_parts(monkeypatch, [])
+    cache = _episode(tmp_path, planned=["f5"]).out / "separation"
+    cache.mkdir()
+    (cache / "voices.x.npy").write_bytes(b"1")
+
+    def busy(self: Path) -> None:
+        raise OSError("directory not empty")  # another lane wrote into it meanwhile
+
+    monkeypatch.setattr(Path, "rmdir", busy)
+    _episode(tmp_path, planned=["f5"], engine="f5").mix()  # no exception
+    assert cache.exists() and not (cache / "voices.x.npy").exists()
+
+
+def test_early_compression_asks_the_episode_gpu_overlap(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                                        encodes: dict[str, Any]) -> None:
+    from stt import gpu_budget
+
+    asked: list[tuple[str, bool]] = []
+    monkeypatch.setattr(run.Episode, "gpu_overlap",
+                        lambda self, name, *, uses_gpu=True: asked.append((name, uses_gpu)) or False)
+    monkeypatch.setattr(gpu_budget, "allow_overlap", lambda *a, **k: pytest.fail("bypassed gpu_overlap"))
+    episode = _video_episode(tmp_path)
+    episode.start_compression()
+    assert asked == [("compress", True)] and not run._COMPRESS_JOBS
+    episode.config["mix"]["video"]["codec"] = "libx265"
+    episode.start_compression()
+    assert asked[-1] == ("compress", False)
+
+
+@pytest.mark.parametrize("episode_min, block, expected", [(120.0, None, 120.0), (120.0, 5, 15.0), (120.0, 15, 30.0),
+                                                          (8.0, 5, 8.0), (None, 15, None)])
+def test_mix_waits_for_the_ram_of_its_blocks_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                                  episode_min: float | None, block: float | None,
+                                                  expected: float | None) -> None:
+    from stt import gpu_budget
+
+    _fake_mix_parts(monkeypatch, [])
+    waited: list[float | None] = []
+    monkeypatch.setattr(gpu_budget, "wait_for_mix_ram", lambda minutes, label="", **k: waited.append(minutes) or True)
+    monkeypatch.setattr(run.Episode, "episode_minutes", lambda self: episode_min)
+    episode = _episode(tmp_path, planned=["f5"], engine="f5")
+    if block is not None:
+        episode.config["mix"]["block_minutes"] = block
+    episode.mix()
+    assert waited == [expected]
+
+
+def test_speech_check_results_survive_a_new_dubbing_script(tmp_path: Path) -> None:
+    import json
+
+    episode = _episode(tmp_path, planned=["f5"], engine="f5")
+    assert "speech_check.json" in episode.KEPT_ON_RESET
+    episode.vo_dir.mkdir(parents=True)
+    (episode.out / "dub.ru.f5.json").write_text("[]", encoding="utf-8")
+    (episode.vo_dir / "cues.json").write_text(json.dumps({"source_sha256": "old"}), encoding="utf-8")
+    (episode.vo_dir / "speech_check.json").write_text('{"clips": []}', encoding="utf-8")
+    (episode.vo_dir / "schedule1.json").write_text("{}", encoding="utf-8")
+    episode._reset_voiceover_dir()
+    assert sorted(p.name for p in episode.vo_dir.iterdir()) == ["speech_check.json"]
+    assert (episode.vo_dir / "speech_check.json").read_text(encoding="utf-8") == '{"clips": []}'
+
+
+@pytest.mark.parametrize("force, user_force, forced", [(None, None, False), ("check", None, True),
+                                                       ("transcribe", None, True), ("voiceover", None, True),
+                                                       ("mix", None, False), (None, "dub", True),
+                                                       ("check", "mix", False)])
+def test_speech_check_is_forced_with_the_users_force(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                                     force: str | None, user_force: str | None,
+                                                     forced: bool) -> None:
+    episode = _episode(tmp_path, planned=["f5"], engine="f5")
+    episode.config["review"] = False
+    episode.args.force = force
+    if user_force is not None:
+        episode.args.user_force = user_force
+    calls: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(episode, "_module", lambda name, module, argv, *a, **k: calls.append((module, argv)))
+    episode.check()
+    assert calls[0][0] == "voiceover.speech_check" and ("--force" in calls[0][1]) is forced

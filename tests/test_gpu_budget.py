@@ -155,7 +155,7 @@ def test_separated_voices_falls_back_to_the_cpu_with_the_same_result(
     original = np.random.default_rng(0).uniform(-1, 1, (4410, 2)).astype(np.float32)
     voices = stt_mix.separated_voices(original, 44100, tmp_path / "separation" / "v.npy", tmp_path / "peaks.json")
     assert created == ["cuda", "cuda", "cpu"]
-    np.testing.assert_allclose(voices, original * 0.5)
+    np.testing.assert_allclose(voices, original * 0.5, rtol=0, atol=1 / 32767)  # cached as int16
     assert (tmp_path / "separation" / "v.npy").exists()  # cached as always
 
 
@@ -285,3 +285,106 @@ def test_mix_ram_wait_gives_up_and_unknowns_do_not_wait(monkeypatch: pytest.Monk
 def test_available_ram_reads_meminfo() -> None:
     free = gpu_budget.available_ram_gb()
     assert free is None or free > 0
+
+
+# ---- observed peaks only raise the static table; stage timings and the run summary
+
+def test_load_peaks_and_effective_peak(tmp_path: Path) -> None:
+    peaks = tmp_path / "vram_peaks.json"
+    assert gpu_budget.load_peaks(None) == {} and gpu_budget.load_peaks(peaks) == {}
+    peaks.write_text("not json", encoding="utf-8")
+    assert gpu_budget.load_peaks(peaks) == {}
+    peaks.write_text(json.dumps({"demucs": 4000, "f5": 0, "nvenc": 9000, "bad": "x", "voice": 1000}), encoding="utf-8")
+    assert gpu_budget.load_peaks(peaks) == {"demucs": 4000, "nvenc": 9000, "voice": 1000}
+    assert gpu_budget.effective_peak_mb("demucs", peaks) == 4400  # observed * 1.1, above the static 3000
+    assert gpu_budget.effective_peak_mb("demucs", peaks, headroom=1.5) == 6000
+    # a short run's small peak never lowers the estimate below the static table
+    assert gpu_budget.effective_peak_mb("voice", peaks) == gpu_budget.PEAK_MB["voice"]
+    # the encoder runs in a child ffmpeg: the parent's measurement is not used
+    assert gpu_budget.effective_peak_mb("nvenc", peaks) == gpu_budget.PEAK_MB["nvenc"]
+    assert gpu_budget.effective_peak_mb("f5", peaks) == gpu_budget.PEAK_MB["f5"]  # nothing observed: static
+    assert gpu_budget.effective_peak_mb("demucs") == gpu_budget.PEAK_MB["demucs"]
+
+
+def test_load_peaks_rejects_bools_infinity_and_non_objects(tmp_path: Path) -> None:
+    peaks = tmp_path / "vram_peaks.json"
+    peaks.write_text('{"demucs": Infinity, "voice": true, "asr": NaN, "ocr": 900, "diarize": -5}', encoding="utf-8")
+    assert gpu_budget.load_peaks(peaks) == {"ocr": 900}  # no OverflowError on Infinity, a bool is not 1 MiB
+    peaks.write_text("[1, 2]", encoding="utf-8")
+    assert gpu_budget.load_peaks(peaks) == {}
+    gpu_budget.record_peak(peaks, "demucs", 3500)  # a list on disk: replaced by a fresh object, no crash
+    assert json.loads(peaks.read_text(encoding="utf-8")) == {"demucs": 3500}
+    gpu_budget.record_peak(peaks, "demucs", float("inf"))  # an infinite peak is ignored
+    assert json.loads(peaks.read_text(encoding="utf-8")) == {"demucs": 3500}
+
+
+def test_peak_aliases_map_stage_names_to_jobs(tmp_path: Path) -> None:
+    peaks = tmp_path / "vram_peaks.json"
+    peaks.write_text(json.dumps({"voiceover.f5": 7000, "check.f5": 3000, "voiceover.teratts": 2500}),
+                     encoding="utf-8")
+    loaded = gpu_budget.load_peaks(peaks)
+    assert loaded["f5"] == 7000 and loaded["teratts"] == 2500  # the largest of the aliases
+    assert gpu_budget.effective_peak_mb("f5", peaks) == 7700
+    assert gpu_budget.effective_peak_mb("teratts", peaks) == 2750
+
+
+def test_decide_uses_observed_peaks_only_to_raise_the_estimate(monkeypatch: pytest.MonkeyPatch,
+                                                               tmp_path: Path) -> None:
+    # static: f5 5500 + demucs 3000 + margin 1536 = 10036 MB, fits an 11 GB card
+    card(monkeypatch, 11.0)
+    assert gpu_budget.decide("mix").allowed
+    peaks = tmp_path / "vram_peaks.json"
+    peaks.write_text(json.dumps({"f5": 1000, "teratts": 500, "demucs": 500}), encoding="utf-8")
+    assert gpu_budget.decide("mix", peaks_file=peaks).allowed  # small peaks change nothing
+    card(monkeypatch, 9.5)
+    assert not gpu_budget.decide("mix", peaks_file=peaks).allowed  # ...and never make a small card look big
+    card(monkeypatch, 11.0)
+    peaks.write_text(json.dumps({"voiceover.f5": 7000}), encoding="utf-8")
+    # observed: 7700 + 3000 + 1536 = 12236 MB > 11 GB: one after another
+    assert not gpu_budget.decide("mix", peaks_file=peaks).allowed
+    assert not gpu_budget.allow_overlap("mix", peaks_file=peaks)
+    assert gpu_budget.decide("mix", peaks_file=tmp_path / "missing.json").allowed  # as before
+
+
+def test_stage_timings_and_run_summary(tmp_path: Path) -> None:
+    timings, peaks = tmp_path / "logs" / "timings.json", tmp_path / "logs" / "vram_peaks.json"
+    gpu_budget.record_stage_timing(None, "mix", 1.0)  # no file: nothing happens
+    gpu_budget.record_stage_timing(timings, "voiceover", 600.0, engine="f5", peak_mb=4800)
+    gpu_budget.record_stage_timing(timings, "voiceover", 400.0, engine="f5", peak_mb=4200)
+    gpu_budget.record_stage_timing(timings, "mix", 120.0)
+    data = json.loads(timings.read_text(encoding="utf-8"))
+    entry = data["stages"]["voiceover.f5"]
+    assert isinstance(entry.pop("last_at"), str)
+    assert entry == {"stage": "voiceover", "engine": "f5", "runs": 2, "total_s": 1000.0, "last_s": 400.0,
+                     "peak_mb": 4800}
+    gpu_budget.record_peak(peaks, "demucs", 3500)
+    gpu_budget.record_peak(peaks, "voiceover.f5", 6000)
+    summary = gpu_budget.build_run_summary(timings, peaks)
+    assert summary["total_s"] == 1120.0 and summary["last_total_s"] == 520.0
+    assert [row["key"] for row in summary["stages"]] == ["voiceover.f5", "mix"]  # slowest first
+    first = summary["stages"][0]
+    assert first["share"] == round(1000 / 1120, 3) and first["last_s"] == 400.0 and first["total_s"] == 1000.0
+    demucs = next(row for row in summary["vram"] if row["job"] == "demucs")
+    assert demucs == {"job": "demucs", "static_mb": 3000, "observed_mb": 3500, "planned_mb": 3850,
+                      "over_budget": True}
+    f5 = next(row for row in summary["vram"] if row["job"] == "f5")
+    assert f5["observed_mb"] == 6000 and f5["observed_as"] == ["voiceover.f5"] and f5["over_budget"]
+    assert not any(row["job"] == "voiceover.f5" for row in summary["vram"])  # shown under its job's name
+    saved = json.loads((tmp_path / "logs" / "run_summary.json").read_text(encoding="utf-8"))
+    assert saved == summary
+    assert gpu_budget.build_run_summary(None, None)["stages"] == []
+
+
+def test_timings_survive_broken_files(tmp_path: Path) -> None:
+    timings = tmp_path / "timings.json"
+    timings.write_text("[1, 2, 3]", encoding="utf-8")
+    gpu_budget.record_stage_timing(timings, "mix", 10.0)
+    timings.write_text(json.dumps({"stages": {"mix": {"runs": True, "total_s": "Infinity", "peak_mb": "x"},
+                                              "bad": [1]}}), encoding="utf-8")
+    gpu_budget.record_stage_timing(timings, "mix", 5.0)
+    entry = json.loads(timings.read_text(encoding="utf-8"))["stages"]["mix"]
+    assert entry["runs"] == 1 and entry["total_s"] == 5.0 and entry["last_s"] == 5.0 and "peak_mb" not in entry
+    summary = gpu_budget.build_run_summary(timings, None, out=tmp_path / "summary.json")
+    assert [row["key"] for row in summary["stages"]] == ["mix"]
+    timings.write_text('"text"', encoding="utf-8")
+    assert gpu_budget.build_run_summary(timings, None, out=tmp_path / "s2.json")["stages"] == []

@@ -326,6 +326,8 @@ class MediaMixin:
             for key in ("strength", "min_gain_db", "max_gain_db", "smooth_s"):
                 if f"dynamics_{key}" in cfg:
                     argv += [f"--dynamics-{key.replace('_', '-')}", str(cfg[f"dynamics_{key}"])]
+        if cfg.get("block_minutes"):  # long films: mixed and written in blocks, RAM stays flat (``movie`` profile)
+            argv += ["--block-minutes", str(cfg["block_minutes"])]
         if cfg.get("loudness_lufs") is not None:  # the whole mix to this level, peaks limited (null: leave as mixed)
             argv += ["--loudness-lufs", str(cfg["loudness_lufs"])]
         if self.args.start:  # a test piece: the voice-over is on the episode timeline from 0
@@ -340,7 +342,7 @@ class MediaMixin:
                              + (["--solo"] if crowd.get("solo", True) else []))
             argv += ["--extra", f"{self.out / f'crowd.{self.engine}.wav'}:{crowd.get('gain_db', -3.0)}"]
         with _MIX_GATE:  # two lanes mixing at once, or a mix beside the F5 worker without room, got the process OOM-killed
-            gpu_budget.wait_for_mix_ram(self.episode_minutes(), self.media.stem)
+            gpu_budget.wait_for_mix_ram(self.mix_ram_minutes(), self.media.stem)
             mix.main(argv)
         started = time.monotonic()
         mix.encode_track(out_wav, self.track(self.engine))
@@ -349,6 +351,16 @@ class MediaMixin:
             out_wav.unlink()
         if cfg.get("mux"):  # a test piece gets a short re-encoded video of the piece
             self.mux_when_ready()
+
+    def mix_ram_minutes(self) -> float | None:
+        """Minutes of audio the mix holds in RAM at once, for ``wait_for_mix_ram``: the episode's length, or with
+        ``mix.block_minutes`` (a film mixed block by block) about two blocks with their context, at least 15 minutes,
+        never more than the episode."""
+        minutes = self.episode_minutes()
+        block = float((self.config.get("mix") or {}).get("block_minutes") or 0.0)
+        if minutes is None or block <= 0:
+            return minutes
+        return min(minutes, max(block * 2, 15.0))
 
     def widened_track(self, track: Path) -> Path:
         """The voice track to mix: for a cloned engine whose references are narrowband (old seasons), ``track.wide.wav``
@@ -396,13 +408,34 @@ class MediaMixin:
             self._clear_separation()
 
     def _clear_separation(self) -> None:
-        """Delete the cached voice separation (~1.5 GB per hour) once the video is made and every engine of this run
+        """Free the cached voice separation (~0.75 GB per hour) once the video is made and every engine of this run
         has its track; before that (or after a failed mux, which never gets here) a rerun reuses it.
-        Done whatever ``mix.keep_wav`` says: that setting is about the mixed WAVs."""
+        ``mix.keep_separation_cache: true`` keeps it all (a mix after editing ``corrections.json`` then takes
+        seconds); otherwise the stems go but the compact ``vocals.16k.wav`` and its ``vocals.16k.json`` (~30 MB per
+        hour, read by ``stt.review``) stay, files being written right now (``*.partial*``, another process's mix or
+        review) are left alone, and the folder goes when nothing is left in it. Done whatever ``mix.keep_wav`` says:
+        that setting is about the mixed WAVs."""
+        from stt.mix import VOCALS_16K, VOCALS_16K_META
+
         cache = self.out / "separation"
         engines = dict.fromkeys([self.engine, *getattr(self.args, "planned_engines", [])])
         waiting = [e for e in engines if not self.track(e).exists()]
         if waiting or not cache.exists():
             return
-        shutil.rmtree(cache, ignore_errors=True)
+        cfg = self.config.get("mix") or {}
+        if cfg.get("keep_separation_cache", self.config.get("keep_separation_cache", False)):
+            log.info("[%s] mix (%s): voice separation cache kept (%s)", self.media.stem, self.engine, cache)
+            return
+        for path in cache.iterdir():
+            if path.name in (VOCALS_16K, VOCALS_16K_META) or ".partial" in path.name:
+                continue
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+        try:
+            if not any(cache.iterdir()):
+                cache.rmdir()
+        except OSError:  # a file appeared meanwhile (another lane's review): the folder stays
+            pass
         log.info("[%s] mix (%s): voice separation cache removed (%s)", self.media.stem, self.engine, cache)

@@ -391,11 +391,13 @@ class VoiceoverMixin:
             "--config", str(config_path.resolve())])
 
     # Kept when the voice-over folder starts afresh: manual overrides, and the first measurement of every line
-    # (``voiceover.pipeline.stage_synth0`` takes over its rows for unchanged texts, so a time shift needs no synthesis).
-    KEPT_ON_RESET = ("overrides.json", "durations0.json")
+    # (``voiceover.pipeline.stage_synth0`` takes over its rows for unchanged texts, so a time shift needs no synthesis),
+    # and the speech check (``voiceover.speech_check`` reuses the results of clips whose audio and text did not change,
+    # keyed by their sha: after an edit of ``corrections.json`` only the changed clips are heard again).
+    KEPT_ON_RESET = ("overrides.json", "durations0.json", "speech_check.json")
 
     def _reset_voiceover_dir(self) -> None:
-        """A new dubbing script needs a fresh voice-over folder; manual overrides and ``durations0.json`` are kept."""
+        """A new dubbing script needs a fresh voice-over folder; the files of ``KEPT_ON_RESET`` are kept."""
         cues = self.vo_dir / "cues.json"
         if not cues.exists() or _load_json(cues).get("source_sha256") == _sha256(self.out / f"dub.ru.{self.engine}.json"):
             return
@@ -407,12 +409,21 @@ class VoiceoverMixin:
                 (self.vo_dir / name).write_bytes(data)
         log.info("[%s] voiceover: dubbing script changed, started a fresh %s", self.media.stem, self.vo_dir.name)
 
+    def _user_forces(self, stage: str) -> bool:
+        """Did the user's ``--force`` (a stage name) ask for ``stage`` to be done again (it or an earlier stage)?"""
+        from stt.stage_runner import STAGES
+
+        forced = getattr(self.args, "user_force", None) or getattr(self.args, "force", None)
+        return isinstance(forced, str) and forced in STAGES and STAGES.index(forced) <= STAGES.index(stage)
+
     def check(self) -> None:
         if not self.config["voiceover"].get("speech_check", True):
             save_json(self.vo_dir / "speech_check.json", {"schema": "voiceover-speech-check-v1", "skipped": True})
             return
-        self._module(f"check.{self.engine}", "voiceover.speech_check", [str(self.vo_dir.resolve()),
-                                                                         "--root", str(_repo_root())])
+        argv = [str(self.vo_dir.resolve()), "--root", str(_repo_root())]
+        if self._user_forces("check"):  # the user asked for this stage again: every clip is heard again
+            argv.append("--force")
+        self._module(f"check.{self.engine}", "voiceover.speech_check", argv)
         review = self.out / "review.json"
         with self.lock or nullcontext():  # the other lane may be writing it
             if self.config.get("review", True) and _review_is_stale(self.out):
