@@ -1164,3 +1164,51 @@ def test_donor_episode_end_to_end_has_no_teratts(tmp_path: Path, donors: Path) -
     assert all(str(row["source_id"]).startswith("ref:") and not row["is_teratts"] for row in twins)
     assert {row["reason"] for row in twins} == {"donor_standin", "own_voice_failed:no clean prompt",
                                                 "unknown_gender", "gender_by_voice"}
+
+
+def test_unknown_gender_cluster_female_cue_does_not_get_male_donor(tmp_path: Path, donors: Path) -> None:
+    """An unknown-gender mixed cluster assigned a male speaker donor must still voice female-labeled cues
+    with the female fallback donor (and preserve reason='unknown_gender'), both in stt.dub and line_preview."""
+    from ui import line_preview
+
+    male_donor = _donor_voice(donors, "m02_low")
+    default_male = _donor_voice(donors, "m01_keith")
+    default_female = _donor_voice(donors, "f01_kimmi")
+    voices = {"female": default_female, "male": default_male, "unknown": default_male}
+    speaker_voices = {"S05": male_donor}
+    speaker_meta = {"S05": {"kind": "donor_twin", "source_id": "ref:m02_low", "gender": "male",
+                            "reason": "unknown_gender"}}
+    records = [
+        {"index": 1, "start": 1000, "end": 3000, "speaker": "S05", "gender": "female",
+         "text": ["Привет."], "text_en": ["Hi."]},
+        {"index": 2, "start": 4000, "end": 6000, "speaker": "S05", "gender": "male",
+         "text": ["Да."], "text_en": ["Yes."]},
+        {"index": 3, "start": 7000, "end": 9000, "speaker": "S05", "gender": "unknown",
+         "text": ["Пойдём."], "text_en": ["Let's go."]},
+    ]
+
+    voiced, _ = dub.plan(records, voices, interjections="keep", speaker_voices=speaker_voices,
+                         speaker_voice_meta=speaker_meta)
+    assert [r["voice"] for r in voiced] == [default_female, male_donor, male_donor]
+    assert voiced[0]["voice_assignment"] == {"kind": "donor_twin", "source_id": "ref:f01_kimmi",
+                                             "reason": "unknown_gender"}
+    assert voiced[1]["voice_assignment"] == {"kind": "donor_twin", "source_id": "ref:m02_low",
+                                             "reason": "unknown_gender"}
+    assert voiced[2]["voice_assignment"] == {"kind": "donor_twin", "source_id": "ref:m02_low",
+                                             "reason": "unknown_gender"}
+
+    # Even without speaker_voice_meta, donor gender is read from the library manifest.
+    voiced_no_meta, _ = dub.plan(records, voices, interjections="keep", speaker_voices=speaker_voices)
+    assert [r["voice"] for r in voiced_no_meta] == [default_female, male_donor, male_donor]
+
+    # UI line preview obeys the same rule for an unknown-gender speaker's female line.
+    folder = _mkdir(tmp_path / "ep_preview")
+    (folder / "speakers.json").write_text(json.dumps([{"id": "S05", "gender": "unknown"}]), encoding="utf-8")
+    (folder / "speaker_voices.f5.json").write_text(json.dumps(speaker_voices), encoding="utf-8")
+    (folder / "speaker_voices.f5.meta.json").write_text(json.dumps(speaker_meta), encoding="utf-8")
+    (folder / "voiceover.f5.config.json").write_text(
+        json.dumps({"engine": {"strict_native": True, "donors_dir": str(donors)}}), encoding="utf-8")
+    f_voice, f_label = line_preview.resolve_voice(folder, "f5", 99, "S05", "female")
+    m_voice, m_label = line_preview.resolve_voice(folder, "f5", 99, "S05", "male")
+    assert f_voice == default_female and "женский" in f_label
+    assert m_voice == male_donor and m_label == "свой голос говорящего"

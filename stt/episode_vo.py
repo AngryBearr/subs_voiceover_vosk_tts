@@ -421,7 +421,7 @@ class VoiceoverMixin:
         import inspect
 
         from stt.donor_cast import (assign_episode_donors, collect_hero_embeddings, extract_speaker_features,
-                                    load_library, resolve_voice_spec)
+                                    load_library, parse_ref_id, resolve_voice_spec)
         from voiceover.engine_f5 import voice_id
 
         lib = load_library(donors_dir)  # a missing library stops the run: no silent TeraTTS
@@ -488,7 +488,9 @@ class VoiceoverMixin:
             else:
                 why = "donor_fallback"
             info = {k: v for k, v in (match.get(sid) or {}).items() if k in DONOR_MATCH_KEYS and v is not None}
-            meta[sid] = {"kind": "donor_twin", "source_id": ref_spec, "reason": why, **({"match": info} if info else {}),
+            donor_gender = lib.get(parse_ref_id(ref_spec)).gender
+            meta[sid] = {"kind": "donor_twin", "source_id": ref_spec, "gender": donor_gender, "reason": why,
+                         **({"match": info} if info else {}),
                          **({} if compatible else {"embedding_sha_mismatch": True})}
         return voices, meta
 

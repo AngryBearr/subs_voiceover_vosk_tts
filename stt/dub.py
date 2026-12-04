@@ -59,6 +59,7 @@ import re
 import sys
 from bisect import bisect_left
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -394,8 +395,14 @@ def plan(
                             **({"skip_reason": skip_reason} if skip_reason else {})})
             continue
         gender = rec.get("gender", "unknown")
+        speaker = str(rec.get("speaker") or "")
+        speaker_meta = (speaker_voice_meta if isinstance(speaker_voice_meta, dict) else {}).get(speaker)
         own_voice = None if rec.get("gender_changed") or rec.get("gender_by_voice") \
-            else (speaker_voices or {}).get(rec.get("speaker") or "")  # a changed gender needs that gender's voice
+            else (speaker_voices or {}).get(speaker)  # a changed gender needs that gender's voice
+        if own_voice is not None and gender in ("male", "female") and is_donor_voice(own_voice):
+            dg = donor_gender(own_voice, speaker_meta)
+            if dg is not None and dg != gender:
+                own_voice = None  # e.g. an unknown-gender cluster's female line must not use a male donor
         voice = own_voice or voices.get(gender, voices["unknown"])
         if rec.get("on_screen") and on_screen_voice == "neutral" and rec["index"] not in corrected:
             voice = voices.get(neutral_gender, voices["unknown"])
@@ -439,7 +446,7 @@ def voice_assignment(rec: dict[str, Any], voice: int | str, own_voice: int | str
         if rec["index"] in corrected:
             assignment["reason"] = MANUAL_SPEAKER + assignment["reason"]
         return assignment
-    if meta.get("reason") and not meta.get("assigned", True):
+    if meta.get("reason") and (not meta.get("assigned", True) or meta.get("kind") == "donor_twin"):
         reason = str(meta["reason"])
     else:
         reason = "unknown_gender" if gender == "unknown" else "no_speaker_voice"
@@ -453,6 +460,31 @@ def generic_voice_assignment(voice: int | str, reason: str) -> dict[str, str]:
     if is_donor_voice(voice):
         return {"kind": "donor_twin", "source_id": donor_source_id(voice), "reason": reason}
     return {"kind": "generic", "source_id": str(voice), "reason": reason}
+
+
+def donor_gender(voice: int | str, meta: Mapping[str, Any] | None = None, *,
+                 donors_dir: Path | None = None) -> str | None:
+    """``"male"`` or ``"female"`` of a donor voice (from ``speaker_voices.<engine>.meta.json`` when present,
+    else from the donor library's manifest); ``None`` when ``voice`` is not a donor or cannot be read."""
+    if isinstance(meta, Mapping) and meta.get("gender") in ("male", "female"):
+        return str(meta["gender"])
+    if not is_donor_voice(voice):
+        return None
+    text = str(voice)
+    try:
+        from stt.donor_cast import load_library, parse_ref_id
+
+        if text.startswith("ref:"):
+            return load_library(donors_dir).get(parse_ref_id(text)).gender
+        path = voice_path(voice)
+        if _is_donor_library(str(path.parent)):
+            resolved = path.resolve()
+            donor = next((d for d in load_library(path.parent).donors if d.wav_path == resolved), None)
+            if donor is not None:
+                return donor.gender
+    except (OSError, ValueError, KeyError):  # a broken manifest: leave the decision to the caller
+        pass
+    return None
 
 
 def donor_source_id(voice: int | str) -> str:

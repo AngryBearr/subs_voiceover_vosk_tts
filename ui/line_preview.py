@@ -264,11 +264,26 @@ def resolve_voice(folder: Path, engine: str, index: int, speaker_id: str | None,
     own: dict[str, Any] = _load(path) if path.exists() else {}
     cards = _load(folder / "speakers.json") if (folder / "speakers.json").exists() else []
     card = next((c for c in cards if c.get("id") == speaker_id), {})
+    meta_path = folder / f"speaker_voices.{engine}.meta.json"
+    meta_all: dict[str, Any] = {}
+    if meta_path.exists():
+        try:
+            loaded_meta = _load(meta_path)
+            if isinstance(loaded_meta, dict):
+                meta_all = loaded_meta
+        except (OSError, ValueError):
+            pass
     if speaker_id in own and card.get("gender") in (gender, None, "unknown"):
         voice = own[speaker_id]
-        return (_native(voice, _donors_dir(_f5_settings(folder)))
-                if isinstance(voice, str) and voice.startswith("ref:") else voice,
-                "свой голос говорящего")
+        donors_dir = _donors_dir(_f5_settings(folder)) if engine == "f5" else None
+        resolved_voice = (_native(voice, donors_dir)
+                          if isinstance(voice, str) and voice.startswith("ref:") else voice)
+        from stt.dub import donor_gender, is_donor_voice
+
+        dg = (donor_gender(resolved_voice, meta_all.get(speaker_id), donors_dir=donors_dir)
+              if is_donor_voice(resolved_voice) else None)
+        if gender not in GENDERS or dg is None or dg == gender:
+            return resolved_voice, "свой голос говорящего"
     voice = _generic_voice(folder, engine, gender if gender in GENDERS else "male", records, own)
     return voice, f"общий {'женский' if gender == 'female' else 'мужской'} голос"
 
