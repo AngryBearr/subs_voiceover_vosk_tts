@@ -8,6 +8,7 @@ Split out of ``stt/run.py`` as a mixin of ``stt.run.Episode``; its log lines kee
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import shutil
 import threading
@@ -336,10 +337,35 @@ class MediaMixin:
         if crowd.get("enabled"):  # shouts the dub left out, on a layer of their own under the voice-over
             from stt import crowd as crowd_layer
 
-            generic = ",".join(f"{k}={v}" for k, v in self._engine()["voices"].items())  # this engine's, not the last dub's
+            engines = self.config["voiceover"].get("engines", {})
+            f5_cfg = engines.get("f5", {}) if self.engine == "f5" else {}
+            native: list[str] = []
+            tera_argv: list[str] = []
+            if self.engine == "f5" and crowd.get("f5_native", False):  # shouts by ESpeech in donor voices
+                from stt.episode_vo import f5_donors_dir
+
+                donors_dir = f5_donors_dir(f5_cfg)
+                native = ["--f5-native"] + (["--donors-dir", str(donors_dir)] if donors_dir is not None else [])
+            if self.engine == "f5" and not native and str(f5_cfg.get("fallback", "vosk")) == "donor":
+                # the speech has no TeraTTS, the shouts keep it until crowd.f5_native is turned on
+                log.warning("[%s] mix (f5): the shout layer crowd.f5.wav is said by TeraTTS although the speech runs on "
+                            "donors (fallback: \"donor\"), because crowd.f5_native is off; turn it on for a track "
+                            "without TeraTTS", self.media.stem)
+                section: dict[str, Any] = engines.get("teratts", {}) or {}
+                tera = section.get("voices") or {"female": "ru_f1+ru_f2", "male": "ru_m5"}
+                generic = ",".join(f"{g}=teratts:{tera.get(g, tera['male'])}"
+                                   for g in dict.fromkeys(["female", "male", *f5_cfg.get("voices", {})]))
+                # the episode's own TeraTTS settings (preset, show, season), not the ones of stt_config.json
+                listen = bool(self.config["voiceover"].get("listen_stress", True))
+                tera_argv = ["--teratts-config", json.dumps({"listen_stress": listen, **section}, ensure_ascii=False)]
+            else:
+                shout_voices: dict[str, Any] = dict(self._engine()["voices"])  # this engine's, not the last dub's
+                if native:  # the voices the dubbing script was made with: its donors sound like no lead
+                    shout_voices.update(self._dub_donor_voices(shout_voices))
+                generic = ",".join(f"{k}={v}" for k, v in shout_voices.items())
             crowd_layer.main([str(self.out), "--engine", self.engine, "--voices", str(crowd.get("voices", 1)),
                               "--neutral-gender", str(self.on_screen()["neutral_gender"]), "--generic-voices", generic]
-                             + (["--solo"] if crowd.get("solo", True) else []))
+                             + (["--solo"] if crowd.get("solo", True) else []) + native + tera_argv)
             argv += ["--extra", f"{self.out / f'crowd.{self.engine}.wav'}:{crowd.get('gain_db', -3.0)}"]
         with _MIX_GATE:  # two lanes mixing at once, or a mix beside the F5 worker without room, got the process OOM-killed
             gpu_budget.wait_for_mix_ram(self.mix_ram_minutes(), self.media.stem)
@@ -361,6 +387,20 @@ class MediaMixin:
         if minutes is None or block <= 0:
             return minutes
         return min(minutes, max(block * 2, 15.0))
+
+    def _dub_donor_voices(self, voices: dict[str, Any]) -> dict[str, Any]:
+        """The donor voices this engine's dubbing script gave the genders of ``voices`` (``dub.report.<engine>.json``;
+        with ``fallback: "donor"`` they are picked away from the episode's leads). Empty without the report; a
+        voice of the report that is not a donor is left out."""
+        from stt.dub import is_donor_voice
+
+        report = self.out / f"dub.report.{self.engine}.json"
+        try:
+            scripted = json.loads(report.read_text(encoding="utf-8")).get("voices") or {}
+        except (OSError, ValueError, AttributeError):
+            return {}
+        return {gender: voice for gender, voice in scripted.items()
+                if gender in voices and isinstance(voice, str) and is_donor_voice(voice)}
 
     def widened_track(self, track: Path) -> Path:
         """The voice track to mix: for a cloned engine whose references are narrowband (old seasons), ``track.wide.wav``

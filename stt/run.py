@@ -279,7 +279,8 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
                              self.subtitle_key())
                     return True
         if stage == "dub" and self.dub_policy_changed():
-            log.info("[%s] show dub policies changed: the dubbing script is made again", self.media.stem)
+            log.info("[%s] show dub policies (or the donor voices of ESpeech) changed: the dubbing script is made again",
+                     self.media.stem)
             return True
         mark = self.stamp(stage)
         if mark.exists() and any(p.exists() and p.stat().st_mtime > mark.stat().st_mtime for p in inputs or []):

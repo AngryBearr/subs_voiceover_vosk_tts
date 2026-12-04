@@ -30,6 +30,7 @@ from typing import Any
 import numpy as np
 
 from stt import progress
+from stt.donor_cast import is_ref_spec, resolve_voice_spec
 from stt.runner import ENV_WORKERS, run_worker, worker_python
 from voiceover.engine import (PROVENANCE_FIELDS, TERATTS, PreparedText, SynthResult, VoskEngine, _sha256_file,
                               cache_key, postprocess_wav, read_cache_entry, write_cache_entry)
@@ -80,9 +81,12 @@ def fallback_references(folder: Path, model_path: Path, voices: dict[str, int]) 
     return {gender: vosk_reference(folder, model_path, gender, voice) for gender, voice in voices.items()}
 
 
-def standin_voice(spec: str, folder: Path, model_path: Path) -> str:
+def standin_voice(spec: str, folder: Path, model_path: Path, *, donors_dir: Path | None = None) -> str:
     """A stand-in pool entry as a line voice: ``teratts:<voice>`` as is, ``vosk:<id>`` as the cloned Vosk
-    sentence, anything else is the path of a reference WAV (transcript ``.txt`` beside it)."""
+    sentence, ``ref:<donor_id>`` as that donor's clip of the library in ``donors_dir`` (default
+    ``models/espeech_donors``), anything else is the path of a reference WAV (transcript ``.txt`` beside it)."""
+    if is_ref_spec(spec):
+        return resolve_voice_spec(spec, donors_dir=donors_dir)
     if spec.startswith(TERATTS):
         return spec
     if spec.startswith("vosk:"):
@@ -133,6 +137,16 @@ class F5Engine(VoskEngine):
         self._accentizer: Any = None
         self.teratts_config = dict(config.get("teratts", {}))  # for teratts:<voice> lines
         self._teratts: Any = None
+        # ``strict_native`` (set by ``fallback: "donor"``): every line is said by ESpeech itself; a TeraTTS voice is
+        # an error, never a silent fallback. ``donors_dir``: the library of ``ref:<donor_id>`` voices. Neither is
+        # part of the cache identity: they do not change the audio of a line that is synthesised.
+        self.strict_native: bool = bool(config.get("strict_native", False) or config.get("fallback") == "donor")
+        self.donors_dir: Path | None = Path(str(config["donors_dir"])) if config.get("donors_dir") else None
+        self._refs: dict[str, str] = {}  # ref:<donor_id> -> <wav>#<hash>
+        if self.strict_native and self.voice.startswith(TERATTS):
+            raise ValueError(f"F5Engine strict_native mode rejects TeraTTS default voice: {self.voice!r}")
+        if is_ref_spec(self.voice):
+            self.voice = self._native(self.voice)  # type: ignore[assignment]
         if not self.voice.startswith(TERATTS) and not Path(clip_path(self.voice)).is_file():
             raise FileNotFoundError(f"F5 default voice (reference WAV) not found: {self.voice!r}")
 
@@ -151,14 +165,27 @@ class F5Engine(VoskEngine):
         """The clip's path and content: another clip under the same name is another voice."""
         return voice if voice.startswith(TERATTS) else voice_id(clip_path(voice))
 
+    def _native(self, voice: str) -> str:
+        """``ref:<donor_id>`` as the donor's clip (``<wav>#<hash>``); any other voice as is."""
+        if not is_ref_spec(voice):
+            return voice
+        if voice not in self._refs:
+            self._refs[voice] = resolve_voice_spec(voice, donors_dir=self.donors_dir)
+        return self._refs[voice]
+
     def _voice(self, row: PreparedText) -> str:  # type: ignore[override]
-        return self.voice if row.voice is None else str(row.voice)
+        return self.voice if row.voice is None else self._native(str(row.voice))
 
     def duration(self, text: str) -> float:
         """Natural length of a line at the target speech rate times ``base_rate`` (seconds)."""
         return max(0.6, syllables(text) / (self.target_syl_per_sec * self.base_rate) + 0.25)
 
     def synthesize_many(self, prepared: list[PreparedText], cache_dir: Path, workers: int = 1) -> list[SynthResult]:
+        if self.strict_native:  # TeraTTS is never loaded: a line that asks for it is a mistake of the script
+            for row in prepared:
+                if self._is_teratts(row):
+                    raise ValueError(f"F5Engine strict_native mode rejects TeraTTS cue {row.cue_id!r} ({row.voice!r})")
+            return self._synthesize_f5(prepared, cache_dir)
         # people without a clip: TeraTTS voices, the rest cloned by F5
         return self._with_teratts(prepared, cache_dir, lambda rows: self._synthesize_f5(rows, cache_dir))
 

@@ -64,15 +64,19 @@ def clip_of(voice: str) -> Path | None:
 
 def references_edge(voices_json: Path) -> float | None:
     """Median band edge of the reference clips an engine used for an episode (``speaker_voices.<engine>.json``: speaker
-    id -> voice); None when it names no clip."""
+    id -> voice); None when it names no clip. Donor clips of the ESpeech library (``stt.dub.is_donor_voice``) are
+    left out: they are wide-band studio recordings and say nothing about the band of the show."""
     import soundfile as sf
+
+    from stt.dub import is_donor_voice
 
     try:
         voices: dict[str, Any] = json.loads(voices_json.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     edges = []
-    for clip in {c for c in (clip_of(str(v)) for v in voices.values()) if c is not None}:
+    show_voices = [str(v) for v in voices.values() if not is_donor_voice(str(v))]
+    for clip in sorted({c for c in (clip_of(v) for v in show_voices) if c is not None}):
         audio, rate = sf.read(clip, dtype="float32", always_2d=False)
         edges.append(band_edge(audio, rate))
     return statistics.median(edges) if edges else None

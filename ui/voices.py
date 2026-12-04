@@ -117,8 +117,12 @@ def _voice_hash(voice: str) -> str:
 
 
 def _is_standin(voice: str) -> bool:
-    """A season stand-in voice of the F5 track (``teratts:<voice>`` or a clip made in ``fallback_voices``)."""
-    return voice.startswith("teratts:") or "fallback_voices" in voice
+    """A season stand-in voice of the F5 track: ``teratts:<voice>``, a clip made in ``fallback_voices`` or a donor of
+    the ESpeech library (``fallback: "donor"``). None of them is a person's own clip, so none makes an episode
+    look behind the season's clips."""
+    from stt.dub import is_donor_voice
+
+    return voice.startswith("teratts:") or "fallback_voices" in voice or is_donor_voice(voice)
 
 
 def same_key(a: str | None, b: str) -> bool:

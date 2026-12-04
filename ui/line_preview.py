@@ -156,25 +156,96 @@ def _season_config() -> dict[str, Any]:
     return load_config(REPO_ROOT / "stt_config.json")
 
 
+def _donors_dir(f5_config: dict[str, Any] | None = None) -> Path | None:
+    """The donor library folder of ``voiceover.engines.f5.donors_dir`` (relative to the repository); ``None``: the
+    default one (``models/espeech_donors``)."""
+    if f5_config is None:
+        f5_config = (_season_config().get("voiceover") or {}).get("engines", {}).get("f5") or {}
+    raw = f5_config.get("donors_dir")
+    return _resolve(str(raw)) if raw else None
+
+
+def _saved_f5_engine(folder: Path) -> dict[str, Any]:
+    """The ``engine`` settings ``stt.run`` saved for this episode's ESpeech track (``voiceover.f5.config.json``);
+    empty when the episode was not voiced by ESpeech yet or the file cannot be read."""
+    saved = folder / "voiceover.f5.config.json"
+    if not saved.is_file():
+        return {}
+    try:
+        engine = _load(saved).get("engine")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return engine if isinstance(engine, dict) else {}
+
+
+def _layered_config(folder: Path) -> dict[str, Any]:
+    """The settings in effect for the season of ``folder``: the season's own (``season_settings.json`` beside the
+    episode folders, ``ui.season_settings``) on top of the global ones, else ``stt_config.json`` with its local
+    file."""
+    try:
+        from ui import season_settings
+
+        if season_settings.has_own(folder.parent):
+            return season_settings.effective(season_settings.global_config(), folder.parent)
+    except (OSError, ValueError) as error:
+        log.warning("season settings of %s not read (%s): the general ones are used", folder.parent, error)
+    return _season_config()
+
+
+def _f5_settings(folder: Path) -> dict[str, Any]:
+    """``voiceover.engines.f5`` as this episode uses it. What the episode was voiced with comes first (the saved
+    ``voiceover.f5.config.json``: ``strict_native`` says the donor mode, ``donors_dir`` the library), so a preview
+    sounds like the episode also after the general setting changed; an episode not voiced yet takes the season's
+    settings, then the general ones."""
+    f5: dict[str, Any] = dict((_layered_config(folder).get("voiceover") or {}).get("engines", {}).get("f5") or {})
+    saved = _saved_f5_engine(folder)
+    if not saved:
+        return f5
+    if saved.get("strict_native") or saved.get("fallback") == "donor":
+        f5["fallback"] = "donor"
+    elif f5.get("fallback") == "donor":  # voiced before the donor mode was turned on
+        f5["fallback"] = "teratts" if saved.get("teratts") else "vosk"
+    f5.pop("donors_dir", None)
+    if saved.get("donors_dir"):
+        f5["donors_dir"] = saved["donors_dir"]
+    return f5
+
+
+def _native(voice: Any, donors_dir: Path | None) -> Any:
+    """``ref:<donor_id>`` as the donor's clip (``<wav>#<hash>``); any other voice as is."""
+    from stt.donor_cast import is_ref_spec, resolve_voice_spec
+
+    return resolve_voice_spec(voice, donors_dir=donors_dir) if is_ref_spec(voice) else voice
+
+
 def _generic_voice(folder: Path, engine: str, gender: str, records: list[dict[str, Any]],
                    own: dict[str, Any]) -> Any:
     """The engine's voice of a gender for people without their own: the one this episode's script gives them most,
-    else the setting (``voiceover.engines.<engine>.voices``; F5 "auto": the season's cloned Vosk sentence)."""
+    else the setting (``voiceover.engines.<engine>.voices``; F5 "auto": the season's cloned Vosk sentence, or with
+    ``fallback: "donor"`` the default donor of the ESpeech library). The ESpeech mode and library are the ones of
+    `_f5_settings`: the episode's saved config first."""
     taken = {json.dumps(v, ensure_ascii=False) for v in own.values()}
     counts = Counter(json.dumps(r["voice"], ensure_ascii=False) for r in records
                      if r.get("gender") == gender and r.get("voice") is not None
                      and json.dumps(r["voice"], ensure_ascii=False) not in taken)
     if counts:
         return json.loads(counts.most_common(1)[0][0])
-    voices = ((_season_config().get("voiceover") or {}).get("engines", {}).get(engine, {}).get("voices") or {})
+    layered = (_layered_config(folder).get("voiceover") or {}).get("engines", {})
+    voices = (layered.get(engine) or {}).get("voices") or {}
     value = voices.get(gender, voices.get("male"))
     if engine != "f5":
         return int(value) if isinstance(value, str) and value.isdigit() else value
+    from stt.donor_cast import is_ref_spec, load_library
     from voiceover.engine_f5 import voice_id
 
+    f5 = _f5_settings(folder)
+    if is_ref_spec(value):
+        return _native(value, _donors_dir(f5))
     if value and value != "auto":
         return voice_id(value)
-    vosk = (_season_config().get("voiceover") or {}).get("engines", {}).get("vosk", {}).get("voices") or {}
+    if f5.get("fallback") == "donor":  # never a Vosk sentence or TeraTTS: the library's default donor
+        return voice_id(load_library(_donors_dir(f5)).default_voice(gender).wav_path)
+    vosk = (layered.get("vosk") or {}).get("voices") or {}
     number = vosk.get(gender, {"female": 49, "male": 56}[gender if gender in GENDERS else "male"])
     clip = folder.parent / "fallback_voices" / f"fallback_{gender}_vosk{int(number)}.wav"
     return voice_id(clip) if clip.is_file() else None
@@ -194,7 +265,10 @@ def resolve_voice(folder: Path, engine: str, index: int, speaker_id: str | None,
     cards = _load(folder / "speakers.json") if (folder / "speakers.json").exists() else []
     card = next((c for c in cards if c.get("id") == speaker_id), {})
     if speaker_id in own and card.get("gender") in (gender, None, "unknown"):
-        return own[speaker_id], "свой голос говорящего"
+        voice = own[speaker_id]
+        return (_native(voice, _donors_dir(_f5_settings(folder)))
+                if isinstance(voice, str) and voice.startswith("ref:") else voice,
+                "свой голос говорящего")
     voice = _generic_voice(folder, engine, gender if gender in GENDERS else "male", records, own)
     return voice, f"общий {'женский' if gender == 'female' else 'мужской'} голос"
 
@@ -209,12 +283,23 @@ def episode_config(folder: Path, engine: str) -> tuple[dict[str, Any], str]:
         return _load(saved), "настройки озвучки серии"
     from stt.config import effective_voiceover_policy
 
-    stt_cfg = _season_config()
+    stt_cfg = _layered_config(folder)
     cfg = stt_cfg.get("voiceover") or {}
     vo_config = _load(REPO_ROOT / cfg.get("config", "voiceover_config.json"))
     settings = {k: v for k, v in (cfg.get("engines", {}).get(engine) or {}).items()
                 if k not in ("voices", "fallback", "own_voice", "standin_pool", "reference_language")}
     settings.pop("sample_rate", None)
+    f5 = (cfg.get("engines", {}).get("f5") or {}) if engine == "f5" else {}
+    donors_dir = _donors_dir(f5) if engine == "f5" else None
+    settings.pop("donors_dir", None)
+    if donors_dir is not None:
+        settings["donors_dir"] = str(donors_dir)
+    if f5.get("fallback") == "donor":  # as stt.run sets it: ESpeech only, the default donor as the engine's voice
+        from stt.donor_cast import load_library
+        from voiceover.engine_f5 import voice_id
+
+        settings["strict_native"] = True
+        settings["voice"] = voice_id(load_library(donors_dir).default_voice("male").wav_path)
     normalization = {**vo_config["engine"].get("normalization", {}), **cfg.get("normalization", {}),
                      **settings.pop("normalization", {})}
     if (folder / "stress.json").exists():
@@ -236,10 +321,19 @@ def _file_digest(path: Path | None) -> str | None:
     return digest.hexdigest()
 
 
-def _voice_fingerprint(voice: Any) -> list[Any]:
-    """Live content digest of a file-backed voice clip (+ its transcript) so edits to a clip invalidate cached previews."""
+def _voice_fingerprint(voice: Any, donors_dir: Path | None = None) -> list[Any]:
+    """Live content digest of a file-backed voice clip (+ its transcript) so edits to a clip invalidate cached previews.
+    ``ref:<donor_id>`` is the donor's clip in the library of ``donors_dir``."""
     if not isinstance(voice, str) or voice.startswith("teratts:"):
         return [voice]
+    if voice.startswith("ref:"):
+        from stt.donor_cast import resolve_ref
+
+        try:
+            clip = resolve_ref(voice, donors_dir)
+        except (OSError, KeyError, ValueError):  # the engine reports the missing donor
+            return [voice]
+        return [voice, _file_digest(clip), _file_digest(clip.with_suffix(".txt"))]
     clip = Path(voice.split("#", 1)[0])
     resolved = _resolve(clip)
     if not resolved.is_file():
@@ -252,12 +346,13 @@ def _key(config: dict[str, Any], text: str, voice: Any, calibration: Path | None
     norm_cfg = engine_cfg.get("normalization") or {}
     stress_raw = norm_cfg.get("stress_dict")
     stress_path = _resolve(stress_raw) if stress_raw else None
+    donors_dir = _resolve(str(engine_cfg["donors_dir"])) if engine_cfg.get("donors_dir") else None
     payload = json.dumps([
         engine_cfg,
-        _voice_fingerprint(engine_cfg.get("voice")),
+        _voice_fingerprint(engine_cfg.get("voice"), donors_dir),
         (config.get("policy") or {}).get("base_syl_per_sec"),
         text,
-        _voice_fingerprint(voice),
+        _voice_fingerprint(voice, donors_dir),
         _file_digest(stress_path),
         _file_digest(calibration),
     ], ensure_ascii=False, sort_keys=True, default=str)

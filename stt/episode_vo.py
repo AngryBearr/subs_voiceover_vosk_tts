@@ -12,11 +12,12 @@ import json
 import logging
 import re
 import shutil
+import threading
 from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from stt.config import effective_voiceover_policy
+from stt.config import F5_FALLBACKS, effective_voiceover_policy
 from stt.runner import save_json
 from stt.stage_runner import run_module
 
@@ -67,6 +68,80 @@ def _own_kind(sid: str, voice: str) -> str:
     from stt.dub import voice_stem
 
     return "subcluster" if "@" in voice_stem(voice) or "@" in sid else "own"
+
+
+# what speaker_voices.f5.meta.json keeps of a donor match (stt.donor_cast.pick_donor / assign_episode_donors)
+DONOR_MATCH_KEYS = ("kind", "library_version", "score", "cos", "f0_score", "age_score", "max_hero_cos",
+                    "hero_collision_fallback", "scene_conflict", "standin_key", "migrated_from")
+
+
+_STANDINS_GUARD = threading.Lock()  # one writer of a season's standins.json at a time inside this process
+
+
+def _write_standins(path: Path, before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]],
+                    lock: Any = None) -> bool:
+    """Save the stand-ins this episode added or changed (``after`` against ``before``, the file as this episode read
+    it) into ``standins.json``. The file is read again right before the write and only this episode's keys are put
+    on top, so the entries another episode wrote meanwhile stay. ``lock``: the episode's lock (the other lane of the
+    same video). Returns whether the file was written."""
+    from utils.atomic_io import write_text_atomic
+
+    mine = {key: value for key, value in after.items() if before.get(key) != value}
+    if not mine:
+        return False
+    with lock or nullcontext(), _STANDINS_GUARD:
+        try:
+            current: Any = _load_json(path) if path.exists() else {}
+        except (OSError, ValueError):
+            current = {}
+        merged: dict[str, dict[str, Any]] = dict(current) if isinstance(current, dict) else {}
+        merged.update(mine)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(path, json.dumps(merged, ensure_ascii=False, indent=1) + "\n")
+    return True
+
+
+def _standin_settled(card: dict[str, Any] | None, gender: str, standins: dict[str, dict[str, Any]], bank: Any,
+                     library: Any) -> bool:
+    """Whether a season person already has a donor in ``standins.json`` that this library still has, of the person's
+    gender (``unknown`` counts as male, as everywhere): such a speaker needs no voice print to be matched."""
+    from stt.donor_cast import is_ref_spec, parse_ref_id
+    from stt.voice_bank import find_standin, person_key
+
+    if not card or not (person_key(dict(card)) or card.get("person_id")):
+        return False
+    known = find_standin(standins, dict(card), bank)
+    voice = standins[known].get("voice") if known is not None else None
+    if not is_ref_spec(voice):
+        return False
+    try:
+        donor_id = parse_ref_id(str(voice))
+    except ValueError:
+        return False
+    return bool(library.has(donor_id)) and library.get(donor_id).gender == ("female" if gender == "female" else "male")
+
+
+def _embeddings_compatible(library: Any) -> bool:
+    """Whether the library's voice prints can be compared with prints made now (the same ``resnet293-ft`` weights);
+    a library that cannot tell is trusted."""
+    check = getattr(library, "embeddings_compatible", None)
+    if check is None:
+        return True
+    try:
+        return bool(check())
+    except (OSError, ValueError) as error:
+        log.warning("donor library: the voice-print weights could not be compared (%s)", error)
+        return True
+
+
+def f5_donors_dir(f5_config: dict[str, Any]) -> Path | None:
+    """The donor library folder of ``voiceover.engines.f5.donors_dir`` (relative to the repository), or ``None`` for
+    the default one (``models/espeech_donors``)."""
+    raw = f5_config.get("donors_dir")
+    if not raw:
+        return None
+    path = Path(str(raw))
+    return path if path.is_absolute() else _repo_root() / path
 
 
 REVIEW_SOURCES = ("subs.ru.json", "line_gender.json", "own_voice/report.json")  # what review.json is made from
@@ -121,9 +196,38 @@ class VoiceoverMixin:
         if host and self.engine == "vosk":  # the host's lines in a TeraTTS voice inside the Vosk track
             tera = {k: v for k, v in cfg.get("engines", {}).get("teratts", {}).items() if k not in ("voices", "sample_rate")}
             engine["teratts"] = {"listen_stress": engine["listen_stress"], **tera, "voice": host}
-        if self.engine == "f5":  # speakers without a clip: TeraTTS voices, or a Vosk voice cloned by F5
+        if self.engine == "f5":  # speakers without a clip: TeraTTS voices, a Vosk voice cloned by F5, or donors
             from voiceover.engine_f5 import TERATTS, fallback_references, voice_id
 
+            fallback = str(engine.get("fallback", "vosk"))
+            if fallback not in F5_FALLBACKS:
+                raise ValueError(f"unknown f5 fallback mode: {fallback!r}")
+            donors_dir = f5_donors_dir(engine)
+            engine.pop("donors_dir", None)
+            if fallback == "donor":  # 0 % TeraTTS: ESpeech clones a donor of the library, nothing is made by Vosk
+                from stt.donor_cast import is_ref_spec, load_library, resolve_voice_spec
+
+                engine.pop("fallback")
+                engine.pop("teratts", None)  # no TeraTTS settings may reach voiceover.f5.config.json in this mode
+                lib = load_library(donors_dir)
+                engine["strict_native"] = True
+                if donors_dir is not None:
+                    engine["donors_dir"] = str(donors_dir)
+                male = voice_id(lib.default_voice("male").wav_path)
+                native = {"female": voice_id(lib.default_voice("female").wav_path), "male": male, "unknown": male}
+                engine["voice"] = male  # the default voice F5 clones (calibration probes it)
+                voices: dict[str, Any] = {}
+                for gender, voice in engine["voices"].items():
+                    if voice == "auto":
+                        voices[gender] = native.get(gender, male)
+                    elif is_ref_spec(voice):
+                        voices[gender] = resolve_voice_spec(voice, donors_dir=donors_dir)
+                    elif str(voice).startswith(TERATTS):
+                        raise ValueError(f"f5 fallback='donor' rejects TeraTTS voice {voice!r} for {gender}")
+                    else:
+                        voices[gender] = voice_id(voice)
+                engine["voices"] = voices
+                return engine
             vo = _load_json(_repo_root() / cfg.get("config", "voiceover_config.json"))
             vosk = cfg.get("engines", {}).get("vosk", {}).get("voices", {"female": 49, "male": 56})
             refs = fallback_references(self.references.parent / "fallback_voices",
@@ -169,7 +273,6 @@ class VoiceoverMixin:
         """{speaker id: voice} of this episode's people (F5 engine): their own clip, else a season stand-in."""
         from stt.shows import ShowProfile
         from stt.voice_bank import VoiceBank, find_entry, find_standin, person_key
-        from utils.atomic_io import write_text_atomic
         from voiceover.engine_f5 import standin_voice, voice_id
 
         merge = (self.profile.merge_identities if hasattr(self, "profile")
@@ -203,10 +306,14 @@ class VoiceoverMixin:
         cards = _load_json(self.out / "speakers.json")
         subs = self.out / "subs.en.json"
         spoken = {c.get("speaker") for c in _load_json(subs)} if subs.exists() else None  # None: do not filter
-        pool: dict[str, list[str]] = self.config["voiceover"].get("engines", {}).get("f5", {}).get("standin_pool") or {}
+        f5_cfg: dict[str, Any] = self.config["voiceover"].get("engines", {}).get("f5", {})
+        pool: dict[str, list[str]] = f5_cfg.get("standin_pool") or {}
+        donor_mode = str(f5_cfg.get("fallback", "vosk")) == "donor"  # people without a clip: donors, never TeraTTS
+        donors_dir = f5_donors_dir(f5_cfg)
+        donor_kw: dict[str, Any] = {"donors_dir": donors_dir} if donors_dir is not None else {}
         standins_path = self.references / "standins.json"
         standins: dict[str, dict[str, Any]] = _load_json(standins_path) if standins_path.exists() else {}
-        before = json.dumps(standins, sort_keys=True)
+        before: dict[str, dict[str, Any]] = json.loads(json.dumps(standins))  # the file as this episode read it
         mapping: dict[str, str] = {}
         meta: dict[str, dict[str, Any]] = {}  # speaker id -> where the voice came from (speaker_voices.f5.meta.json)
         own = stand = generic = 0
@@ -239,7 +346,7 @@ class VoiceoverMixin:
         own_reasons: dict[str, str] = {}
         converted = self._own_voice_mapping({**bare, **offered}, reasons_out=own_reasons)
         for card in pending:
-            if card["id"] in converted:
+            if card["id"] in converted or donor_mode:  # donor mode: a pool or standins.json voice is never used as is
                 continue
             key = person_key(card)
             gender = card.get("gender") if card.get("gender") in pool else "male"
@@ -254,17 +361,26 @@ class VoiceoverMixin:
             spec = standins[known]["voice"]
             model = _repo_root() / _load_json(_repo_root() / self.config["voiceover"].get(
                 "config", "voiceover_config.json"))["engine"]["model_path"] if spec.startswith("vosk:") else Path()
-            mapping[card["id"]] = standin_voice(spec, self.references.parent / "fallback_voices", model)
+            mapping[card["id"]] = standin_voice(spec, self.references.parent / "fallback_voices", model, **donor_kw)
             meta[card["id"]] = {"kind": _standin_kind(str(spec)), "source_id": str(spec), "reason": "standin_pool"}
             stand += 1
-        if json.dumps(standins, sort_keys=True) != before:
-            self.references.mkdir(parents=True, exist_ok=True)
-            write_text_atomic(standins_path, json.dumps(standins, ensure_ascii=False, indent=1) + "\n")
+        donors: dict[str, str] = {}
+        donor_meta: dict[str, dict[str, Any]] = {}
+        self._donor_generic: dict[str, str] = {}  # donor mode: the voice of a gender that sounds like no lead
+        if donor_mode:  # everybody still without a voice: a matched donor of the library (season people keep theirs)
+            unassigned = {c["id"]: str(c.get("gender")) for c in pending if c["id"] not in converted}
+            unassigned.update({sid: gender for sid, gender in bare.items() if sid not in converted})
+            donors, donor_meta = self._donor_voices(
+                unassigned, own={**mapping, **converted}, cards=cards, bank=bank, standins=standins,
+                donors_dir=donors_dir, own_reasons=own_reasons, pending_ids={c["id"] for c in pending})
+        _write_standins(standins_path, before, standins, getattr(self, "lock", None))
         mapping.update(converted)
         for sid, voice in converted.items():
             meta[sid] = {"kind": _own_kind(sid, voice), "source_id": sid, "reason": "own_voice_sample"}
+        mapping.update(donors)
+        meta.update(donor_meta)
         for sid, gender in bare.items():
-            if sid in converted:
+            if sid in converted or sid in donors:
                 continue
             if sid in own_reasons:
                 why = f"own_voice_failed:{own_reasons[sid]}"
@@ -280,8 +396,101 @@ class VoiceoverMixin:
         save_json(self.out / "speaker_voices.f5.meta.json", meta)
         log.info("[%s] F5 voices: %d speakers with their own clip, %d stand-ins from the pool, %d with an own-voice "
                  "sample (X-Voice), %d on the generic voice", self.media.stem, own, stand, len(converted),
-                 generic - sum(1 for sid in converted if sid in bare))
+                 generic - sum(1 for sid in converted if sid in bare) - sum(1 for sid in donors if sid in bare))
+        if donor_mode:
+            log.info("[%s] F5 voices: %d speakers on a donor of the ESpeech library (no TeraTTS)", self.media.stem,
+                     len(donors))
         return path
+
+    def _donor_voices(self, unassigned: dict[str, str], *, own: dict[str, str], cards: list[dict[str, Any]],
+                      bank: Any, standins: dict[str, dict[str, Any]], donors_dir: Path | None,
+                      own_reasons: dict[str, str], pending_ids: set[str],
+                      ) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+        """``({speaker id: donor clip as a voice id}, {speaker id: meta})`` for the speakers of ``unassigned``
+        (``{speaker id: gender}``) with ``fallback: "donor"``: the donor of the ESpeech library closest to each
+        speaker's voice (``stt.donor_cast.assign_episode_donors``), away from the voices of the people who have
+        their own clip (``own``). ``standins`` is edited in place (season people keep their donor; TeraTTS entries
+        are migrated); the caller writes it. Also sets ``self._donor_generic``: the library's voice of each gender
+        that sounds like none of the leads (``dub`` gives it to the lines without a speaker's voice).
+
+        Voice prints are made on the CPU (a few short pieces per speaker: about a second, and no video memory is
+        taken from the separation, the encoder or ESpeech), and only when somebody has to be matched: a season
+        person with a valid donor in ``standins`` needs none. Without the episode's ``audio.wav`` or the model the
+        values of the speaker cards are used. A library whose prints were made with other weights is not compared
+        by voice at all (pitch and age still are); the meta then says ``embedding_sha_mismatch``."""
+        import inspect
+
+        from stt.donor_cast import (assign_episode_donors, collect_hero_embeddings, extract_speaker_features,
+                                    load_library, resolve_voice_spec)
+        from voiceover.engine_f5 import voice_id
+
+        lib = load_library(donors_dir)  # a missing library stops the run: no silent TeraTTS
+        compatible = _embeddings_compatible(lib)
+        if not compatible:
+            log.warning("[%s] the donor library's voice prints were made with other %s weights than the ones here: "
+                        "donors are matched by pitch and age only, the leads' voices are not compared (rebuild the "
+                        "library: python -m stt.donor_build)", self.media.stem, lib.embedding_model)
+        by_id = {str(c.get("id")): c for c in cards}
+        todo = [sid for sid, gender in unassigned.items()
+                if not _standin_settled(by_id.get(sid), gender, standins, bank, lib)]
+        subs_path = self.out / "subs.en.json"
+        subs_rows: list[dict[str, Any]] = _load_json(subs_path) if subs_path.exists() else []
+        embedder: Any = None
+        if compatible and todo and (self.out / "audio.wav").is_file():
+            try:
+                from stt.refine_speakers import make_embedder
+
+                embedder = make_embedder(lib.embedding_model, "cpu")
+            except Exception as error:  # noqa: BLE001 - donors are still matched by the cards' values
+                log.warning("[%s] voice-print model for the donor match not loaded (%s): the speaker cards' values "
+                            "are used", self.media.stem, error)
+        # the people who get a donor now are never leads: nobody is kept away from their own voice
+        lead_cards = [c for c in cards if str(c.get("id")) not in unassigned]
+        hero_kw: dict[str, Any] = {"bank": bank, "references_dir": self.references,
+                                   "embedding_model": lib.embedding_model}
+        if "exclude_speakers" in inspect.signature(collect_hero_embeddings).parameters:
+            hero_kw["exclude_speakers"] = set(unassigned)
+        # an incompatible library: the cards' prints are in another space too, so they are left out of the match
+        match_cards = cards if compatible else [{k: v for k, v in c.items() if k != "embedding"} for c in cards]
+        heroes: list[Any] = []
+        features: dict[str, dict[str, Any]] | None = None
+        try:
+            if compatible:
+                heroes = list(collect_hero_embeddings(lead_cards, own, embedder=embedder, **hero_kw))
+            if todo:
+                features = extract_speaker_features(self.out, todo, cards=match_cards, subs=subs_rows,
+                                                    embedder=embedder, embedding_model=lib.embedding_model)
+        except RuntimeError as error:  # the model failed on the audio: matched by the speaker cards' values
+            log.warning("[%s] voice prints for the donor match failed (%s): the speaker cards' values are used",
+                        self.media.stem, error)
+            heroes = list(collect_hero_embeddings(lead_cards, own, embedder=None, **hero_kw)) if compatible else []
+            features = None
+        finally:
+            embedder = None
+        self._donor_generic = {gender: voice_id(lib.default_voice(gender, hero_embeddings=heroes).wav_path)
+                               for gender in ("female", "male")}
+        if not unassigned:
+            return {}, {}
+        refs, match, _changed = assign_episode_donors(
+            self.out, unassigned, library=lib, standins=standins, cards=match_cards, subs=subs_rows, bank=bank,
+            hero_embeddings=heroes, speaker_features=features)
+        voices: dict[str, str] = {}
+        meta: dict[str, dict[str, Any]] = {}
+        for sid, ref_spec in refs.items():
+            # a real clip path with its content hash: widen, line previews and the audit read it like any clip
+            voices[sid] = resolve_voice_spec(ref_spec, donors_dir=donors_dir)
+            if sid in own_reasons:
+                why = f"own_voice_failed:{own_reasons[sid]}"
+            elif sid in pending_ids:
+                why = "donor_standin"  # a season person without a clip: their donor is kept in standins.json
+            elif unassigned[sid] not in ("male", "female"):
+                why = "unknown_gender"
+            else:
+                why = "donor_fallback"
+            info = {k: v for k, v in (match.get(sid) or {}).items() if k in DONOR_MATCH_KEYS and v is not None}
+            meta[sid] = {"kind": "donor_twin", "source_id": ref_spec, "reason": why, **({"match": info} if info else {}),
+                         **({} if compatible else {"embedding_sha_mismatch": True})}
+        return voices, meta
 
     def _own_voice_mapping(self, bare: dict[str, str], *,
                            reasons_out: dict[str, str] | None = None) -> dict[str, str]:
@@ -335,11 +544,14 @@ class VoiceoverMixin:
     def dub(self) -> None:
         from stt import dub
 
-        voices = ",".join(f"{k}={v}" for k, v in self._engine()["voices"].items())
+        generic: dict[str, Any] = dict(self._engine()["voices"])
+        speaker_voices = self._speaker_voices() if self.engine == "f5" else self._host_voices()
+        if self.engine == "f5":
+            generic = self._hero_safe_voices(generic)
+        voices = ",".join(f"{k}={v}" for k, v in generic.items())
         argv = [str(self.out), "--voices", voices, "--interjections", self.config["dub"].get("interjections", "overlap"),
                 "--output", f"dub.ru.{self.engine}.json",
                 "--fill-voice", str((self.config.get("fill") or {}).get("voice", "neutral"))]
-        speaker_voices = self._speaker_voices() if self.engine == "f5" else self._host_voices()
         if speaker_voices is not None:
             argv += ["--speaker-voices", str(speaker_voices)]
             meta = speaker_voices.with_name(f"{speaker_voices.stem}.meta.json")
@@ -352,19 +564,52 @@ class VoiceoverMixin:
         dub.main(argv)
         policy = self.dub_policy_stamp
         policy.parent.mkdir(parents=True, exist_ok=True)
-        policy.write_text(self.profile.dub_key() + "\n", encoding="utf-8")
+        policy.write_text(self.dub_policy_key() + "\n", encoding="utf-8")
+
+    def _hero_safe_voices(self, voices: dict[str, Any]) -> dict[str, Any]:
+        """``voices`` (the engine's voice per gender) for the dubbing script. With ``fallback: "donor"`` every
+        gender left on ``"auto"`` takes the donor ``_speaker_voices`` found to sound like none of the episode's
+        leads, so the lines without a speaker's voice (heard as another gender, fills, corrected by hand) do not
+        speak in a lead's voice either. A voice named in the settings is kept; so is everything in other modes."""
+        safe: dict[str, str] = getattr(self, "_donor_generic", None) or {}
+        f5_cfg: dict[str, Any] = (self.config.get("voiceover") or {}).get("engines", {}).get("f5", {})
+        if not safe or str(f5_cfg.get("fallback", "vosk")) != "donor":
+            return voices
+        out = dict(voices)
+        for gender, named in (f5_cfg.get("voices") or {}).items():
+            if named == "auto" and gender in out:
+                out[gender] = safe["female" if gender == "female" else "male"]
+        return out
+
+    def dub_policy_key(self) -> str:
+        """What the dubbing script depends on beside its inputs: the show policies
+        (``stt.shows.ShowProfile.dub_key``) and, only for ESpeech with ``fallback: "donor"``, that mode with the
+        donor library's version. The other modes add nothing, so their episodes' stamps stay valid."""
+        key = str(self.profile.dub_key())
+        if self.engine != "f5":
+            return key
+        f5_cfg: dict[str, Any] = (self.config.get("voiceover") or {}).get("engines", {}).get("f5", {})
+        if str(f5_cfg.get("fallback", "vosk")) != "donor":
+            return key
+        from stt.donor_cast import load_library
+
+        try:
+            version = load_library(f5_donors_dir(f5_cfg)).library_version
+        except (OSError, ValueError):  # the dub stage itself reports the missing library
+            version = "missing"
+        return f"{key}|f5_fallback=donor:{version}"
 
     @property
     def dub_policy_stamp(self) -> Path:
-        """The show policies (``stt.shows.ShowProfile.dub_key``) the last dubbing script was made with."""
+        """What the last dubbing script was made with (``dub_policy_key``)."""
         return self.out / ".stages" / f"dub.{self.engine}.policy"
 
     def dub_policy_changed(self) -> bool:
-        """Whether the show's dub policies differ from the last dubbing script's (a script made before the policies
-        existed counts as made with the defaults)."""
+        """Whether the show's dub policies, the donor mode of ESpeech or its library's version differ from the last
+        dubbing script's (a script made before the policies existed counts as made with the defaults)."""
         stamp = self.dub_policy_stamp
         used = stamp.read_text(encoding="utf-8").strip() if stamp.exists() else ""
-        return used != self.profile.dub_key()
+        return used != self.dub_policy_key()
 
     def _show_dub_argv(self) -> list[str]:
         """``stt.dub`` flags of the show profile: sound descriptions kept as sound, the opening / ending not voiced."""

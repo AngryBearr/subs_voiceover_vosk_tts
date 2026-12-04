@@ -428,7 +428,7 @@ def voice_assignment(rec: dict[str, Any], voice: int | str, own_voice: int | str
     if rec.get("gender_changed"):
         return {"kind": "manual", "source_id": str(voice), "reason": "gender_changed_generic"}
     if rec.get("gender_by_voice"):
-        return {"kind": "generic", "source_id": str(voice), "reason": "gender_by_voice"}
+        return generic_voice_assignment(voice, "gender_by_voice")
     if own_voice:
         if meta.get("assigned", True) is not False and isinstance(meta.get("kind"), str) and meta["kind"]:
             reason = str(meta.get("reason") or "speaker_voice")
@@ -443,7 +443,36 @@ def voice_assignment(rec: dict[str, Any], voice: int | str, own_voice: int | str
         reason = str(meta["reason"])
     else:
         reason = "unknown_gender" if gender == "unknown" else "no_speaker_voice"
+    return generic_voice_assignment(voice, reason)
+
+
+def generic_voice_assignment(voice: int | str, reason: str) -> dict[str, str]:
+    """A line on the voice of its gender: a donor of the native ESpeech library (``fallback: "donor"``) is a
+    ``donor_twin`` named ``ref:<donor>``, any other voice is ``generic``; ``reason`` says why the line has no voice
+    of its own either way."""
+    if is_donor_voice(voice):
+        return {"kind": "donor_twin", "source_id": donor_source_id(voice), "reason": reason}
     return {"kind": "generic", "source_id": str(voice), "reason": reason}
+
+
+def donor_source_id(voice: int | str) -> str:
+    """``ref:<donor id>`` of a donor voice: the id the library's manifest gives the clip (a clip's file name may
+    differ from its id), else the clip's name."""
+    text = str(voice)
+    if text.startswith("ref:"):
+        return text
+    path = voice_path(voice)
+    if _is_donor_library(str(path.parent)):
+        try:
+            from stt.donor_cast import load_library
+
+            resolved = path.resolve()
+            donor = next((d for d in load_library(path.parent).donors if d.wav_path == resolved), None)
+            if donor is not None:
+                return f"ref:{donor.id}"
+        except (OSError, ValueError, KeyError):  # a broken manifest: the clip's name still says who it is
+            pass
+    return f"ref:{voice_stem(voice)}"
 
 
 def voice_path(voice: int | str) -> Path:
@@ -460,9 +489,25 @@ def voice_stem(voice: int | str) -> str:
     return name
 
 
+def _is_donor_library(folder: str) -> bool:
+    """Whether ``folder`` holds a donor library (its ``donors_manifest.json``): a library kept elsewhere than
+    ``espeech_donors`` (``voiceover.engines.f5.donors_dir``). Checked on disk every time: a remembered answer goes
+    stale in the long-lived UI when a library is built or removed."""
+    try:
+        return (Path(folder) / "donors_manifest.json").is_file()
+    except OSError:
+        return False
+
+
 def is_donor_voice(voice: int | str) -> bool:
-    """Another person's clip lent to a speaker: ``ref:<name>`` or a WAV under an ``espeech_donors`` folder."""
-    return str(voice).startswith("ref:") or "espeech_donors" in voice_path(voice).parts
+    """Another person's clip lent to a speaker: ``ref:<name>``, a WAV under an ``espeech_donors`` folder or one
+    beside a donor library's manifest."""
+    if isinstance(voice, int):
+        return False
+    text = str(voice)
+    if text.startswith("ref:") or "espeech_donors" in voice_path(voice).parts:
+        return True
+    return text.lower().split("#", 1)[0].endswith(".wav") and _is_donor_library(str(voice_path(voice).parent))
 
 
 def inferred_voice_assignment(speaker: str, voice: int | str) -> dict[str, str]:
