@@ -158,7 +158,8 @@ Path(sys.argv[2]).write_text(json.dumps([{"key": i["key"], "error": None} for i 
 '''
 
 
-def _fake_python(tmp_path: Path, engine: F5Engine, fail: bool) -> None:
+def _fake_python(tmp_path: Path, engine: F5Engine, fail: bool,
+                 monkeypatch: pytest.MonkeyPatch | None = None) -> None:
     script = tmp_path / "fake_worker.py"
     script.write_text(FAKE_WORKER)
     wrapper = Path(engine.python)
@@ -167,7 +168,10 @@ def _fake_python(tmp_path: Path, engine: F5Engine, fail: bool) -> None:
     wrapper.chmod(0o755)
     if fail:  # make the fake fail through the job file
         original = engine_f5.json.dumps
-        engine_f5.json.dumps = lambda obj, **kw: original({**obj, "fail": True} if "items" in obj else obj, **kw)  # type: ignore[assignment]
+        patched = lambda obj, **kw: original(  # noqa: E731
+            {**obj, "fail": True} if isinstance(obj, dict) and "items" in obj else obj, **kw)
+        assert monkeypatch is not None
+        monkeypatch.setattr(engine_f5.json, "dumps", patched)
 
 
 def test_f5_worker_progress_is_polled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -201,7 +205,7 @@ def test_f5_worker_progress_ticks_between_start_and_end(tmp_path: Path, monkeypa
 
 def test_f5_worker_failure_reports_the_end_of_its_messages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     engine, _ = _f5_engine(tmp_path)
-    _fake_python(tmp_path, engine, fail=True)
+    _fake_python(tmp_path, engine, fail=True, monkeypatch=monkeypatch)
     monkeypatch.setattr(engine_f5, "WORKER_POLL_S", 0.1)
     cache = tmp_path / "cache"
     cache.mkdir()
