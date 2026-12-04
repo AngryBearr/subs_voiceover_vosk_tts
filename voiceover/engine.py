@@ -64,6 +64,11 @@ class SynthResult:
     edge_trimmed_ms: int
     reduced_pauses: int
     error: str | None = None
+    synth_backend: str | None = None  # engine that actually spoke the line: f5 | teratts | vosk
+    synth_voice: str | None = None  # voice it used: F5 reference clip, TeraTTS voice name or Vosk speaker id
+
+
+PROVENANCE_FIELDS = ("synth_backend", "synth_voice")  # not stored in cache entries; set per call
 
 
 class Engine(Protocol):
@@ -248,6 +253,10 @@ class VoskEngine:
         tera = self._teratts_engine()
         by_tera = tera.synthesize_many([replace(row, voice=str(self.voice if row.voice is None else row.voice)
                                                 [len(TERATTS):]) for row in spoken], cache_dir)
+        tera_voice = {row.cue_id: str(self.voice if row.voice is None else row.voice)[len(TERATTS):] for row in spoken}
+        by_tera = [replace(result, synth_backend=result.synth_backend or "teratts",
+                           synth_voice=result.synth_voice or tera_voice.get(result.cue_id))
+                   for result in by_tera]
         rest = own([row for row in prepared if not self._is_teratts(row)])
         done = {r.cue_id: r for r in [*by_tera, *rest]}
         return [done[row.cue_id] for row in prepared]
@@ -468,8 +477,9 @@ class VoskEngine:
         for row in prepared:
             voice = self._voice(row)
             entry = cached[cache_key(row.tts_text, None if voice == self.voice else voice)]
-            fields = {name: entry.get(name) for name in SynthResult.__dataclass_fields__ if name != "cue_id"}
-            results.append(SynthResult(cue_id=row.cue_id, **fields))
+            fields = {name: entry.get(name) for name in SynthResult.__dataclass_fields__
+                      if name != "cue_id" and name not in PROVENANCE_FIELDS}
+            results.append(SynthResult(cue_id=row.cue_id, **fields, synth_backend="vosk", synth_voice=str(voice)))
         return results
 
     def _voice(self, row: PreparedText) -> int:
@@ -536,4 +546,9 @@ def build_engine(config: dict[str, Any]) -> Engine:
 
 
 def result_dict(result: SynthResult) -> dict[str, Any]:
-    return asdict(result)
+    """``result`` as a dict; provenance fields are left out when unknown (older results keep their shape)."""
+    data = asdict(result)
+    for name in PROVENANCE_FIELDS:
+        if data.get(name) is None:
+            data.pop(name, None)
+    return data

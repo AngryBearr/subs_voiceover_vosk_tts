@@ -45,7 +45,9 @@ Show profiles (`stt.shows`) add two policies. `--preserve-non-speech`: a line th
 lines mostly inside the opening / ending are not voiced (`skip_reason: "op_ed"`); no time is moved.
 
 Writes `dub.ru.json` (or `--output`; voiced lines only, `voiceover` input format plus `speaker`,
-`gender`, `voice`), `dub.ru.srt` and `dub.report.json` (skipped lines with reasons).
+`gender`, `voice` and `voice_assignment`: where the voice came from), `dub.ru.srt` and the report (skipped lines with
+reasons, counts of the voice kinds): `--report`, else `dub.report.<engine>.json` for `--output dub.ru.<engine>.json`,
+else `dub.report.json`; a per-engine report is also copied to `dub.report.json` for older readers.
 """
 
 from __future__ import annotations
@@ -71,6 +73,10 @@ INTERJECTIONS = {
     "go", "come", "on", "lets", "let's", "my", "god", "gosh", "oops", "ugh", "ow", "ouch", "phew",
 }  # fmt: skip
 _TOKEN = re.compile(r"[a-z']+")
+_ENGINE_OUTPUT = re.compile(r"^dub\.ru\.([^./\\]+)\.json$")
+_ENGINE_REPORT = re.compile(r"^dub\.report\.([^./\\]+)\.json$")
+LEGACY_REPORT = "dub.report.json"
+MANUAL_SPEAKER = "manual_speaker:"
 
 
 def is_interjection(text_en: str, max_words: int = 4) -> bool:
@@ -309,6 +315,7 @@ def plan(
     subtitle_share: dict[int, float] | None = None,
     non_speech: bool = False,
     op_ed: Sequence[tuple[float, float]] = (),
+    speaker_voice_meta: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return (voiced lines, skipped lines with reasons).
 
@@ -325,6 +332,8 @@ def plan(
     `non_speech`: sound descriptions (`stt.show_events.is_non_speech`, or `non_speech` set) are not voiced.
     `op_ed`: (start, end) seconds of the opening / ending; the lines mostly inside are not voiced. Skipped lines keep
     their times (`start`, `end`), so nothing after them moves.
+    `speaker_voice_meta` (``speaker_voices.<engine>.meta.json``): per speaker, where their voice came from; it only
+    fills each voiced line's `voice_assignment` (kind, source_id, reason) and never changes the voice.
     """
     from stt.show_events import in_intervals, is_non_speech
 
@@ -392,11 +401,119 @@ def plan(
             voice = voices.get(neutral_gender, voices["unknown"])
         if rec.get("fill") and fill_voice == "neutral" and rec["index"] not in corrected:
             voice = voices.get(neutral_gender, voices["unknown"])
-        voiced.append({**rec, "voice": voice})
+        assignment = voice_assignment(rec, voice, own_voice, gender, on_screen_voice=on_screen_voice,
+                                      fill_voice=fill_voice, corrected=corrected,
+                                      speaker_voice_meta=speaker_voice_meta)
+        voiced.append({**rec, "voice": voice, "voice_assignment": assignment})
     for i, rec in enumerate(voiced, start=1):  # contiguous numbering for downstream tools
         rec["source_index"] = rec["index"]
         rec["index"] = i
     return voiced, skipped
+
+
+def voice_assignment(rec: dict[str, Any], voice: int | str, own_voice: int | str | None, gender: str, *,
+                     on_screen_voice: str, fill_voice: str, corrected: set[int] | frozenset[int],
+                     speaker_voice_meta: dict[str, dict[str, Any]] | None) -> dict[str, str]:
+    """Where the voice of a voiced line came from: ``{"kind", "source_id", "reason"}``, in the order `plan` picks
+    the voice (a filled line's neutral voice wins, then a captioned line's, a changed gender, the gender heard, the
+    speaker's own voice, the generic voice of the line's gender)."""
+    speaker = str(rec.get("speaker") or "")
+    meta = (speaker_voice_meta if isinstance(speaker_voice_meta, dict) else {}).get(speaker)
+    if not isinstance(meta, dict):  # a malformed entry explains nothing; the voice is chosen without it anyway
+        meta = {}
+    if rec.get("fill") and fill_voice == "neutral" and rec["index"] not in corrected:
+        return {"kind": "neutral", "source_id": str(voice), "reason": "fill_neutral"}
+    if rec.get("on_screen") and on_screen_voice == "neutral" and rec["index"] not in corrected:
+        return {"kind": "neutral", "source_id": str(voice), "reason": "on_screen_neutral"}
+    if rec.get("gender_changed"):
+        return {"kind": "manual", "source_id": str(voice), "reason": "gender_changed_generic"}
+    if rec.get("gender_by_voice"):
+        return {"kind": "generic", "source_id": str(voice), "reason": "gender_by_voice"}
+    if own_voice:
+        if meta.get("assigned", True) is not False and isinstance(meta.get("kind"), str) and meta["kind"]:
+            reason = str(meta.get("reason") or "speaker_voice")
+            if rec["index"] in corrected and not reason.startswith(MANUAL_SPEAKER):
+                reason = MANUAL_SPEAKER + reason
+            return {"kind": str(meta["kind"]), "source_id": str(meta.get("source_id") or speaker), "reason": reason}
+        assignment = inferred_voice_assignment(speaker, own_voice)
+        if rec["index"] in corrected:
+            assignment["reason"] = MANUAL_SPEAKER + assignment["reason"]
+        return assignment
+    if meta.get("reason") and not meta.get("assigned", True):
+        reason = str(meta["reason"])
+    else:
+        reason = "unknown_gender" if gender == "unknown" else "no_speaker_voice"
+    return {"kind": "generic", "source_id": str(voice), "reason": reason}
+
+
+def voice_path(voice: int | str) -> Path:
+    """The clip path of a voice id (``<path>#<hash>``), with Windows separators read as ``/``."""
+    return Path(str(voice).split("#", 1)[0].replace("\\", "/"))
+
+
+def voice_stem(voice: int | str) -> str:
+    """The clip name without ``.ru.wav`` / ``.wav`` (``J.T. Thomas.ru.wav`` -> ``J.T. Thomas``)."""
+    name = voice_path(voice).name
+    for suffix in (".ru.wav", ".wav"):
+        if name.lower().endswith(suffix):
+            return name[:-len(suffix)]
+    return name
+
+
+def is_donor_voice(voice: int | str) -> bool:
+    """Another person's clip lent to a speaker: ``ref:<name>`` or a WAV under an ``espeech_donors`` folder."""
+    return str(voice).startswith("ref:") or "espeech_donors" in voice_path(voice).parts
+
+
+def inferred_voice_assignment(speaker: str, voice: int | str) -> dict[str, str]:
+    """`voice_assignment` of a speaker's own voice when no meta explains it, read from the voice itself."""
+    text = str(voice)
+    parts = voice_path(voice).parts
+    if text.startswith("teratts:"):
+        return {"kind": "standin", "source_id": text, "reason": "speaker_voice_teratts"}
+    if is_donor_voice(voice):
+        return {"kind": "donor_twin", "source_id": text, "reason": "speaker_voice_donor"}
+    if "fallback_voices" in parts:
+        return {"kind": "generic", "source_id": text, "reason": "speaker_voice_fallback"}
+    if "own_voice" in parts:
+        return {"kind": "subcluster" if "@" in voice_stem(voice) else "own", "source_id": speaker,
+                "reason": "speaker_voice_own"}
+    return {"kind": "bank", "source_id": speaker, "reason": "speaker_voice"}
+
+
+def load_speaker_voice_meta(path: Path | None) -> dict[str, dict[str, Any]] | None:
+    """``speaker_voices.<engine>.meta.json``; a missing, unreadable or malformed file (or entry) is left out with a
+    warning: the meta only explains voices, it never picks one."""
+    if path is None:
+        return None
+    try:
+        data = load_json(path)
+    except (OSError, ValueError) as error:
+        log.warning("speaker voice meta %s is unreadable (%s): voices are explained from their ids", path, error)
+        return None
+    if not isinstance(data, dict):
+        log.warning("speaker voice meta %s is not an object: voices are explained from their ids", path)
+        return None
+    return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+
+
+def engine_of(output: str, report: str | None = None) -> str | None:
+    """The engine of ``dub.report.<engine>.json`` (`report`) or ``dub.ru.<engine>.json`` (`output`), else None."""
+    if report:
+        match = _ENGINE_REPORT.match(Path(report).name)
+        if match:
+            return match.group(1)
+    match = _ENGINE_OUTPUT.match(Path(output).name)
+    return match.group(1) if match else None
+
+
+def report_name(output: str, report: str | None = None) -> str:
+    """File name of the report: `report` when given, else ``dub.report.<engine>.json`` for an ``output`` of
+    ``dub.ru.<engine>.json``, else ``dub.report.json``."""
+    if report:
+        return report
+    match = _ENGINE_OUTPUT.match(Path(output).name)
+    return f"dub.report.{match.group(1)}.json" if match else LEGACY_REPORT
 
 
 def parse_intervals(spec: str) -> list[tuple[float, float]]:
@@ -421,6 +538,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--single-voice", type=int, default=None, help="One voice for every line")
     parser.add_argument("--speaker-voices", default=None,
                         help="JSON {speaker id: voice} (e.g. cloned voices of the F5 engine); others by gender")
+    parser.add_argument("--speaker-voice-meta", default=None,
+                        help="JSON {speaker id: {kind, source_id, reason}}: where each speaker's voice came from "
+                             "(default: <speaker voices stem>.meta.json next to --speaker-voices, when it exists)")
+    parser.add_argument("--report", default=None,
+                        help="Report file name inside the folder (default: dub.report.<engine>.json for --output "
+                             "dub.ru.<engine>.json, else dub.report.json); a per-engine report is also copied to "
+                             "dub.report.json")
     parser.add_argument("--interjections", default="overlap", choices=["overlap", "dense", "all", "keep"],
                         help="Skip interjections over other speech (overlap), also in rapid exchanges (dense), "
                              "always (all), or never (keep)")
@@ -461,6 +585,11 @@ def main(argv: list[str] | None = None) -> None:
     else:
         voices = parse_voices(args.voices)
     speaker_voices = load_json(Path(args.speaker_voices)) if args.speaker_voices else None
+    meta_path = Path(args.speaker_voice_meta) if args.speaker_voice_meta else None
+    if meta_path is None and args.speaker_voices:
+        guess = Path(args.speaker_voices).with_name(f"{Path(args.speaker_voices).stem}.meta.json")
+        meta_path = guess if guess.exists() else None
+    speaker_voice_meta = load_speaker_voice_meta(meta_path)
     captions = caption_items(folder)
     shares: dict[int, float] | None = None
     subtitles: dict[str, Any] = {"used": False,
@@ -472,16 +601,27 @@ def main(argv: list[str] | None = None) -> None:
     voiced, skipped = plan(records, voices, interjections=args.interjections, skip=skip, speaker_voices=speaker_voices,
                            on_screen_voice=args.on_screen_voice, neutral_gender=args.neutral_gender,
                            corrected=corrected, caption_texts=captions, fill_voice=args.fill_voice,
-                           subtitle_share=shares, non_speech=args.preserve_non_speech, op_ed=op_ed)
+                           subtitle_share=shares, non_speech=args.preserve_non_speech, op_ed=op_ed,
+                           speaker_voice_meta=speaker_voice_meta)
     save_json(folder / args.output, voiced)
-    save_json(folder / "dub.report.json", {"voices": voices, "interjections": args.interjections,
-                                           "on_screen_voice": args.on_screen_voice, "neutral_gender": args.neutral_gender,
-                                           "fill_voice": args.fill_voice, "voiced": len(voiced),
-                                           "caption_text": sum(1 for r in voiced if r.get("caption_text")),
-                                           "subtitles": subtitles,
-                                           **({"preserve_non_speech": True} if args.preserve_non_speech else {}),
-                                           **({"op_ed": [list(i) for i in op_ed]} if op_ed else {}),
-                                           "skipped": skipped})
+    assignments = Counter(str((r.get("voice_assignment") or {}).get("kind")) for r in voiced)
+    report = {"voices": voices, "interjections": args.interjections,
+              "on_screen_voice": args.on_screen_voice, "neutral_gender": args.neutral_gender,
+              "fill_voice": args.fill_voice, "voiced": len(voiced),
+              "caption_text": sum(1 for r in voiced if r.get("caption_text")),
+              "subtitles": subtitles,
+              **({"preserve_non_speech": True} if args.preserve_non_speech else {}),
+              **({"op_ed": [list(i) for i in op_ed]} if op_ed else {}),
+              "voice_assignments": dict(sorted(assignments.items())),
+              "teratts_lines": sum(1 for r in voiced if str(r.get("voice")).startswith("teratts:")),
+              "skipped": skipped}
+    engine_name = engine_of(args.output, args.report)
+    if engine_name is not None:  # readers of the legacy dub.report.json can tell whose voices it holds
+        report["engine"] = engine_name
+    name = report_name(args.output, args.report)
+    save_json(folder / name, report)
+    if name != LEGACY_REPORT:  # older readers (and other tools) still open dub.report.json
+        save_json(folder / LEGACY_REPORT, report)
     from stt.transcribe import write_srt
 
     write_srt(folder / "dub.ru.srt", voiced, with_speaker=False)

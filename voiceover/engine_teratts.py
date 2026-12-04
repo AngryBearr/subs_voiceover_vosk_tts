@@ -36,8 +36,8 @@ import numpy as np
 import soundfile as sf
 
 from stt import progress
-from voiceover.engine import (PreparedText, SynthResult, VoskEngine, _sha256_file, cache_key, postprocess_wav,
-                              read_cache_entry, write_cache_entry)
+from voiceover.engine import (PROVENANCE_FIELDS, PreparedText, SynthResult, VoskEngine, _sha256_file, cache_key,
+                              postprocess_wav, read_cache_entry, write_cache_entry)
 from voiceover.text import syllables
 
 log = logging.getLogger(__name__)
@@ -333,6 +333,7 @@ class TeraTTSEngine(VoskEngine):
         for row in prepared:
             voice = self._voice(row)
             entry = entries[cache_key(row.tts_text, None if voice == self.voice else voice)]
-            fields = {name: entry.get(name) for name in SynthResult.__dataclass_fields__ if name != "cue_id"}
-            results.append(SynthResult(cue_id=row.cue_id, **fields))
+            fields = {name: entry.get(name) for name in SynthResult.__dataclass_fields__
+                      if name != "cue_id" and name not in PROVENANCE_FIELDS}
+            results.append(SynthResult(cue_id=row.cue_id, **fields, synth_backend="teratts", synth_voice=str(voice)))
         return results

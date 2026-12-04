@@ -37,6 +37,37 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _same_cues(cues_path: Path, dub_path: Path) -> bool:
+    """Whether the voice-over folder's ``cues.json`` was made from this dubbing script: the same file, or the same
+    cues as ``voiceover.pipeline.parse_input`` reads them (text, timing, voice). Fields the synthesis does not read
+    (``voice_assignment``, ``speaker`` and the like) may change without starting the folder afresh."""
+    existing = _load_json(cues_path)
+    if not isinstance(existing, dict):
+        return False
+    try:
+        if existing.get("source_sha256") == _sha256(dub_path):
+            return True
+        from voiceover.pipeline import parse_input
+
+        return parse_input(dub_path, existing.get("limit")) == existing.get("cues")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def _standin_kind(spec: str) -> str:
+    """A stand-in pool entry is a donor twin when it is another person's clip (``ref:<name>`` or a WAV under an
+    ``espeech_donors`` folder), else a stand-in voice."""
+    from stt.dub import is_donor_voice
+
+    return "donor_twin" if is_donor_voice(spec) else "standin"
+
+
+def _own_kind(sid: str, voice: str) -> str:
+    """An own-voice sample of a sub-cluster (``S04@2``: a part of a speaker's speech) or of the whole speaker."""
+    from stt.dub import voice_stem
+
+    return "subcluster" if "@" in voice_stem(voice) or "@" in sid else "own"
+
 
 REVIEW_SOURCES = ("subs.ru.json", "line_gender.json", "own_voice/report.json")  # what review.json is made from
 
@@ -177,6 +208,7 @@ class VoiceoverMixin:
         standins: dict[str, dict[str, Any]] = _load_json(standins_path) if standins_path.exists() else {}
         before = json.dumps(standins, sort_keys=True)
         mapping: dict[str, str] = {}
+        meta: dict[str, dict[str, Any]] = {}  # speaker id -> where the voice came from (speaker_voices.f5.meta.json)
         own = stand = generic = 0
         bare: dict[str, str] = {}  # speaker id -> gender of the people left on the generic voice
         pending: list[dict[str, Any]] = []  # known people without a clip: own-voice sample first, else a stand-in
@@ -187,7 +219,11 @@ class VoiceoverMixin:
                 continue
             ref = find_entry(refs, card, bank) if key else None
             if ref:
-                mapping[card["id"]] = voice_id(self._reference_clip(ref, language, warned))
+                clip = self._reference_clip(ref, language, warned)
+                mapping[card["id"]] = voice_id(clip)
+                meta[card["id"]] = {"kind": "bank",
+                                    "source_id": str(card.get("person_id") or key or Path(ref["wav"]).stem),
+                                    "reason": "voice_bank_ru" if clip.name.endswith(".ru.wav") else "voice_bank_en"}
                 own += 1
                 continue
             gender = card.get("gender") if card.get("gender") in pool else "male"
@@ -200,7 +236,8 @@ class VoiceoverMixin:
         # a person (named, an identity "V01" or a person id) without a 5 s clip gets an own-voice sample of their
         # speech in this episode when one can be made; the season stand-in is the fallback (The Amazing Race racers)
         offered = {c["id"]: str(c.get("gender")) for c in pending} if own_settings.get("enabled") else {}
-        converted = self._own_voice_mapping({**bare, **offered})
+        own_reasons: dict[str, str] = {}
+        converted = self._own_voice_mapping({**bare, **offered}, reasons_out=own_reasons)
         for card in pending:
             if card["id"] in converted:
                 continue
@@ -218,23 +255,40 @@ class VoiceoverMixin:
             model = _repo_root() / _load_json(_repo_root() / self.config["voiceover"].get(
                 "config", "voiceover_config.json"))["engine"]["model_path"] if spec.startswith("vosk:") else Path()
             mapping[card["id"]] = standin_voice(spec, self.references.parent / "fallback_voices", model)
+            meta[card["id"]] = {"kind": _standin_kind(str(spec)), "source_id": str(spec), "reason": "standin_pool"}
             stand += 1
         if json.dumps(standins, sort_keys=True) != before:
             self.references.mkdir(parents=True, exist_ok=True)
             write_text_atomic(standins_path, json.dumps(standins, ensure_ascii=False, indent=1) + "\n")
         mapping.update(converted)
+        for sid, voice in converted.items():
+            meta[sid] = {"kind": _own_kind(sid, voice), "source_id": sid, "reason": "own_voice_sample"}
+        for sid, gender in bare.items():
+            if sid in converted:
+                continue
+            if sid in own_reasons:
+                why = f"own_voice_failed:{own_reasons[sid]}"
+            elif gender not in ("male", "female"):
+                why = "unknown_gender"
+            elif not own_settings.get("enabled"):
+                why = "own_voice_disabled"
+            else:
+                why = "no_speaker_voice"
+            meta[sid] = {"assigned": False, "reason": why}
         path = self.out / "speaker_voices.f5.json"
-        save_json(path, mapping)
+        save_json(path, mapping)  # schema {speaker id: voice} stays: widen, the UI and line previews read it
+        save_json(self.out / "speaker_voices.f5.meta.json", meta)
         log.info("[%s] F5 voices: %d speakers with their own clip, %d stand-ins from the pool, %d with an own-voice "
                  "sample (X-Voice), %d on the generic voice", self.media.stem, own, stand, len(converted),
                  generic - sum(1 for sid in converted if sid in bare))
         return path
 
-    def _own_voice_mapping(self, bare: dict[str, str]) -> dict[str, str]:
+    def _own_voice_mapping(self, bare: dict[str, str], *,
+                           reasons_out: dict[str, str] | None = None) -> dict[str, str]:
         """``{speaker id: voice id of a Russian sample}`` for the male / female speakers left on the generic voice
         when ``voiceover.engines.f5.own_voice.enabled``: X-Voice says their Russian lines in the voice of a clean
         prompt of their speech in this episode (``stt.own_voice``) and ESpeech clones that sample like any clip.
-        Speakers without a prompt or sample stay as they are; the reasons are logged."""
+        Speakers without a prompt or sample stay as they are; the reasons are logged (and copied to ``reasons_out``)."""
         settings = self.config["voiceover"].get("engines", {}).get("f5", {}).get("own_voice") or {}
         todo = [sid for sid, gender in bare.items() if gender in ("male", "female")]
         if not settings.get("enabled") or not todo:
@@ -248,6 +302,8 @@ class VoiceoverMixin:
         samples = build_voices(self.out, todo, settings, reasons=reasons, **lang)
         for sid, reason in reasons.items():
             log.info("[%s] no own-voice sample for %s (%s): the generic voice stays", self.media.stem, sid, reason)
+        if reasons_out is not None:
+            reasons_out.update({sid: str(reason) for sid, reason in reasons.items() if sid not in samples})
         return {sid: voice_id(wav) for sid, wav in samples.items()}
 
     def _host_speakers(self) -> list[str]:
@@ -271,6 +327,8 @@ class VoiceoverMixin:
         mapping = {sid: voice for sid in self._host_speakers()}
         path = self.out / f"speaker_voices.{self.engine}.json"
         save_json(path, mapping)
+        save_json(self.out / f"speaker_voices.{self.engine}.meta.json",
+                  {sid: {"kind": "host", "source_id": str(host), "reason": "host_voice"} for sid in mapping})
         log.info("[%s] host voice %s for %s", self.media.stem, host, ", ".join(mapping) or "nobody (no host found)")
         return path
 
@@ -281,10 +339,13 @@ class VoiceoverMixin:
         argv = [str(self.out), "--voices", voices, "--interjections", self.config["dub"].get("interjections", "overlap"),
                 "--output", f"dub.ru.{self.engine}.json",
                 "--fill-voice", str((self.config.get("fill") or {}).get("voice", "neutral"))]
-        if self.engine == "f5":
-            argv += ["--speaker-voices", str(self._speaker_voices())]
-        elif (host := self._host_voices()) is not None:
-            argv += ["--speaker-voices", str(host)]
+        speaker_voices = self._speaker_voices() if self.engine == "f5" else self._host_voices()
+        if speaker_voices is not None:
+            argv += ["--speaker-voices", str(speaker_voices)]
+            meta = speaker_voices.with_name(f"{speaker_voices.stem}.meta.json")
+            if meta.exists():
+                argv += ["--speaker-voice-meta", str(meta)]
+        argv += ["--report", f"dub.report.{self.engine}.json"]
         on_screen = self.on_screen()
         argv += ["--on-screen-voice", str(on_screen["voice"]), "--neutral-gender", str(on_screen["neutral_gender"])]
         argv += self._show_dub_argv()
@@ -399,7 +460,7 @@ class VoiceoverMixin:
     def _reset_voiceover_dir(self) -> None:
         """A new dubbing script needs a fresh voice-over folder; the files of ``KEPT_ON_RESET`` are kept."""
         cues = self.vo_dir / "cues.json"
-        if not cues.exists() or _load_json(cues).get("source_sha256") == _sha256(self.out / f"dub.ru.{self.engine}.json"):
+        if not cues.exists() or _same_cues(cues, self.out / f"dub.ru.{self.engine}.json"):
             return
         kept = {name: (self.vo_dir / name).read_bytes() for name in self.KEPT_ON_RESET if (self.vo_dir / name).exists()}
         shutil.rmtree(self.vo_dir)

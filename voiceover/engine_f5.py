@@ -31,8 +31,8 @@ import numpy as np
 
 from stt import progress
 from stt.runner import ENV_WORKERS, run_worker, worker_python
-from voiceover.engine import (TERATTS, PreparedText, SynthResult, VoskEngine, _sha256_file, cache_key,
-                              postprocess_wav, read_cache_entry, write_cache_entry)
+from voiceover.engine import (PROVENANCE_FIELDS, TERATTS, PreparedText, SynthResult, VoskEngine, _sha256_file,
+                              cache_key, postprocess_wav, read_cache_entry, write_cache_entry)
 from voiceover.stress_listen import listened
 from voiceover.text import syllables
 
@@ -237,8 +237,10 @@ class F5Engine(VoskEngine):
         results = []
         for row in prepared:
             entry = entries[keys[row.cue_id]]
-            fields = {name: entry.get(name) for name in SynthResult.__dataclass_fields__ if name != "cue_id"}
-            results.append(SynthResult(cue_id=row.cue_id, **fields))
+            fields = {name: entry.get(name) for name in SynthResult.__dataclass_fields__
+                      if name != "cue_id" and name not in PROVENANCE_FIELDS}
+            results.append(SynthResult(cue_id=row.cue_id, **fields, synth_backend="f5",
+                                       synth_voice=clip_path(self._voice(row))))
         return results
 
     def _run_worker(self, items: list[dict[str, Any]], cache_dir: Path) -> None:

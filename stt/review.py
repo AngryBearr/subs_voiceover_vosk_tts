@@ -427,6 +427,18 @@ def save_separated_voices(folder: Path, voices: np.ndarray, rate: int, *, offset
                      audio_path=Path(folder) / "audio.wav", force=True)
 
 
+def dub_report(folder: Path) -> Path:
+    """The dub report whose skipped lines the review leaves out: ``dub.report.json``, else (only per-engine reports)
+    ``dub.report.f5.json``, else any ``dub.report.<engine>.json``; the returned path may not exist."""
+    report = folder / "dub.report.json"
+    if report.exists():
+        return report
+    f5 = folder / "dub.report.f5.json"
+    if f5.exists():
+        return f5
+    return next(iter(sorted(folder.glob("dub.report.*.json"))), report)
+
+
 def review(folder: Path, device: str = "cuda") -> list[dict[str, Any]]:
     import soundfile as sf
 
@@ -434,7 +446,7 @@ def review(folder: Path, device: str = "cuda") -> list[dict[str, Any]]:
     from stt.voice_bank import SegmentEmbedder
 
     records, speakers = load_json(folder / "subs.ru.json"), load_json(folder / "speakers.json")
-    report = folder / "dub.report.json"
+    report = dub_report(folder)
     skip = {s["index"] for s in load_json(report).get("skipped", [])} if report.exists() else set()
     audio, rate = sf.read(str(folder / "audio.wav"), dtype="float32")
     source = folder / "source.json"

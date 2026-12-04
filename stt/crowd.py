@@ -126,19 +126,46 @@ def render(groups_: list[dict[str, Any]], clips: dict[tuple[int, int | str], np.
     return track
 
 
+def dub_report_path(folder: Path, engine_name: str | None = None) -> Path:
+    """The dub report of `engine_name` (``dub.report.<engine>.json``) when it exists, else ``dub.report.json`` (the
+    last engine's report, or one written before reports were kept per engine)."""
+    if engine_name:
+        own = folder / f"dub.report.{engine_name}.json"
+        if own.exists():
+            return own
+    return folder / "dub.report.json"
+
+
+def crowd_voice_assignment(voice: int | str) -> dict[str, str]:
+    """Where a shout voice came from: always a generic voice (or a donor's clip), never a speaker's own."""
+    from stt.dub import is_donor_voice
+
+    text = str(voice)
+    return {"kind": "donor_twin" if is_donor_voice(text) else "generic", "source_id": text,
+            "reason": "crowd_teratts_fallback" if text.startswith("teratts:") else "crowd_generic"}
+
+
 def build(folder: Path, engine_name: str, count: int = 1, *, solo: bool = True, neutral_gender: str = "male",
           generic_voices: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]], np.ndarray, int]:
-    """`generic_voices`: the engine's voice per gender; without it the ones of `dub.report.json`, which the last
-    engine's dub wrote (the same for every engine only when one engine runs)."""
+    """`generic_voices`: the engine's voice per gender; without it the ones of this engine's dub report
+    (`dub_report_path`). Each group records its voices' `voice_assignment(s)` and the engine that said them
+    (`synth_provenance`)."""
     from voiceover.engine import build_engine
     from voiceover.render import stretch_clip
 
-    report = load_json(folder / "dub.report.json")
+    report_path = dub_report_path(folder, engine_name)
+    report = load_json(report_path)
+    if generic_voices is None and report.get("engine") and report["engine"] != engine_name:
+        raise ValueError(f"{report_path} holds the voices of engine {report['engine']!r}, not {engine_name!r}: "
+                         f"run the dub of {engine_name!r} or pass generic_voices")
     groups_ = [g for g in groups(report.get("skipped", []))
                if g["crowd"] or (solo and not all(is_backchannel(line) for line in g["lines"]))]
     pool = voice_pool(engine_name, generic_voices or report.get("voices") or {})
     for group in groups_:
         group["voices"] = pick_voices(group["genders"], pool, count, neutral_gender)
+        group["voice_assignments"] = [crowd_voice_assignment(v) for v in group["voices"]]
+        if group["voices"]:
+            group["voice_assignment"] = group["voice_assignments"][0]
     vo_dir = folder / f"voiceover.{engine_name}"
     config = load_json(folder / f"voiceover.{engine_name}.config.json")
     calibration = load_json(vo_dir / "calibration.json")["calibration"]
@@ -151,6 +178,9 @@ def build(folder: Path, engine_name: str, count: int = 1, *, solo: bool = True, 
     sample_rate = int(config.get("export", {}).get("sample_rate", 22050))
     clips: dict[tuple[int, int | str], np.ndarray] = {}
     for item, result in zip(items, results):
+        groups_[int(item["index"])].setdefault("synth_provenance", []).append(
+            {"voice": item["voice"], "backend": getattr(result, "synth_backend", None),
+             "synth_voice": getattr(result, "synth_voice", None), "error": getattr(result, "error", None)})
         if not result.error:
             path = Path(result.path) if Path(result.path).is_absolute() else REPO_ROOT / result.path
             clips[(int(item["index"]), item["voice"])] = stretch_clip(path, 1.0, sample_rate)
