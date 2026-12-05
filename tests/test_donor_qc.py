@@ -98,7 +98,7 @@ def test_defaults_are_the_calibrated_studio_thresholds() -> None:
     assert nisqa == (4.0, 3.8, 3.8, 4.0)
     assert (config.min_c50_db, config.max_demucs_residual_db, config.min_band_edge_hz) == (45.0, -24.0, 8500.0)
     assert (config.max_reverb_proxy, config.min_duration_s, config.max_duration_s) == (0.55, 4.0, 12.0)
-    assert (config.min_output_nisqa_mean, config.min_output_nisqa_min) == (4.0, 3.0)
+    assert (config.min_output_nisqa_mean, config.min_output_nisqa_p10, config.min_output_nisqa_min) == (4.0, 3.0, 1.8)
     with pytest.raises(AttributeError):
         config.min_c50_db = 0.0  # type: ignore[misc]
 
@@ -357,6 +357,22 @@ def test_output_gate_worst_clip_too_low(tmp_path: Path) -> None:
     result = assess_espeech_outputs(paths, nisqa=Stub(lambda audio: {"mos": next(values)}))
     assert result.mean_mos == pytest.approx(4.233)
     assert [r.split(":")[0] for r in result.reasons] == ["output_nisqa_min_low"] and "2.wav" in result.reasons[0]
+
+
+def test_output_gate_20_takes_uses_p10_and_catastrophic_min(tmp_path: Path) -> None:
+    paths = [write_wav(tmp_path / f"t{i:02d}.wav", seconds=1.0) for i in range(20)]
+    # 19 clean takes + 1 short-exclamation dip to 2.2: mean=4.67, p10=4.70 >= 3.0, min=2.2 >= 1.8 -> PASS
+    vals_ok = iter([4.8] * 19 + [2.2])
+    ok = assess_espeech_outputs(paths, nisqa=Stub(lambda audio: {"mos": next(vals_ok)}))
+    assert ok.passed and ok.p10_mos is not None and ok.p10_mos >= 4.0 and ok.min_mos == 2.2
+    # Repeated dips (3 of 20 below 3.0): p10 < 3.0 -> FAIL even with mean >= 4.0
+    vals_p10 = iter([4.8] * 17 + [2.5, 2.5, 2.5])
+    bad_p10 = assess_espeech_outputs(paths, nisqa=Stub(lambda audio: {"mos": next(vals_p10)}))
+    assert not bad_p10.passed and [r.split(":")[0] for r in bad_p10.reasons] == ["output_nisqa_p10_low"]
+    # Single catastrophic glitch (< 1.8) -> FAIL even with clean p10 and mean
+    vals_cat = iter([4.8] * 19 + [1.5])
+    bad_min = assess_espeech_outputs(paths, nisqa=Stub(lambda audio: {"mos": next(vals_cat)}))
+    assert not bad_min.passed and [r.split(":")[0] for r in bad_min.reasons] == ["output_nisqa_min_low"]
 
 
 def test_output_gate_empty_list_and_unreadable_clip(tmp_path: Path) -> None:

@@ -93,7 +93,11 @@ class DonorQCConfig:
     max_leading_edge_db: float = -20.0
     max_trailing_edge_db: float = -22.0
     min_output_nisqa_mean: float = 4.0
-    min_output_nisqa_min: float = 3.0
+    # 10th percentile across screening takes (>= 10 takes; worst clip on smaller batches): tolerates a single
+    # 1-second exclamation outlier where NISQA dips while still rejecting voices whose outputs degrade repeatedly.
+    min_output_nisqa_p10: float = 3.0
+    # Hard catastrophic-glitch floor on every individual output take.
+    min_output_nisqa_min: float = 1.8
 
 
 @dataclass
@@ -119,6 +123,7 @@ class OutputQCResult:
     mean_mos: float | None = None
     min_mos: float | None = None
     clips: list[dict[str, Any]] = field(default_factory=list)
+    p10_mos: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -468,13 +473,21 @@ def assess_espeech_outputs(
     values = [clip["mos"] for clip in clips if clip["mos"] is not None]
     mean_mos = round(float(np.mean(values)), 3) if values else None
     min_mos = round(float(min(values)), 3) if values else None
+    p10_mos = (round(float(np.percentile(values, 10)), 3) if len(values) >= 10 else min_mos) if values else None
     if mean_mos is not None and mean_mos < config.min_output_nisqa_mean:
         reasons.append(f"output_nisqa_mean_low: {mean_mos:.2f} < {config.min_output_nisqa_mean:.2f}")
+    if p10_mos is not None and p10_mos < config.min_output_nisqa_p10:
+        if len(values) < 10:
+            worst = min((c for c in clips if c["mos"] is not None), key=lambda c: c["mos"])
+            reasons.append(f"output_nisqa_min_low: {min_mos:.2f} < {config.min_output_nisqa_p10:.2f} "
+                           f"({Path(worst['path']).name})")
+        else:
+            reasons.append(f"output_nisqa_p10_low: {p10_mos:.2f} < {config.min_output_nisqa_p10:.2f}")
     if min_mos is not None and min_mos < config.min_output_nisqa_min:
         worst = min((c for c in clips if c["mos"] is not None), key=lambda c: c["mos"])
         reasons.append(f"output_nisqa_min_low: {min_mos:.2f} < {config.min_output_nisqa_min:.2f} "
                        f"({Path(worst['path']).name})")
-    return OutputQCResult(not reasons, reasons, mean_mos, min_mos, clips)
+    return OutputQCResult(not reasons, reasons, mean_mos, min_mos, clips, p10_mos)
 
 
 class DonorQCBundle:

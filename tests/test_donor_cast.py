@@ -499,16 +499,36 @@ def test_screen_candidate_passes_clean_voice(tmp_path: Path) -> None:
 
 def test_screen_candidate_fails_on_word_loss_and_errors(tmp_path: Path) -> None:
     phrases = donor_build.CONTROL_PHRASES
+    single_drop = donor_build.screen_candidate(tmp_path / "ref.wav", engine=FakeEngine(),
+                                               recognizer=EchoRecognizer(phrases, drop={4}), cache_dir=tmp_path / "a1")
+    assert single_drop["word_loss_lines"] == 1 and single_drop["word_loss_rate"] == 0.05
+    assert single_drop["passed"] is True  # single-attempt default tolerates up to 10% (2/20)
     lossy = donor_build.screen_candidate(tmp_path / "ref.wav", engine=FakeEngine(),
-                                         recognizer=EchoRecognizer(phrases, drop={4}), cache_dir=tmp_path / "a")
-    assert lossy["word_loss_lines"] == 1 and lossy["word_loss_rate"] == 0.05 and lossy["passed"] is False
+                                         recognizer=EchoRecognizer(phrases, drop={1, 4, 7}), cache_dir=tmp_path / "a")
+    assert lossy["word_loss_lines"] == 3 and lossy["word_loss_rate"] == 0.15 and lossy["passed"] is False
     broken = donor_build.screen_candidate(tmp_path / "ref.wav", engine=FakeEngine(bad={"p03"}),
                                           recognizer=EchoRecognizer(phrases), cache_dir=tmp_path / "b")
     assert broken["errors"] == 1 and broken["passed"] is False
     loose = donor_build.screen_candidate(tmp_path / "ref.wav", engine=FakeEngine(),
-                                         recognizer=EchoRecognizer(phrases, drop={4}), cache_dir=tmp_path / "d",
-                                         thresholds={"max_word_loss_rate": 0.1, "max_mean_cer": 0.2})
+                                         recognizer=EchoRecognizer(phrases, drop={1, 4, 7}), cache_dir=tmp_path / "d",
+                                         thresholds={"max_word_loss_rate": 0.2, "max_mean_cer": 0.2})
     assert loose["passed"] is True
+
+
+def test_actionable_screen_flags_ignores_info_and_short_sibilant_tail() -> None:
+    from types import SimpleNamespace
+
+    q_info = SimpleNamespace(retry_flags=[], flags=["sub_rumble", "abrupt_end"], metrics={})
+    assert donor_build._actionable_screen_flags(q_info) == []
+    q_sibilant = SimpleNamespace(retry_flags=["tail_noise"], flags=["tail_noise"],
+                                 metrics={"tail_noise": {"after_speech_s": 0.22}})
+    assert donor_build._actionable_screen_flags(q_sibilant) == []
+    q_long_tail = SimpleNamespace(retry_flags=["tail_noise"], flags=["tail_noise"],
+                                  metrics={"tail_noise": {"after_speech_s": 0.45}})
+    assert donor_build._actionable_screen_flags(q_long_tail) == ["tail_noise"]
+    q_clip = SimpleNamespace(retry_flags=["clipping", "tail_noise"], flags=["clipping", "tail_noise"],
+                             metrics={"tail_noise": {"after_speech_s": 0.15}})
+    assert donor_build._actionable_screen_flags(q_clip) == ["clipping"]
 
 
 def test_screen_config_is_single_pass() -> None:

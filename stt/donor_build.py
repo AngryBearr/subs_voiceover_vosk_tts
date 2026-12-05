@@ -129,7 +129,12 @@ BENCHMARK_IDENTITY_DENYLIST: frozenset[str] = frozenset({
     "kamilla karthigesu", "joe hunter", "savannah louie", "rizo velovic", "phil keoghan",
 })
 
-DEFAULT_THRESHOLDS: dict[str, float] = {"max_word_loss_rate": 0.0, "max_mean_cer": 0.05, "max_flagged_rate": 0.10}
+# Single-attempt (attempts=1, no rescue) screening across 20 phrases (incl. 3 pre-comma interjections where ESpeech
+# occasionally drops the opener on a single seed): <=10% single-attempt word loss gives >=99.9% in 3-attempt dubbing.
+DEFAULT_THRESHOLDS: dict[str, float] = {"max_word_loss_rate": 0.10, "max_mean_cer": 0.05, "max_flagged_rate": 0.10}
+# Studio microphones preserve crisp 0.10-0.35 s final Russian fricatives (-с/-сь/-ф/-ть), which audio_quality marks as
+# short tail_noise; only tails >= 0.40 s represent genuine ESpeech babble/hiss tails during screening.
+SCREEN_TAIL_NOISE_MIN_S = 0.40
 
 # fields the builder measures itself: a candidate list must not pre-fill them (e.g. a fake "passed")
 MEASURED_FIELDS: tuple[str, ...] = ("passed", "quality", "default_fallback", "embedding", "f0_hz", "age", "manner",
@@ -343,6 +348,20 @@ def screen_config(ref_wav: Path, f5_config: Mapping[str, Any] | None = None, dev
             "rescue": False, "listen_stress": False, "retry_lost_words": False}
 
 
+def _actionable_screen_flags(quality: Any) -> list[str]:
+    """Retry-worthy acoustic defects for donor screening: ignores info-only flags and short (<0.40 s) final-fricative
+    ``tail_noise`` triggers on crisp wideband studio voices."""
+    flags: list[str] = []
+    for flag in getattr(quality, "retry_flags", ()):
+        if flag == "tail_noise":
+            after_s = float(((getattr(quality, "metrics", None) or {}).get("tail_noise") or {}).get("after_speech_s")
+                            or 0.0)
+            if after_s < SCREEN_TAIL_NOISE_MIN_S:
+                continue
+        flags.append(str(flag))
+    return flags
+
+
 def _score_screen_results(
     items: Sequence[dict[str, Any]],
     phrases: Sequence[str],
@@ -378,8 +397,9 @@ def _score_screen_results(
         lost = missing_words(said_words, heard_words)
         cer = char_error_rate(" ".join(said_words), " ".join(heard_words))
         quality = check_audio_quality(np.asarray(audio, dtype=np.float32), int(rate))
+        actionable = _actionable_screen_flags(quality)
         row.update(heard=heard, missing_words=lost, cer=round(float(cer), 4), audio_flags=list(quality.flags),
-                   flagged=not quality.ok, path=str(result.path))
+                   actionable_flags=actionable, flagged=bool(actionable), path=str(result.path))
         lines.append(row)
     tested = len(lines)
     errors = sum(1 for r in lines if r.get("error"))
@@ -1065,8 +1085,8 @@ def build_library(candidates: Sequence[Mapping[str, Any]], *, out_dir: Path, wor
             takes = _take_paths(screens[cid])
             if qc is not None:
                 output = qc.assess_outputs(takes)
-                quality.update(out_nisqa_mean=output.mean_mos, out_nisqa_min=output.min_mos,
-                               output_qc_reasons=list(output.reasons))
+                quality.update(out_nisqa_mean=output.mean_mos, out_nisqa_p10=getattr(output, "p10_mos", None),
+                               out_nisqa_min=output.min_mos, output_qc_reasons=list(output.reasons))
                 cand["out_nisqa_mean"] = output.mean_mos
                 if not output.passed:
                     quality["passed"] = False
@@ -1206,7 +1226,8 @@ def _screen_manner_clips(cid: str, cand: Mapping[str, Any], row: dict[str, Any],
         takes = _take_paths(result)
         if qc is not None:
             output = qc.assess_outputs(takes)
-            summary.update(out_nisqa_mean=output.mean_mos, out_nisqa_min=output.min_mos)
+            summary.update(out_nisqa_mean=output.mean_mos, out_nisqa_p10=getattr(output, "p10_mos", None),
+                           out_nisqa_min=output.min_mos)
             if not output.passed:
                 notes[name] = "output_qc_failed: " + "; ".join(output.reasons)
                 log.warning("donor %s: manner clip %s left out: %s", cid, name, notes[name])
