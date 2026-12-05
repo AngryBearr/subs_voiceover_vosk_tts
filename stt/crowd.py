@@ -63,11 +63,16 @@ def _native_donor(voice: Any, library: Any, gender: str | None = None) -> Any:
             return None
         donor = library.get(donor_id) if library.has(donor_id) else None
     else:
-        try:
-            wanted = Path(voice.split("#", 1)[0]).resolve()
-        except (OSError, ValueError):
-            return None
-        donor = next((d for d in library.donors if d.wav_path == wanted), None)
+        find = getattr(library, "find_by_wav", None)  # a donor's main clip or one of its manner clips
+        if callable(find):
+            donor = find(Path(voice.split("#", 1)[0]))
+        else:
+            try:
+                wanted = Path(voice.split("#", 1)[0]).resolve()
+            except (OSError, ValueError):
+                return None
+            donor = next((d for d in library.donors if d.wav_path == wanted
+                          or any(c.wav_path == wanted for c in getattr(d, "manner_clips", {}).values())), None)
     if donor is None or not donor.wav_path.is_file() or (gender is not None and donor.gender != gender):
         return None
     return donor

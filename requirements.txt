@@ -26,6 +26,12 @@ faster-whisper==1.2.1
 ctranslate2==4.8.3
 pyannote.audio==4.0.7
 rapidocr==3.10.0
+# studio quality gate of ESpeech donor clips (stt/donor_qc.py): NISQA, voice measurements, pitch.
+# Brouhaha (C50) has no release: scripts/setup_envs.sh installs it from a pinned commit with --no-deps
+torchmetrics==1.9.0
+opensmile==2.6.0
+praat-parselmouth==0.4.7
+swift-f0==0.3.0
 opencv-python-headless==5.0.0.93
 
 # Russian text preparation and TTS (utils/, synthesize/, voiceover/)

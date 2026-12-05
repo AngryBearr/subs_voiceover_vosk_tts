@@ -915,3 +915,794 @@ def test_normalize_donor_clip_duration_limits(tmp_path: Path) -> None:
     assert donor_build.normalize_donor_clip(long_src, tmp_path / "o" / "b.wav", "Привет.", max_s=20.0) > 12.0
     with pytest.raises(ValueError, match="less than 3"):
         donor_build.normalize_donor_clip(short_src, tmp_path / "o" / "c.wav", "Привет.", min_s=3.0)
+
+
+# ---------------------------------------------------------------------------------------------------- Voice Twin v2
+
+
+def _v2_row(donor_id: str, gender: str, f0: float, *, emb: list[float] | None = None,
+            wavlm: list[float] | None = None, egemaps: list[float] | None = None, vtl: float | None = 16.0,
+            age: float = 40.0, **extra: Any) -> dict[str, Any]:
+    return {"id": donor_id, "gender": gender, "f0_hz": f0, "f0_p10_hz": f0 * 0.9, "f0_p90_hz": f0 * 1.1,
+            "f0_iqr_st": 2.0, "vtl_cm": vtl, "age": age, "arousal": 0.4,
+            "embedding": emb or _vec(1, 0, 0), "wavlm": wavlm or _vec(0, 1, 0, dim=4),
+            "egemaps": egemaps or [1.0, 1.0, 1.0], "qc_score": 0.9, "out_nisqa_mean": 4.4, **extra}
+
+
+def make_v2_library(folder: Path, rows: list[dict[str, Any]], **top: Any) -> Path:
+    make_library(folder, rows)
+    path = folder / donor_cast.MANIFEST_NAME
+    data = json.loads(path.read_text(encoding="utf-8"))
+    # the eGeMAPS key list is left unstated (trusted): the test vectors are short, not the real 24 features
+    data.update({"schema": donor_cast.SCHEMA_V2, "wavlm_model": "microsoft/wavlm-large", "wavlm_layers": [3], **top})
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return folder
+
+
+def _pool(n: int, gender: str = "male", start: float = 80.0, step_st: float = 1.0) -> list[dict[str, Any]]:
+    rows = [_v2_row(f"{gender[0]}{i:02d}", gender, round(start * 2 ** (i * step_st / 12), 2)) for i in range(n)]
+    other = "female" if gender == "male" else "male"
+    rows.append(_v2_row(f"{other[0]}99", other, 200.0 if other == "female" else 110.0))
+    rows[0]["default_fallback"] = True
+    rows[-1]["default_fallback"] = True
+    return rows
+
+
+def test_v2_manifest_loads_every_field(tmp_path: Path) -> None:
+    rows = _pool(3)
+    rows[1]["synth_profile"] = {"f0_median_hz": 99.0, "wavlm": _vec(0, 0, 1, dim=4)}
+    folder = make_v2_library(tmp_path / "lib", rows, language_means={"en": {"wavlm": [0.1, 0.0, 0.0, 0.0]}})
+    lib = DonorLibrary.load(folder)
+    assert lib.schema == donor_cast.SCHEMA_V2 and lib.wavlm_layers == (3,) and lib.egemaps_keys == ()
+    d = lib.get("m01")
+    assert d.f0_p10_hz == pytest.approx(d.f0_hz * 0.9) and d.vtl_cm == 16.0 and d.qc_score == 0.9
+    assert d.wavlm.size == 4 and d.egemaps.tolist() == [1.0, 1.0, 1.0] and d.synth_profile["f0_median_hz"] == 99.0
+    assert "en" in lib.language_means and set(lib.language_means["ru"]) == {"wavlm", "embedding"}
+    assert set(lib.egemaps_stats) == {"mean", "std"} and lib.has_twin_features()
+    assert donor_cast._donor_value(d, "f0_median_hz") == 99.0  # closed loop first
+    assert donor_cast._donor_value(lib.get("m00"), "f0_median_hz") == lib.get("m00").f0_hz
+
+
+def test_v1_manifest_still_loads_and_matches_as_before(tmp_path: Path) -> None:
+    folder = make_library(tmp_path / "lib")
+    _rewrite_manifest(folder, schema=donor_cast.SCHEMA_V1)
+    lib = DonorLibrary.load(folder)
+    assert lib.schema == donor_cast.SCHEMA_V1 and not lib.has_twin_features() and not lib.egemaps_stats
+    target = {"embedding": _vec(0, 1, 0), "f0_median_hz": 92.0, "age": 58.0, "wavlm": [1.0, 0.0],
+              "egemaps": [1.0], "vtl_cm": 17.0}
+    donor, info = lib.pick_donor("male", target_profile=target)
+    assert donor.id == "m02_low" and info["twin"] == "v1" and info["spec"] == "ref:m02_low"
+    assert info["cos"] == pytest.approx(1.0) and "components" not in info
+    _rewrite_manifest(folder, schema="espeech-donors-v9")
+    with pytest.raises(ValueError, match="schema must be one of"):
+        DonorLibrary.load(folder)
+
+
+@pytest.mark.parametrize("bad", [{"wavlm": ["x"]}, {"egemaps": [1.0, float("nan")]}, {"vtl_cm": True},
+                                 {"synth_profile": [1]}, {"manner_clips": {"Bad Name": {"wav": "x.wav"}}},
+                                 {"manner_clips": {"calm": {"wav": "../escape.wav"}}}])
+def test_v2_manifest_rejects_bad_fields(tmp_path: Path, bad: dict[str, Any]) -> None:
+    rows = _pool(2)
+    rows[0].update(bad)
+    folder = make_v2_library(tmp_path / "lib", rows)
+    with pytest.raises((ValueError, FileNotFoundError)):
+        DonorLibrary.load(folder)
+
+
+def test_pitch_gate_widens_until_enough_candidates(tmp_path: Path) -> None:
+    lib = DonorLibrary.load(make_v2_library(tmp_path / "lib", _pool(10, step_st=1.0)))  # 80 Hz .. +9 st
+    males = lib.by_gender("male")
+    gated, width = donor_cast.pitch_gate(males, 80.0)
+    assert width == 4.0 and {d.id for d in gated} == {"m00", "m01", "m02", "m03", "m04"}  # +-3 st had only 4
+    wide, _ = donor_cast.pitch_gate(males, 80.0 * 2 ** (4.5 / 12))
+    assert len(wide) >= 5 and all(abs(12 * math.log2(d.f0_hz / 80.0) - 4.5) <= 3.0 for d in wide)
+    assert donor_cast.pitch_gate(males, None) == (males, None)
+    few, few_width = donor_cast.pitch_gate(males[:3], 300.0)  # a small pool: widened until all 3 remain
+    assert len(few) == 3 and few_width is not None and few_width > 12
+
+
+def test_pick_donor_v2_respects_the_pitch_gate(tmp_path: Path) -> None:
+    rows = _pool(10, step_st=1.0)
+    rows[9]["embedding"] = _vec(0, 1, 0)  # the voice-print twin of the target, but 9 semitones too high
+    lib = DonorLibrary.load(make_v2_library(tmp_path / "lib", rows))
+    target = {"embedding": _vec(0, 1, 0), "f0_median_hz": 80.0, "f0_p10_hz": 72.0, "f0_p90_hz": 88.0,
+              "wavlm": _vec(0, 1, 0, dim=4)}
+    donor, info = lib.pick_donor("male", target_profile=target)
+    assert donor.id != "m09" and info["twin"] == "v2" and info["pitch_gate_st"] == 4.0
+    assert info["excluded_by_pitch"] == 5 and set(info["components"]) >= {"wavlm", "embedding", "pitch"}
+
+
+def test_pick_donor_v2_language_centring(tmp_path: Path) -> None:
+    """Raw cosine prefers donor A (it shares the language direction); after centring donor B is the twin."""
+    lang = np.asarray([3.0, 0.0, 0.0, 0.0])
+    a = (lang + np.asarray([0.0, 0.0, 1.0, 0.0])).tolist()
+    b = (lang + np.asarray([0.0, 1.0, 0.0, 0.0])).tolist()
+    rows = [_v2_row("m_a", "male", 110.0, wavlm=a, default_fallback=True), _v2_row("m_b", "male", 110.0, wavlm=b),
+            _v2_row("f_x", "female", 210.0, default_fallback=True)]
+    ru_mean = (lang + np.asarray([0.0, 0.5, 0.5, 0.0])).tolist()
+    en_mean = [0.0, 0.0, 1.0, 3.0]  # the English direction happens to lean towards A's timbre
+    lib = DonorLibrary.load(make_v2_library(tmp_path / "lib", rows, language_means={
+        "ru": {"wavlm": ru_mean}, "en": {"wavlm": en_mean}}))
+    target = {"wavlm": [0.0, 0.6, 1.0, 3.0], "f0_median_hz": 110.0}  # English direction + B's timbre
+    raw, raw_info = lib.pick_donor("male", target_profile=target)
+    assert raw.id == "m_a" and "centred" not in raw_info  # no target-language mean: not centred
+    centred, info = lib.pick_donor("male", target_profile=target, target_language="en")
+    assert centred.id == "m_b" and info["centred"] == ["wavlm"]
+    explicit, _ = lib.pick_donor("male", target_profile=target, target_means={"wavlm": en_mean})
+    assert explicit.id == "m_b"  # an episode-computed mean works the same
+
+
+def test_pick_donor_v2_egemaps_and_vtl(tmp_path: Path) -> None:
+    rows = [_v2_row("m_near", "male", 110.0, egemaps=[1.0, 2.0, 3.0], vtl=17.0, default_fallback=True),
+            _v2_row("m_far", "male", 110.0, egemaps=[3.0, 0.0, 9.0], vtl=13.0),
+            _v2_row("m_mid", "male", 110.0, egemaps=[2.0, 1.0, 6.0], vtl=15.0),
+            _v2_row("f_x", "female", 210.0, default_fallback=True)]
+    lib = DonorLibrary.load(make_v2_library(tmp_path / "lib", rows))
+    donor, info = lib.pick_donor("male", target_profile={"egemaps": [1.1, 2.0, 3.2], "vtl_cm": 17.2,
+                                                         "f0_median_hz": 110.0})
+    assert donor.id == "m_near" and info["components"]["egemaps"] > 0.5 and info["components"]["vtl"] > 0.8
+    donor, _ = lib.pick_donor("male", target_profile={"egemaps": [2.9, 0.1, 8.8], "vtl_cm": 13.1,
+                                                      "f0_median_hz": 110.0})
+    assert donor.id == "m_far"
+
+
+def test_pick_donor_v2_prefers_the_closed_loop_profile(tmp_path: Path) -> None:
+    """Donor A's clip is at the target's pitch but ESpeech makes it 5 semitones higher; B's takes hit the pitch."""
+    rows = [_v2_row("m_a", "male", 100.0, default_fallback=True,
+                    synth_profile={"f0_median_hz": 134.0, "f0_p10_hz": 120.0, "f0_p90_hz": 150.0}),
+            _v2_row("m_b", "male", 125.0, synth_profile={"f0_median_hz": 101.0, "f0_p10_hz": 91.0,
+                                                         "f0_p90_hz": 111.0}),
+            _v2_row("f_x", "female", 210.0, default_fallback=True)]
+    lib = DonorLibrary.load(make_v2_library(tmp_path / "lib", rows))
+    donor, info = lib.pick_donor("male", target_profile={"f0_median_hz": 100.0, "f0_p10_hz": 90.0,
+                                                         "f0_p90_hz": 110.0, "wavlm": _vec(0, 1, 0, dim=4)})
+    assert donor.id == "m_b" and info["components"]["pitch"] > 0.9
+
+
+def test_pick_donor_age_gate_only_in_large_pools(tmp_path: Path) -> None:
+    rows = _pool(12, step_st=0.1)
+    for i, row in enumerate(rows[:12]):
+        row["age"] = 25.0 if i < 6 else 65.0
+    rows[11]["wavlm"] = _vec(0, 0, 0, 1, dim=4)  # the timbre twin is old
+    lib = DonorLibrary.load(make_v2_library(tmp_path / "lib", rows))
+    donor, info = lib.pick_donor("male", target_profile={"f0_median_hz": 82.0, "age": 24.0,
+                                                         "wavlm": _vec(0, 0, 0, 1, dim=4)})
+    assert donor.age == 25.0 and info["excluded_by_age"] == 6
+    small = DonorLibrary.load(make_v2_library(tmp_path / "small", _pool(3)))
+    _, small_info = small.pick_donor("male", target_profile={"f0_median_hz": 82.0, "age": 24.0, "vtl_cm": 16.0})
+    assert small_info["excluded_by_age"] == 0
+
+
+def _manner_library(tmp_path: Path) -> Path:
+    rows = _pool(2)
+    folder = make_v2_library(tmp_path / "lib", rows)
+    for name in ("calm", "energetic"):
+        _tone(folder / f"m00.{name}.wav", 100.0, 0.3)
+        (folder / f"m00.{name}.wav").with_suffix(".txt").write_text("Эй!\n", encoding="utf-8")
+    data = json.loads((folder / donor_cast.MANIFEST_NAME).read_text(encoding="utf-8"))
+    data["donors"][0]["manner_clips"] = {"calm": {"wav": "m00.calm.wav", "arousal": 0.35},
+                                         "energetic": {"wav": "m00.energetic.wav", "arousal": 0.8}}
+    (folder / donor_cast.MANIFEST_NAME).write_text(json.dumps(data), encoding="utf-8")
+    return folder
+
+
+def test_manner_clip_follows_the_target_arousal(tmp_path: Path) -> None:
+    folder = _manner_library(tmp_path)
+    lib = DonorLibrary.load(folder)
+    donor = lib.get("m00")
+    assert donor_cast.select_manner(donor, 0.85) == "energetic"
+    assert donor_cast.select_manner(donor, 0.3) == "calm"
+    assert donor_cast.select_manner(donor, None) is None and donor_cast.select_manner(lib.get("m01"), 0.9) is None
+    assert donor_cast.select_manner(donor, 0.575) == "calm"  # a tie goes to calm
+    _, info = lib.pick_donor("male", target_profile={"f0_median_hz": 80.0, "arousal": 0.9, "vtl_cm": 16.0})
+    assert info["spec"] == "ref:m00@energetic" and info["manner"] == "energetic"
+    donor_cast._CACHE.clear()
+    path = donor_cast.resolve_ref("ref:m00@energetic", folder)
+    assert path.name == "m00.energetic.wav"
+    assert donor_cast.resolve_ref("ref:m00@whisper", folder).name == "m00.wav"  # gone manner: the main clip
+    assert lib.find_by_wav(path).id == "m00" and lib.spec_of_wav(path) == "ref:m00@energetic"
+    assert lib.spec_of_wav(folder / "m00.wav") == "ref:m00" and lib.spec_of_wav(tmp_path / "x.wav") is None
+    assert donor_cast.parse_ref("ref:m00@energetic") == ("m00", "energetic")
+    assert donor_cast.parse_ref_id("ref:m00@energetic") == "m00"
+    with pytest.raises(ValueError):
+        donor_cast.parse_ref("ref:m00@Bad Manner")
+
+
+def test_assign_keeps_a_season_persons_manner_voice(tmp_path: Path) -> None:
+    lib = DonorLibrary.load(_manner_library(tmp_path))
+    standins: dict[str, dict[str, Any]] = {}
+    cards = [{"id": "S1", "name": "Loud Larry", "gender": "male"}]
+    subs = [{"speaker": "S1", "start": 0, "end": 3000}]
+    profiles = {"S1": {"f0_median_hz": 80.0, "arousal": 0.85, "vtl_cm": 16.0}}
+    mapping, info, changed = donor_cast.assign_episode_donors(tmp_path, {"S1": "male"}, library=lib,
+                                                              standins=standins, cards=cards, subs=subs,
+                                                              speaker_profiles=profiles)
+    assert changed and mapping["S1"] == "ref:m00@energetic" and standins["Loud Larry"]["voice"] == "ref:m00@energetic"
+    again, info2, _ = donor_cast.assign_episode_donors(tmp_path, {"S1": "male"}, library=lib, standins=standins,
+                                                       cards=cards, subs=subs)
+    assert again["S1"] == "ref:m00@energetic" and info2["S1"]["kind"] == "standin_kept"
+
+
+def test_episode_language_means() -> None:
+    profiles = [{"wavlm": [1.0, float(i)], "embedding": None} for i in range(6)]
+    means = donor_cast.episode_language_means(profiles)
+    assert set(means) == {"wavlm"} and means["wavlm"].shape == (2,)
+    assert donor_cast.episode_language_means(profiles[:5]) == {}
+
+
+# ---------------------------------------------------------------------------------------------------- line twins
+
+
+def _line(start_s: float, speaker: str, f0: float | None, *, gender: str = "male", seconds: float = 2.0,
+          reason: str = "gender_by_voice", wavlm: list[float] | None = None) -> donor_cast.LineTarget:
+    profile = None if f0 is None else {"duration_s": seconds, "voiced_s": seconds * 0.6, "f0_median_hz": f0,
+                                       "f0_p10_hz": f0 * 0.9, "f0_p90_hz": f0 * 1.1, "vtl_cm": 16.0,
+                                       "wavlm": wavlm or _vec(0, 1, 0, dim=4), "arousal": 0.4}
+    key = (int(start_s * 1000), int((start_s + seconds) * 1000))
+    return donor_cast.LineTarget(key=key, gender=gender, speaker=speaker, reason=reason, profile=profile)
+
+
+def test_group_line_targets() -> None:
+    lines = [_line(0, "S1", 100.0), _line(5, "S1", 104.0), _line(10, "S1", 180.0),  # a jump in pitch: new group
+             _line(14, "S1", 182.0), _line(60, "S1", 180.0),  # 46 s later: new group
+             _line(62, "", 120.0), _line(63, "", 121.0),  # no speaker: alone
+             _line(64, "S2", None), _line(65, "S2", 150.0, gender="female")]  # other gender: new group
+    groups = donor_cast.group_line_targets(lines)
+    assert [len(g) for g in groups] == [2, 2, 1, 1, 1, 1, 1]
+
+
+def test_assign_line_donors_gives_each_person_their_own_twin(tmp_path: Path) -> None:
+    rows = _pool(10, step_st=1.5)
+    lib = DonorLibrary.load(make_v2_library(tmp_path / "lib", rows))
+    lines = [_line(0, "S1", 82.0), _line(4, "S1", 83.0),  # a low man heard on a woman's cluster
+             _line(100, "S2", 180.0), _line(103, "S2", 178.0),  # a high man
+             _line(200, "S3", None)]  # too short to profile: keeps the default voice
+    refs, infos = donor_cast.assign_line_donors(lines, library=lib)
+    assert lines[4].key not in refs
+    low, high = refs[lines[0].key], refs[lines[2].key]
+    assert refs[lines[1].key] == low and refs[lines[3].key] == high and low != high
+    assert lib.get(donor_cast.parse_ref_id(low)).f0_hz < lib.get(donor_cast.parse_ref_id(high)).f0_hz
+    info = infos[lines[0].key]
+    assert info["kind"] == "line_twin" and info["reason"] == "gender_by_voice" and info["group_lines"] == 2
+    assert info["twin"] == "v2"
+
+
+def test_assign_line_donors_avoids_the_scene_and_the_leads(tmp_path: Path) -> None:
+    rows = _pool(6, step_st=0.5)
+    rows[0]["embedding"] = _vec(0, 0, 0, 0, 1)  # a lead's voice
+    lib = DonorLibrary.load(make_v2_library(tmp_path / "lib", rows))
+    target = _line(10, "S1", 80.0)
+    refs, _ = donor_cast.assign_line_donors([target], library=lib, hero_embeddings=[np.asarray(_vec(0, 0, 0, 0, 1))])
+    first = donor_cast.parse_ref_id(refs[target.key])
+    assert first != "m00"
+    subs = [{"speaker": "S7", "start": 12_000, "end": 14_000}]
+    refs2, info2 = donor_cast.assign_line_donors([target], library=lib,
+                                                 hero_embeddings=[np.asarray(_vec(0, 0, 0, 0, 1))],
+                                                 speaker_donors={"S7": f"ref:{first}"}, subs=subs)
+    assert donor_cast.parse_ref_id(refs2[target.key]) not in (first, "m00")
+    assert info2[target.key]["excluded_by_scene"] == 1
+    far = [{"speaker": "S7", "start": 500_000, "end": 501_000}]
+    refs3, _ = donor_cast.assign_line_donors([target], library=lib, hero_embeddings=[np.asarray(_vec(0, 0, 0, 0, 1))],
+                                             speaker_donors={"S7": f"ref:{first}"}, subs=far)
+    assert donor_cast.parse_ref_id(refs3[target.key]) == first
+
+
+def test_extract_speaker_profiles_uses_clean_spans() -> None:
+    calls: list[list[tuple[float, float]]] = []
+
+    class Profiler:
+        def profile_spans(self, audio: np.ndarray, spans: list[tuple[float, float]], *, sample_rate: int,
+                          offset_s: float) -> dict[str, Any]:
+            calls.append(spans)
+            return {"f0_median_hz": 100.0, "spans": len(spans)}
+
+    subs = [{"speaker": "A", "start": 0, "end": 3000}, {"speaker": "B", "start": 2000, "end": 6000},
+            {"speaker": "C", "start": 7000, "end": 7400}]
+    out = donor_cast.extract_speaker_profiles(np.zeros(16_000 * 10), 16_000, ["A", "B", "C"], subs=subs,
+                                              profiler=Profiler())
+    assert set(out) == {"A", "B"} and calls == [[(0.0, 2.0)], [(3.0, 6.0)]]  # C: under a second
+
+
+# ---------------------------------------------------------------------------------------------------- builder v2
+
+
+@dataclass
+class _QC:
+    passed: bool
+    reasons: list[str]
+    quality_score: float
+
+
+@dataclass
+class _OutQC:
+    passed: bool
+    reasons: list[str]
+    mean_mos: float | None
+    min_mos: float | None
+
+
+class FakeQC:
+    """Studio gate stand-in: clips whose name holds ``bad`` fail; takes of donors in ``bad_outputs`` fail."""
+
+    def __init__(self, bad_outputs: set[str] | None = None) -> None:
+        self.assessed: list[str] = []
+        self.outputs: list[int] = []
+        self.bad_outputs = bad_outputs or set()
+
+    def assess(self, path: Path) -> _QC:
+        self.assessed.append(Path(path).name)
+        if "bad" in Path(path).name:
+            return _QC(False, ["c50_low: 30 dB < 45 dB"], 0.2)
+        return _QC(True, [], 0.8 if "m01" in Path(path).name else 0.6)
+
+    def assess_outputs(self, paths: list[Path]) -> _OutQC:
+        self.outputs.append(len(paths))
+        if any(b in str(paths[0]) for b in self.bad_outputs):
+            return _OutQC(False, ["output_nisqa_mean_low: 3.50 < 4.00"], 3.5, 3.1)
+        return _OutQC(True, [], 4.5, 4.1)
+
+
+class FakeProfiler:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.closed = 0
+
+    def profile(self, audio: np.ndarray, rate: int) -> Any:
+        from stt.voice_profile import VoiceProfile
+
+        self.calls += 1
+        loud = float(np.abs(audio).max(initial=0.0))
+        peak_hz = float(np.argmax(np.abs(np.fft.rfft(audio))) * rate / max(audio.size, 1))
+        angle = peak_hz / 20.0  # different tones -> different voice prints, so diversity keeps them
+        return VoiceProfile(duration_s=audio.size / rate, voiced_s=audio.size / rate * 0.8, f0_median_hz=150.0,
+                            f0_p10_hz=140.0, f0_p90_hz=160.0, f0_iqr_st=1.0, vtl_cm=16.0, egemaps=[loud, 1.0],
+                            wavlm=[1.0, 0.0], embedding=[math.cos(angle), math.sin(angle)], arousal=0.9 if 135.0 < peak_hz < 145.0 else 0.3, age=30.0)
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+def test_build_library_v2_gates_profiles_and_writes_manner_clips(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    cands = []
+    for cid, gender, f0 in (("m01_a", "male", 110.0), ("m02_b", "male", 150.0), ("m03_bad", "male", 130.0),
+                            ("f01_c", "female", 210.0), ("f02_d", "female", 230.0)):
+        _tone(src / f"{cid}.wav", f0, 2.0, rate=16_000)
+        cands.append({"id": cid, "gender": gender, "wav": f"{cid}.wav", "text": "Привет, как дела?",
+                      "source": "test", "license": "cc0-1.0"})
+    _tone(src / "m01_loud.wav", 140.0, 2.0, rate=16_000, amp=0.9)  # normalized: "energy" = 140 Hz
+    _tone(src / "m01_bad_whisper.wav", 110.0, 2.0, rate=16_000)
+    cands[0]["manner_clips"] = {"energetic": {"wav": "m01_loud.wav", "text": "Давай!"},
+                                "whisper": {"wav": "m01_bad_whisper.wav"}}
+    cands[0]["qc_score"] = 1.0  # a measured field: a candidate list cannot pre-fill it
+    qc, profiler = FakeQC(bad_outputs={"f02_d"}), FakeProfiler()
+    engine = FakeEngine()
+    out = tmp_path / "donors"
+    report = donor_build.build_library(
+        cands, out_dir=out, work_dir=tmp_path / "work", base_dir=src, qc=qc, profiler=profiler,
+        engine_factory=lambda config: engine, recognizer=CycleRecognizer(donor_build.CONTROL_PHRASES),
+        language_means={"en": {"wavlm": [0.5, 0.5]}, "ru": {"wavlm": [9.0, 9.0]}})
+    rows = {r["id"]: r for r in report["candidates"]}
+    assert rows["m03_bad"]["status"] == "qc_failed" and "m03_bad.wav" in qc.assessed
+    assert rows["f02_d"]["status"] == "failed_screen"  # its ESpeech takes failed the output NISQA
+    assert rows["m01_a"]["manner"] == {"energetic": "kept", "whisper": "qc_failed: c50_low: 30 dB < 45 dB"}
+    assert report["published"] is True and profiler.closed >= 1
+    lib = DonorLibrary.load(out)
+    assert lib.schema == donor_cast.SCHEMA_V2 and {d.id for d in lib.donors} == {"m01_a", "m02_b", "f01_c"}
+    m01 = lib.get("m01_a")
+    assert m01.qc_score == 0.8 and m01.out_nisqa_mean == 4.5 and m01.vtl_cm == 16.0 and m01.f0_hz == 150.0
+    assert m01.synth_profile["takes"] == 20 and m01.synth_profile["f0_median_hz"] == 150.0
+    assert set(m01.manner_clips) == {"calm", "energetic"}
+    # the arousal of a manner clip is the one of its ESpeech takes (closed loop; the fake takes are calm tones),
+    # the clip's own is kept beside it; the energetic clip was screened like the main clip
+    assert m01.manner_clips["energetic"].wav == "m01_a.energetic.wav" and m01.manner_clips["energetic"].arousal == 0.3
+    energetic = json.loads((out / donor_cast.MANIFEST_NAME).read_text(encoding="utf-8"))["donors"]
+    energetic = next(d for d in energetic if d["id"] == "m01_a")["manner_clips"]["energetic"]
+    assert energetic["clip_arousal"] == 0.9 and energetic["arousal_source"] == "synth"
+    assert energetic["quality"]["mean_cer"] == 0.0 and energetic["quality"]["out_nisqa_mean"] == 4.5
+    assert m01.manner_clips["calm"].wav == "m01_a.wav" and (out / "m01_a.energetic.txt").is_file()
+    assert m01.default_fallback  # the cleanest male (qc_score 0.8 vs 0.6)
+    assert set(lib.language_means) == {"en", "ru"} and lib.language_means["ru"]["wavlm"].tolist() != [9.0, 9.0]
+    assert lib.egemaps_stats["mean"].size == 2
+    manifest = json.loads((out / donor_cast.MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert manifest["wavlm_layers"] == [3] and len(manifest["egemaps_keys"]) == 24
+
+
+def test_replace_problems_cover_manner_clips(tmp_path: Path) -> None:
+    old = _manner_library(tmp_path / "old")
+    new = _manner_library(tmp_path / "new")
+    assert donor_build.replace_problems(new, old) == []
+    _tone(new / "m00.energetic.wav", 300.0, 0.3)
+    assert donor_build.replace_problems(new, old) == ["donor m00: m00.energetic.wav would change"]
+    data = json.loads((new / donor_cast.MANIFEST_NAME).read_text(encoding="utf-8"))
+    del data["donors"][0]["manner_clips"]["energetic"]
+    (new / donor_cast.MANIFEST_NAME).write_text(json.dumps(data), encoding="utf-8")
+    assert "donor m00: manner clip energetic would be removed" in donor_build.replace_problems(new, old)
+
+
+def test_clean_score_uses_studio_measures() -> None:
+    base = {"quality": {"word_loss_rate": 0.0, "mean_cer": 0.0, "flagged_rate": 0.0}}
+    assert donor_build._clean(base) == 1.0
+    assert donor_build._clean({**base, "qc_score": 0.5, "out_nisqa_mean": 4.0}) == pytest.approx((1.0 + 0.5 + 0.5) / 3)
+
+
+# ---------------------------------------------------------------------------------------------------- fix pack B
+
+# the first two rows of exp_m7_w2_pool/donor_build_candidates.json (wav paths made local)
+FLAT_ROWS: list[dict[str, Any]] = [
+    {"id": "rvoices_male_stepanov_sasha__calm", "gender": "male",
+     "wav": "rvoices_male_stepanov_sasha__calm.wav",
+     "text": "Параллельно подрабатывая где придётся. И только в 19 лет смог поступить в местный университет.",
+     "source": "nerualdreming/russia_voices",
+     "license": "other: non-commercial research only, third-party rights retained",
+     "name": "Саша Степанов", "donor_id": "rvoices_male_stepanov_sasha", "manner": "calm"},
+    {"id": "rvoices_male_stepanov_sasha__energetic", "gender": "male",
+     "wav": "rvoices_male_stepanov_sasha__energetic.wav",
+     "text": "Они долгие годы были друзьями по переписке, несколько раз навещали друг друга, а отец семейства даже "
+             "помогал Джеку деньгами.",
+     "source": "nerualdreming/russia_voices",
+     "license": "other: non-commercial research only, third-party rights retained",
+     "name": "Саша Степанов", "donor_id": "rvoices_male_stepanov_sasha", "manner": "energetic"},
+]
+
+
+def test_group_candidates_turns_flat_manner_rows_into_one_donor() -> None:
+    plain = {"id": "f01_c", "gender": "female", "wav": "f.wav", "text": "Привет."}
+    grouped = donor_build.group_candidates([FLAT_ROWS[1], plain, FLAT_ROWS[0]])
+    assert [g["id"] for g in grouped] == ["rvoices_male_stepanov_sasha", "f01_c"]  # first row's place kept
+    sasha = grouped[0]
+    assert sasha["wav"] == FLAT_ROWS[0]["wav"] and sasha["text"] == FLAT_ROWS[0]["text"]  # calm is the main clip
+    assert sasha["main_manner"] == "calm" and "manner" not in sasha and "donor_id" not in sasha
+    assert sasha["manner_clips"] == {"energetic": {"wav": FLAT_ROWS[1]["wav"], "text": FLAT_ROWS[1]["text"]}}
+    assert grouped[1] == plain  # plain rows pass unchanged
+    nested = {**plain, "id": "f02", "manner_clips": {"energetic": {"wav": "e.wav"}}}
+    assert donor_build.group_candidates([nested]) == [nested]
+    # no calm row: the first row is the main clip, under its own manner (not a fake "calm")
+    loud = [{**FLAT_ROWS[1]}, {**FLAT_ROWS[1], "id": "x__whisper", "manner": "whisper", "wav": "w.wav"}]
+    only = donor_build.group_candidates(loud)[0]
+    assert only["main_manner"] == "energetic" and set(only["manner_clips"]) == {"whisper"}
+
+
+@pytest.mark.parametrize("rows, message", [
+    ([{"id": "a__calm", "gender": "male", "wav": "a.wav", "manner": "calm"}], "without a donor_id"),
+    ([FLAT_ROWS[0], {**FLAT_ROWS[1], "gender": "female"}], "disagree on the gender"),
+    ([FLAT_ROWS[0], {**FLAT_ROWS[1], "manner": "calm"}], "more than once"),
+    ([{**FLAT_ROWS[0], "manner_clips": {"x": {"wav": "x.wav"}}}], "nest manner_clips"),
+])
+def test_group_candidates_refuses_ambiguous_rows(rows: list[dict[str, Any]], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        donor_build.group_candidates(rows)
+
+
+def test_group_candidates_denies_the_whole_person() -> None:
+    rows = [FLAT_ROWS[0], {**FLAT_ROWS[1], "name": "Jeff Probst"}]  # only the energetic row names him
+    assert donor_build.group_candidates(rows)[0]["_denied"] == "jeff probst"
+
+
+def test_build_library_screens_flat_manner_rows_and_drops_a_failing_clip(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    rows = [dict(r) for r in FLAT_ROWS]
+    _tone(src / rows[0]["wav"], 110.0, 2.0, rate=16_000)
+    _tone(src / rows[1]["wav"], 140.0, 2.0, rate=16_000)
+    for row in rows:
+        row["text"] = "Привет, как дела?"
+    other = _sources(src, [("m02_b", "male", 150.0), ("f01_c", "female", 210.0)])
+    # a second person whose energetic clip passes, for contrast
+    _tone(src / "k_calm.wav", 120.0, 2.0, rate=16_000)
+    _tone(src / "k_loud.wav", 160.0, 2.0, rate=16_000)
+    kolya = [{"id": "k__calm", "donor_id": "kolya", "manner": "calm", "gender": "male", "wav": "k_calm.wav",
+              "text": "Привет, как дела?", "source": "test", "license": "cc0-1.0"},
+             {"id": "k__energetic", "donor_id": "kolya", "manner": "energetic", "gender": "male",
+              "wav": "k_loud.wav", "text": "Давай!", "source": "test", "license": "cc0-1.0"}]
+    voices: list[str] = []
+
+    def factory(config: dict[str, Any]) -> FakeEngine:
+        voices.append(Path(config["voice"]).name)
+        failing = Path(config["voice"]).name == "rvoices_male_stepanov_sasha.energetic.wav"
+        return FakeEngine(bad={f"p{i:02d}" for i in range(1, 21)} if failing else set())  # no take at all
+
+    report = donor_build.build_library(rows + kolya + other, out_dir=tmp_path / "donors", work_dir=tmp_path / "work",
+                                       base_dir=src, device="cpu", engine_factory=factory,
+                                       recognizer=CycleRecognizer(donor_build.CONTROL_PHRASES), per_gender=4)
+    assert "rvoices_male_stepanov_sasha.energetic.wav" in voices and "kolya.energetic.wav" in voices  # screened
+    by_id = {r["id"]: r for r in report["candidates"]}
+    sasha_row = by_id["rvoices_male_stepanov_sasha"]
+    assert sasha_row["rows"] == [r["id"] for r in FLAT_ROWS]
+    assert sasha_row["manner"]["energetic"].startswith("failed_screen")
+    assert by_id["kolya"]["manner"]["energetic"] == "kept"
+    assert report["published"] is True
+    lib = DonorLibrary.load(tmp_path / "donors")
+    assert lib.get("rvoices_male_stepanov_sasha").manner_clips == {}  # never ref:<id>@energetic unscreened
+    assert not (tmp_path / "donors" / "rvoices_male_stepanov_sasha.energetic.wav").exists()
+    kolya_donor = lib.get("kolya")
+    assert set(kolya_donor.manner_clips) == {"calm", "energetic"}
+    assert kolya_donor.manner_clips["calm"].wav == "kolya.wav"  # the main clip is not copied as kolya.calm.wav
+    assert not (tmp_path / "donors" / "kolya.calm.wav").exists()
+
+
+def test_library_version_covers_transcripts_manner_clips_and_metadata(tmp_path: Path) -> None:
+    folder = _manner_library(tmp_path)
+    rows = json.loads((folder / donor_cast.MANIFEST_NAME).read_text(encoding="utf-8"))["donors"]
+    base = donor_build.library_version(rows, folder, {"wavlm_layers": [3]})
+    assert donor_build.library_version(rows, folder, {"wavlm_layers": [3]}) == base
+    (folder / "m00.txt").write_text("Другой текст.\n", encoding="utf-8")  # main transcript
+    v_text = donor_build.library_version(rows, folder, {"wavlm_layers": [3]})
+    assert v_text != base
+    (folder / "m00.energetic.txt").write_text("Ой!\n", encoding="utf-8")  # a manner clip's transcript
+    v_manner = donor_build.library_version(rows, folder, {"wavlm_layers": [3]})
+    assert v_manner != v_text
+    assert donor_build.library_version(rows, folder, {"wavlm_layers": [4]}) != v_manner  # how it was measured
+
+
+def test_output_names_refuse_a_donor_named_like_a_manner_clip() -> None:
+    selected = [{"id": "x", "_manner": {"calm": {"wav": "x.wav"}, "energetic": {"wav": "x.energetic.wav"}}},
+                {"id": "x.energetic"}]
+    with pytest.raises(ValueError, match="x.energetic.wav"):
+        donor_build.output_names(selected)
+    assert donor_build.output_names(selected[:1]) == ["x.wav", "x.txt", "x.energetic.wav", "x.energetic.txt"]
+
+
+def test_build_library_never_lets_one_clip_overwrite_another(tmp_path: Path) -> None:
+    cands = _sources(tmp_path / "src", BASE + [("m01_a.energetic", "male", 170.0)])
+    cands[0]["manner_clips"] = {"energetic": {"wav": cands[-1]["wav"], "text": "Давай!"}}
+    report = _build(tmp_path, cands)
+    by_id = {r["id"]: r for r in report["candidates"]}
+    assert by_id["m01_a.energetic"]["status"].startswith("name_clash")
+    assert by_id["m01_a"]["manner"]["energetic"] == "kept"
+
+
+def test_build_library_releases_the_input_models_before_screening(tmp_path: Path) -> None:
+    events: list[str] = []
+
+    class GpuQC(FakeQC):
+        def close_gpu(self) -> None:
+            events.append("qc.close_gpu")
+
+    class Profiler(FakeProfiler):
+        def close(self) -> None:
+            events.append("profiler.close")
+
+    def factory(config: dict[str, Any]) -> FakeEngine:
+        events.append("screen")
+        return FakeEngine()
+
+    _build(tmp_path, _sources(tmp_path / "src", BASE), skip_screen=False, qc=GpuQC(), profiler=Profiler(),
+           engine_factory=factory, recognizer=CycleRecognizer(donor_build.CONTROL_PHRASES))
+    first_screen = events.index("screen")
+    assert events.index("qc.close_gpu") < first_screen and events.index("profiler.close") < first_screen
+
+
+def test_main_closes_the_models_when_the_build_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    closed: list[str] = []
+
+    class Closing:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def close(self) -> None:
+            closed.append(self.name)
+
+    import stt.donor_qc
+    import stt.refine_speakers
+    import stt.voice
+    import stt.voice_profile
+
+    class Age(Closing):
+        def __init__(self, device: str) -> None:
+            super().__init__("age")
+
+        def load(self) -> None:
+            pass
+
+    monkeypatch.setattr(stt.refine_speakers, "make_embedder", lambda *a, **k: (lambda audio: np.ones(4)))
+    monkeypatch.setattr(stt.voice, "AgeGenderEstimator", Age)
+    monkeypatch.setattr(stt.voice_profile, "VoiceProfiler", lambda *a, **k: Closing("profiler"))
+    monkeypatch.setattr(stt.donor_qc, "DonorQCBundle", lambda *a, **k: Closing("qc"))
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(donor_build, "build_library", boom)
+    path = tmp_path / "c.json"
+    path.write_text("[]", encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        donor_build.main(["--candidates-json", str(path), "--device", "cpu", "--work-dir", str(tmp_path / "w")])
+    assert sorted(closed) == ["age", "profiler", "qc"]
+
+
+def test_main_refuses_language_means_of_mixed_sizes(tmp_path: Path) -> None:
+    cands = tmp_path / "c.json"
+    cands.write_text("[]", encoding="utf-8")
+    means = tmp_path / "m.json"
+    means.write_text(json.dumps({"en": {"wavlm": [0.1, 0.2]}, "ja": {"wavlm": [0.1, 0.2, 0.3]}}), encoding="utf-8")
+    with pytest.raises(SystemExit):
+        donor_build.main(["--candidates-json", str(cands), "--language-means", str(means), "--no-models"])
+    with pytest.raises(ValueError, match="finite numbers"):
+        means.write_text(json.dumps({"en": {"wavlm": [0.1, "x"]}}), encoding="utf-8")
+        donor_build.load_language_means(means)
+    means.write_text(json.dumps({"en": {"wavlm": [0.1, 0.2], "other": 1}}), encoding="utf-8")
+    assert donor_build.load_language_means(means) == {"en": {"wavlm": [0.1, 0.2]}}
+    from stt.voice_profile import WAVLM_LAYERS, WAVLM_MODEL
+
+    means.write_text(json.dumps({"wavlm_model": WAVLM_MODEL, "wavlm_layers": list(WAVLM_LAYERS),
+                                 "embedding_model": donor_cast.EMBEDDING_MODEL, "source": "bench",
+                                 "en": {"wavlm": [0.1, 0.2], "n": 48}}), encoding="utf-8")
+    assert donor_build.load_language_means(means) == {"en": {"wavlm": [0.1, 0.2]}}
+    means.write_text(json.dumps({"wavlm_layers": [99], "en": {"wavlm": [0.1, 0.2]}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="wavlm_layers"):
+        donor_build.load_language_means(means)
+    means.write_text(json.dumps({"wavlm_model": "other/model", "en": {"wavlm": [0.1, 0.2]}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="wavlm_model"):
+        donor_build.load_language_means(means)
+    means.write_text(json.dumps({"embedding_model": "other", "en": {"wavlm": [0.1, 0.2]}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="embedding_model"):
+        donor_build.load_language_means(means)
+
+
+def test_stem_profile_wins_over_the_mixed_audio_features(tmp_path: Path) -> None:
+    rows = _pool(10, step_st=2.0)  # 80 Hz .. +18 st
+    rows[0]["embedding"] = _vec(0, 0, 0, 0, 0, 1)
+    rows[-2]["embedding"] = _vec(0, 0, 0, 0, 0, 0, 1)
+    lib = DonorLibrary.load(make_v2_library(tmp_path / "lib", rows))
+    target = donor_cast.TwinTarget.build({"f0_median_hz": 82.0, "embedding": _vec(0, 0, 0, 0, 0, 1), "age": 30.0},
+                                         embedding=_vec(0, 0, 0, 0, 0, 0, 1), f0_hz=230.0, age=70.0)
+    assert target.f0_median_hz == 82.0 and target.age == 30.0 and float(target.embedding[5]) == pytest.approx(1.0)
+    legacy_only = donor_cast.TwinTarget.build({"vtl_cm": 16.0}, f0_hz=230.0, age=70.0)
+    assert legacy_only.f0_median_hz == 230.0 and legacy_only.age == 70.0  # fills what the profile lacks
+    cards = [{"id": "S1", "gender": "male"}]
+    subs = [{"speaker": "S1", "start": 0, "end": 3000}]
+    features = {"S1": {"f0_hz": 230.0, "age": 70.0, "embedding": np.asarray(_vec(0, 0, 0, 0, 0, 0, 1))}}
+    profiles = {"S1": {"f0_median_hz": 82.0, "f0_p10_hz": 78.0, "f0_p90_hz": 86.0, "vtl_cm": 16.0, "age": 30.0,
+                       "embedding": _vec(0, 0, 0, 0, 0, 1)}}
+    mapping, info, _ = donor_cast.assign_episode_donors(tmp_path, {"S1": "male"}, library=lib, standins={},
+                                                        cards=cards, subs=subs, speaker_features=features,
+                                                        speaker_profiles=profiles)
+    picked = lib.get(donor_cast.parse_ref_id(mapping["S1"]))
+    assert picked.id == "m00" and info["S1"]["twin"] == "v2"  # the stem's low voice, not the mix's high one
+
+
+def _alternating(f0_a: float = 100.0) -> list[donor_cast.LineTarget]:
+    return [_line(0, "A", f0_a), _line(3, "B", 180.0), _line(6, "A", f0_a + 1.0), _line(9, "B", 181.0)]
+
+
+def test_alternating_dialogue_keeps_one_voice_per_speaker(tmp_path: Path) -> None:
+    lines = _alternating()
+    groups = donor_cast.group_line_targets(lines)
+    assert [[t.speaker for t in g] for g in groups] == [["A", "A"], ["B", "B"]]
+    lib = DonorLibrary.load(make_v2_library(tmp_path / "lib", _pool(10, step_st=1.5)))
+    refs, infos = donor_cast.assign_line_donors(lines, library=lib)
+    assert refs[lines[0].key] == refs[lines[2].key] and refs[lines[1].key] == refs[lines[3].key]
+    assert refs[lines[0].key] != refs[lines[1].key]
+    # A again 30 s later (a new group: beyond the 15 s gap, inside the 60 s scene): the same donor, not "the
+    # scene's other voice"
+    later = [*lines, _line(40, "A", 101.0)]
+    refs2, infos2 = donor_cast.assign_line_donors(later, library=lib)
+    assert refs2[later[4].key] == refs2[later[0].key] and infos2[later[4].key].get("reused_group") is True
+    # ... unless the pitch no longer fits (another person on the same cluster)
+    other = [*lines, _line(40, "A", 200.0)]
+    refs3, _ = donor_cast.assign_line_donors(other, library=lib)
+    assert refs3[other[4].key] != refs3[other[0].key]
+
+
+def test_alias_clip_whose_transcript_disagrees_is_refused(tmp_path: Path) -> None:
+    folder = make_library(tmp_path / "donors")
+    (folder / "real.wav").write_bytes((folder / "m02_low.wav").read_bytes())
+    (folder / "real.txt").write_text("Совсем другое.\n", encoding="utf-8")
+    (folder / "alias.wav").symlink_to(folder / "real.wav")
+    (folder / "alias.txt").write_text("Привет.\n", encoding="utf-8")
+    _rewrite_donor(folder, "m02_low", wav="alias.wav")
+    with pytest.raises(ValueError, match="escapes"):
+        DonorLibrary.load(folder)
+    (folder / "real.txt").write_text("Привет.\n", encoding="utf-8")  # the same words: fine
+    assert DonorLibrary.load(folder).get("m02_low").wav_path == (folder / "real.wav").resolve()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("Привет.\n", encoding="utf-8")
+    (folder / "real.txt").unlink()
+    (folder / "real.txt").symlink_to(outside)  # the real clip's transcript escapes the library
+    with pytest.raises(ValueError, match="escapes"):
+        DonorLibrary.load(folder)
+
+
+def test_v1_library_keeps_the_exact_v1_selection(tmp_path: Path) -> None:
+    rows = [{"id": f"m{i:02d}", "gender": "male", "f0_hz": 100.0 + 2 * i, "age": 40.0, "embedding": _vec(0, -1, 0),
+             **({"default_fallback": True} if i == 0 else {})} for i in range(7)]
+    rows.append({"id": "m_twin", "gender": "male", "f0_hz": 130.0, "age": 40.0, "embedding": _vec(0, 1, 0)})
+    rows.append({"id": "f01", "gender": "female", "f0_hz": 210.0, "default_fallback": True,
+                 "embedding": _vec(0, 0, 1)})
+    folder = make_library(tmp_path / "lib", rows)
+    _rewrite_manifest(folder, schema=donor_cast.SCHEMA_V1)
+    lib = DonorLibrary.load(folder)
+    # the print says m_twin (4.5 semitones above the target's pitch): v1 weighs it, the 3 st pitch gate drops it
+    donor, info = lib.pick_donor("male", target_embedding=np.asarray(_vec(0, 1, 0)), target_f0_hz=100.0,
+                                 target_age=40.0)
+    assert donor.id == "m_twin" and info["pitch_gate_st"] is None and info["candidates"] == 8
+    assert info["excluded_by_pitch"] == 0 and info["excluded_by_age"] == 0 and info["twin"] == "v1"
+    _rewrite_manifest(folder, schema=donor_cast.SCHEMA_V2)  # the same donors as v2: the gates apply
+    donor_cast._CACHE.clear()
+    v2_donor, v2_info = DonorLibrary.load(folder).pick_donor("male", target_embedding=np.asarray(_vec(0, 1, 0)),
+                                                             target_f0_hz=100.0, target_age=40.0)
+    assert v2_donor.id != "m_twin" and v2_info["excluded_by_pitch"] >= 1
+
+
+@pytest.mark.parametrize("bad", [{"synth_profile": {"f0_median_hz": -10}},
+                                 {"synth_profile": {"vtl_cm": float("inf")}},
+                                 {"synth_profile": {"arousal": "high"}},
+                                 {"synth_profile": {"wavlm": [1.0, 0.0, 0.0]}},  # another size than the donors'
+                                 {"synth_profile": {"embedding": [0.0, 0.0]}},
+                                 {"synth_profile": {"takes": 2.5}},
+                                 {"wavlm": False}, {"wavlm": 0}, {"wavlm": ""},
+                                 {"manner": "calm"}])
+def test_v2_manifest_rejects_bad_closed_loop_and_falsy_fields(tmp_path: Path, bad: dict[str, Any]) -> None:
+    rows = _pool(2)
+    rows[0].update(bad)
+    with pytest.raises(ValueError):
+        DonorLibrary.load(make_v2_library(tmp_path / "lib", rows))
+
+
+def test_foreign_wavlm_and_egemaps_spaces_are_switched_off(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    rows = _pool(3)
+    rows[1]["synth_profile"] = {"wavlm": _vec(0, 0, 1, dim=4), "egemaps": [2.0, 2.0, 2.0], "f0_median_hz": 99.0}
+    folder = make_v2_library(tmp_path / "lib", rows, wavlm_layers=[6], language_means={"en": {"wavlm": _vec(1, dim=4)}})
+    with caplog.at_level("WARNING", logger="stt.donor_cast"):
+        lib = DonorLibrary.load(folder)
+    assert sum("measured differently" in r.message for r in caplog.records) == 1
+    assert all(not d.wavlm.size and "wavlm" not in d.synth_profile for d in lib.donors)
+    assert "wavlm" not in lib.language_means.get("en", {}) and "wavlm" not in lib.language_means.get("ru", {})
+    assert lib.get("m01").egemaps.size == 3 and lib.get("m01").synth_profile["f0_median_hz"] == 99.0  # rest kept
+    _, info = lib.pick_donor("male", target_profile={"f0_median_hz": 80.0, "wavlm": _vec(0, 1, dim=4),
+                                                      "vtl_cm": 16.0})
+    assert "wavlm" not in info["components"]
+    keys = make_v2_library(tmp_path / "lib2", _pool(3), egemaps_keys=["x", "y", "z"])
+    donor_cast._CACHE.clear()
+    lib2 = DonorLibrary.load(keys)
+    assert all(not d.egemaps.size for d in lib2.donors) and not lib2.egemaps_stats
+    assert lib2.get("m00").wavlm.size == 4
+
+
+def test_egemaps_z_scores_stay_bounded_with_a_constant_feature(tmp_path: Path) -> None:
+    rows = _pool(3)
+    for row in rows:
+        row["egemaps"] = [1.0, 50.0, 0.0]  # one feature constant over the pool, one near zero
+    rows[1]["egemaps"] = [1.0, 50.0, 0.0001]
+    lib = DonorLibrary.load(make_v2_library(tmp_path / "lib", rows, egemaps_stats={"mean": [], "std": []}))
+    assert set(lib.egemaps_stats) == {"mean", "std"}  # empty stats in the manifest: derived from the donors
+    scale = donor_cast.egemaps_scale(np.asarray([1.0, 50.0, 0.0]), np.asarray([1e-6, 1e-6, 1e-6]))
+    assert scale.tolist() == pytest.approx([0.05, 2.5, 1e-3])
+    target = donor_cast.TwinTarget.build({"egemaps": [1.0, 51.0, 3.0], "f0_median_hz": 80.0})
+    parts = donor_cast.twin_components(target, lib.get("m00"), lib)
+    # z = [0 / 0.05, 1 / 2.5, 3 / 0.001 -> clipped to 5]; unfloored and unclipped the term would be exactly 0
+    assert math.isfinite(parts["egemaps"]) and parts["egemaps"] == pytest.approx(math.exp(-math.sqrt((0.0 + 0.16 + 25.0) / 3)),
+                                                                                 rel=1e-3)
+
+
+def test_closed_loop_age_and_pitch_are_used_everywhere(tmp_path: Path) -> None:
+    rows = _pool(3)
+    rows[0]["synth_profile"] = {"age": 70.0, "f0_median_hz": 300.0}
+    lib = DonorLibrary.load(make_v2_library(tmp_path / "lib", rows))
+    m00 = lib.get("m00")
+    assert donor_cast._donor_value(m00, "age") == 70.0 and m00.age == 40.0
+    parts = donor_cast.twin_components(donor_cast.TwinTarget.build({"age": 70.0, "vtl_cm": 16.0}), m00, lib)
+    assert parts["age"] == 1.0
+    crowd = lib.crowd_voices("male", 3, first_id="m01")
+    assert crowd[1].id == "m00"  # its ESpeech pitch (300 Hz) is the farthest from m01's
+
+
+def test_centred_lists_only_vectors_centred_on_both_sides(tmp_path: Path) -> None:
+    lib = DonorLibrary.load(make_v2_library(tmp_path / "lib", _pool(3),
+                                            language_means={"en": {"wavlm": _vec(1, dim=4)}}))
+    _, info = lib.pick_donor("male", target_profile={"f0_median_hz": 80.0, "wavlm": _vec(0, 1, dim=4),
+                                                      "embedding": _vec(1, 0, 0), "vtl_cm": 16.0},
+                             target_language="en")
+    assert info["centred"] == ["wavlm"]  # no English print mean: the print is compared as is
+
+
+def test_migrated_standin_takes_the_new_gender(lib: DonorLibrary, tmp_path: Path) -> None:
+    standins = {"Pat Smith": {"voice": "ref:m01_keith", "gender": "male", "library_version": "v1"}}
+    cards = [{"id": "S1", "name": "Pat Smith", "gender": "female"}]
+    subs = [{"speaker": "S1", "start": 0, "end": 3000}]
+    mapping, _, changed = donor_cast.assign_episode_donors(tmp_path, {"S1": "female"}, library=lib,
+                                                           standins=standins, cards=cards, subs=subs)
+    assert changed and lib.get(donor_cast.parse_ref_id(mapping["S1"])).gender == "female"
+    assert standins["Pat Smith"]["gender"] == "female" and standins["Pat Smith"]["migrated_from"] == "ref:m01_keith"

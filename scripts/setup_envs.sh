@@ -27,7 +27,14 @@ if has main; then
   VIRTUAL_ENV=$PWD/subs_env uv pip install --index-strategy unsafe-best-match \
     -r requirements.txt --override overrides-onnxruntime.txt
   # ffmpeg for tempo stretching, muxing and audio conversion: the imageio-ffmpeg binary, on PATH in subs_env
-  ln -sf "$(subs_env/bin/python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" subs_env/bin/ffmpeg
+  # Brouhaha (room clarity C50 for stt/donor_qc.py): no release on PyPI and its own pins are older than
+  # pyannote.audio 4, so a fixed commit without dependencies (everything it imports is already in subs_env)
+  VIRTUAL_ENV=$PWD/subs_env uv pip install --no-deps \
+    "brouhaha @ git+https://github.com/marianne-m/brouhaha-vad.git@9132cbe62ac78f90abdbc21bcf6ec6cfe9bb4891"
+  # A link relative to subs_env/bin: subs_env itself is a link into the shared folder, and a path through the
+  # checkout it was created from would break when that worktree is deleted
+  ffmpeg_exe="$(subs_env/bin/python -c 'import imageio_ffmpeg, os; print(os.path.realpath(imageio_ffmpeg.get_ffmpeg_exe()))')"
+  ln -sfn "$(realpath --relative-to="$(cd subs_env/bin && pwd -P)" "$ffmpeg_exe")" subs_env/bin/ffmpeg
   subs_env/bin/python -c "import torch; print('CUDA:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')"
 fi
 

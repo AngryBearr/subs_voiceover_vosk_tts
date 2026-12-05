@@ -72,7 +72,8 @@ def _own_kind(sid: str, voice: str) -> str:
 
 # what speaker_voices.f5.meta.json keeps of a donor match (stt.donor_cast.pick_donor / assign_episode_donors)
 DONOR_MATCH_KEYS = ("kind", "library_version", "score", "cos", "f0_score", "age_score", "max_hero_cos",
-                    "hero_collision_fallback", "scene_conflict", "standin_key", "migrated_from")
+                    "hero_collision_fallback", "scene_conflict", "standin_key", "migrated_from", "twin", "manner",
+                    "pitch_gate_st", "components")
 
 
 _STANDINS_GUARD = threading.Lock()  # one writer of a season's standins.json at a time inside this process
@@ -160,6 +161,176 @@ def _review_is_stale(folder: Path) -> bool:
             if made < source.stat().st_mtime:
                 return True
     return False
+
+
+def _make_twin_profiler(device: str) -> Any:
+    """The voice profiler of the donor twins (``stt.voice_profile.VoiceProfiler``; tests replace it)."""
+    from stt.voice_profile import VoiceProfiler
+
+    return VoiceProfiler(device)
+
+
+def _load_twin_vocals(folder: Path, spans_s: list[tuple[float, float]] | None, device: str) -> tuple[Any, int]:
+    """The episode's vocal stem (``stt.voice_profile.load_episode_vocals``; tests replace it)."""
+    from stt.voice_profile import load_episode_vocals
+
+    return load_episode_vocals(folder, spans_s, device=device)
+
+
+def _twin_device() -> str:
+    try:
+        import torch
+
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    except ImportError:  # pragma: no cover
+        return "cpu"
+
+
+class _TwinSession:
+    """Voice profiles on the episode's vocal stem for the donor twins of one ``dub`` stage (``fallback: "donor"``).
+
+    The profiler's models load on first use, on the GPU when there is one (out of memory: once more on the CPU), and
+    ``close()`` releases them (and the Demucs separator) before ESpeech runs. The vocal stem is loaded once per
+    session: the speakers' spans first, then only the line spans it does not cover yet are separated and added
+    (``vocals``), so Demucs never runs twice over the same stretch. Any failure leaves the profiles empty: the
+    matcher then uses the speaker cards' values (speakers) or the gender's default donor (lines)."""
+
+    PAD_S = 1.0  # what ``load_episode_vocals`` separates around each span (merged closer than GAP_S)
+    GAP_S = 2.0
+
+    def __init__(self, episode: Any) -> None:
+        self.episode = episode
+        self.device = _twin_device()
+        self._profiler: Any = None
+        self.means: dict[str, Any] = {}
+        self._vocals: tuple[Any, int] | None = None
+        self._covered: list[tuple[float, float]] = []  # media seconds of the stem already separated
+        self._no_stem: FileNotFoundError | None = None
+
+    def vocals(self, spans: list[tuple[float, float]]) -> tuple[Any, int]:
+        """The episode's vocal stem with ``spans`` (media seconds) separated, reusing what this session has."""
+        import numpy as np
+
+        from stt.voice_profile import merge_spans, source_offset_s
+
+        if self._no_stem is not None:
+            raise self._no_stem
+        missing = [s for s in spans if not any(lo <= s[0] and s[1] <= hi for lo, hi in self._covered)]
+        if self._vocals is not None and not missing:
+            return self._vocals
+        try:
+            audio, rate = _load_twin_vocals(self.episode.out, missing, self.device)
+        except FileNotFoundError as error:
+            self._no_stem = error
+            raise
+        audio = np.asarray(audio, dtype=np.float32)
+        regions = merge_spans(missing, pad_s=self.PAD_S, gap_s=self.GAP_S)
+        if self._vocals is None or self._vocals[1] != rate or len(self._vocals[0]) != len(audio):
+            self._vocals, self._covered = (audio, rate), regions
+            return self._vocals
+        stem, _ = self._vocals
+        offset = source_offset_s(self.episode.out)
+        for start, end in regions:  # only the newly separated stretches are taken over
+            lo = min(max(int(round((start - offset) * rate)), 0), len(stem))
+            hi = min(max(int(round((end - offset) * rate)), 0), len(stem))
+            stem[lo:hi] = audio[lo:hi]
+        self._covered = merge_spans([*self._covered, *regions])
+        return self._vocals
+
+    @property
+    def profiler(self) -> Any:
+        if self._profiler is None:
+            self._profiler = _make_twin_profiler(self.device)
+        return self._profiler
+
+    def _run(self, what: str, fn: Any) -> Any:
+        try:
+            return fn()
+        except FileNotFoundError as error:
+            log.info("[%s] %s: no vocal profiles (%s)", self.episode.media.stem, what, error)
+        except RuntimeError as error:
+            if self.device != "cpu" and "out of memory" in str(error).lower():
+                log.warning("[%s] %s: out of video memory, profiling on the CPU", self.episode.media.stem, what)
+                self._release_models()  # the stem separated so far is kept
+                self.device = "cpu"
+                try:
+                    return fn()
+                except Exception as again:  # noqa: BLE001 - profiles are optional
+                    log.warning("[%s] %s failed on the CPU too: %s", self.episode.media.stem, what, again)
+            else:
+                log.warning("[%s] %s failed: %s", self.episode.media.stem, what, error)
+        except Exception as error:  # noqa: BLE001 - profiles are optional
+            log.warning("[%s] %s failed (%s: %s)", self.episode.media.stem, what, type(error).__name__, error)
+        return None
+
+    def speaker_profiles(self, speaker_ids: list[str], subs: list[dict[str, Any]], *,
+                         keep_embedding: bool = True) -> dict[str, Any]:
+        """``{sid: VoiceProfile}`` of the speakers from their clean spans of the vocal stem."""
+        from stt.donor_cast import _speaker_spans, clean_spans, extract_speaker_profiles
+        from stt.voice_profile import source_offset_s
+
+        by_speaker = _speaker_spans(subs)
+        spans = [span for sid in speaker_ids for span in clean_spans(str(sid), by_speaker)]
+        if not spans:
+            return {}
+
+        def work() -> dict[str, Any]:
+            vocals, rate = self.vocals(spans)
+            return extract_speaker_profiles(vocals, rate, speaker_ids, subs=subs, profiler=self.profiler,
+                                            offset_s=source_offset_s(self.episode.out))
+
+        profiles = self._run("speaker voice profiles", work) or {}
+        if not keep_embedding:  # prints of other weights than the library's: not comparable
+            for prof in profiles.values():
+                prof.embedding = None
+        return profiles
+
+    def line_profiles(self, spans: list[tuple[float, float]]) -> list[Any]:
+        """A ``VoiceProfile`` (or None) per line span (media seconds) of the vocal stem."""
+        from stt.voice_profile import cut_span, source_offset_s
+
+        def work() -> list[Any]:
+            vocals, rate = self.vocals(spans)
+            offset = source_offset_s(self.episode.out)
+            out: list[Any] = []
+            for span in spans:
+                piece = cut_span(vocals, rate, span, offset)
+                out.append(self.profiler.profile(piece, rate) if piece.size >= rate // 4 else None)
+            return out
+
+        return self._run("line voice profiles", work) or [None] * len(spans)
+
+    def episode_means(self, profiles: dict[str, Any] | list[Any]) -> dict[str, Any]:
+        """Language means over the episode's profiled speakers (kept for the line twins)."""
+        from stt.donor_cast import episode_language_means
+
+        values = list(profiles.values()) if isinstance(profiles, dict) else list(profiles)
+        means = episode_language_means(values)
+        if means:
+            self.means = means
+        return self.means
+
+    def _release_models(self) -> None:
+        """The profiler's models and the Demucs separator leave the GPU (they load again on use)."""
+        from stt import voice_profile
+
+        if self._profiler is not None:
+            close = getattr(self._profiler, "close", None)
+            if callable(close):
+                close()
+            self._profiler = None
+        release = getattr(voice_profile, "release_separator", None)
+        if callable(release):
+            release()
+        voice_profile.free_gpu_memory()
+
+    def close(self) -> None:
+        """End of the session: the models leave the GPU and the cached vocal stem is dropped."""
+        self._release_models()
+        self._vocals, self._covered = None, []
+
+
+CUE_VOICES = "cue_voices.f5.json"  # donor mode: a donor twin per line without a voice of its own
 
 
 class VoiceoverMixin:
@@ -367,12 +538,21 @@ class VoiceoverMixin:
         donors: dict[str, str] = {}
         donor_meta: dict[str, dict[str, Any]] = {}
         self._donor_generic: dict[str, str] = {}  # donor mode: the voice of a gender that sounds like no lead
-        if donor_mode:  # everybody still without a voice: a matched donor of the library (season people keep theirs)
-            unassigned = {c["id"]: str(c.get("gender")) for c in pending if c["id"] not in converted}
-            unassigned.update({sid: gender for sid, gender in bare.items() if sid not in converted})
-            donors, donor_meta = self._donor_voices(
-                unassigned, own={**mapping, **converted}, cards=cards, bank=bank, standins=standins,
-                donors_dir=donors_dir, own_reasons=own_reasons, pending_ids={c["id"] for c in pending})
+        self._cue_voices: Path | None = None  # donor mode: a donor twin per line (cue_voices.f5.json)
+        self._twin = _TwinSession(self) if donor_mode else None
+        try:
+            if donor_mode:  # everybody still without a voice: a matched donor of the library (season people keep theirs)
+                unassigned = {c["id"]: str(c.get("gender")) for c in pending if c["id"] not in converted}
+                unassigned.update({sid: gender for sid, gender in bare.items() if sid not in converted})
+                donors, donor_meta = self._donor_voices(
+                    unassigned, own={**mapping, **converted}, cards=cards, bank=bank, standins=standins,
+                    donors_dir=donors_dir, own_reasons=own_reasons, pending_ids={c["id"] for c in pending})
+                voices_now = {**mapping, **converted, **donors}
+                self._cue_voices = self._line_twins(voices_now, donor_meta, donors_dir=donors_dir)
+        finally:
+            if self._twin is not None:
+                self._twin.close()  # the profiling models leave the GPU before ESpeech
+            self._twin = None
         _write_standins(standins_path, before, standins, getattr(self, "lock", None))
         mapping.update(converted)
         for sid, voice in converted.items():
@@ -469,11 +649,18 @@ class VoiceoverMixin:
             embedder = None
         self._donor_generic = {gender: voice_id(lib.default_voice(gender, hero_embeddings=heroes).wav_path)
                                for gender in ("female", "male")}
+        self._donor_heroes = list(heroes)
         if not unassigned:
             return {}, {}
+        twin = getattr(self, "_twin", None)
+        profiles: dict[str, Any] = {}
+        if twin is not None and todo and lib.has_twin_features():
+            profiles = twin.speaker_profiles(todo, subs_rows, keep_embedding=compatible)
         refs, match, _changed = assign_episode_donors(
             self.out, unassigned, library=lib, standins=standins, cards=match_cards, subs=subs_rows, bank=bank,
-            hero_embeddings=heroes, speaker_features=features)
+            hero_embeddings=heroes, speaker_features=features, speaker_profiles=profiles,
+            target_language=self._source_lang() if profiles else None,
+            target_means=twin.episode_means(profiles) if twin is not None and profiles else None)
         voices: dict[str, str] = {}
         meta: dict[str, dict[str, Any]] = {}
         for sid, ref_spec in refs.items():
@@ -488,11 +675,84 @@ class VoiceoverMixin:
             else:
                 why = "donor_fallback"
             info = {k: v for k, v in (match.get(sid) or {}).items() if k in DONOR_MATCH_KEYS and v is not None}
+            if sid in profiles:
+                info["profile"] = "vocal_stem"
             donor_gender = lib.get(parse_ref_id(ref_spec)).gender
             meta[sid] = {"kind": "donor_twin", "source_id": ref_spec, "gender": donor_gender, "reason": why,
                          **({"match": info} if info else {}),
                          **({} if compatible else {"embedding_sha_mismatch": True})}
         return voices, meta
+
+    def _line_twins(self, voices: dict[str, str], donor_meta: dict[str, dict[str, Any]], *,
+                    donors_dir: Path | None) -> Path | None:
+        """``cue_voices.f5.json``: a donor twin for each line that would otherwise take the generic voice of its
+        gender (``fallback: "donor"``): lines heard as the other gender (``gender_by_voice``), lines of a speaker
+        without a voice, and gendered lines of an unknown-gender cluster whose donor is of the other gender. Each
+        line is profiled on the vocal stem; neighbouring lines of one speaker share a donor
+        (``stt.donor_cast.assign_line_donors``). Returns the file, or None (and no stale file) when no line has
+        one. Lines with a filled / captioned / hand-set voice are left to ``stt.dub``."""
+        from stt import dub as dub_script
+        from stt.donor_cast import LineTarget, assign_line_donors, load_library, parse_ref_id, resolve_voice_spec
+
+        path = self.out / CUE_VOICES
+        twin = getattr(self, "_twin", None)
+        if twin is None or not (self.out / "subs.ru.json").exists():
+            path.unlink(missing_ok=True)
+            return None
+        records, skip, corrected = dub_script.load_records(self.out)
+        on_screen_voice = str(self.on_screen()["voice"])
+        fill_voice = str((self.config.get("fill") or {}).get("voice", "neutral"))
+        targets: list[LineTarget] = []
+        for rec in records:
+            gender = rec.get("gender")
+            if rec["index"] in skip or gender not in ("male", "female") or not " ".join(rec.get("text") or []).strip():
+                continue
+            if not dub_script.line_twin_eligible(rec, on_screen_voice=on_screen_voice, fill_voice=fill_voice,
+                                                 corrected=corrected):
+                continue  # the same lines stt.dub would never give a line twin
+            sid = str(rec.get("speaker") or "")
+            own = voices.get(sid)
+            if rec.get("gender_by_voice"):
+                reason = "gender_by_voice"
+            elif own is None:
+                reason = "no_speaker_voice"
+            elif sid in donor_meta and donor_meta[sid].get("gender") not in (None, gender):
+                reason = "unknown_gender"  # a cluster of unknown gender: its donor is of the other gender
+            else:
+                continue
+            targets.append(LineTarget(key=dub_script.cue_key(rec), gender=str(gender), speaker=sid, reason=reason))
+        if not targets:
+            path.unlink(missing_ok=True)
+            return None
+        lib = load_library(donors_dir)
+        compatible = _embeddings_compatible(lib)
+        profiles = twin.line_profiles([(t.key[0] / 1000.0, t.key[1] / 1000.0) for t in targets])
+        for target, profile in zip(targets, profiles):
+            if profile is not None and not compatible:  # prints of other weights than the library's
+                profile.embedding = None
+            target.profile = profile
+        subs_path = self.out / "subs.en.json"
+        subs_rows: list[dict[str, Any]] = _load_json(subs_path) if subs_path.exists() else []
+        speaker_donors = {sid: str(m["source_id"]) for sid, m in donor_meta.items() if m.get("kind") == "donor_twin"}
+        refs, infos = assign_line_donors(targets, library=lib, hero_embeddings=getattr(self, "_donor_heroes", []),
+                                         speaker_donors=speaker_donors, subs=subs_rows,
+                                         target_language=self._source_lang(), target_means=twin.means or None)
+        if not refs:
+            path.unlink(missing_ok=True)
+            return None
+        by_key = {t.key: t for t in targets}
+        rows = []
+        for key, spec in sorted(refs.items()):
+            info = infos.get(key) or {}
+            rows.append({"start": key[0], "end": key[1], "voice": resolve_voice_spec(spec, donors_dir=donors_dir),
+                         "source_id": spec, "gender": lib.get(parse_ref_id(spec)).gender,
+                         "speaker": by_key[key].speaker, "reason": by_key[key].reason,
+                         "match": {k: v for k, v in info.items() if (k in DONOR_MATCH_KEYS or k in (
+                             "group_lines", "group_profiled", "is_mixed")) and v is not None}})
+        save_json(path, {"schema": "cue-voices-v1", "library_version": lib.library_version, "cues": rows})
+        log.info("[%s] F5 voices: %d of %d lines without a voice of their own got a donor twin of their own",
+                 self.media.stem, len(rows), len(targets))
+        return path
 
     def _own_voice_mapping(self, bare: dict[str, str], *,
                            reasons_out: dict[str, str] | None = None) -> dict[str, str]:
@@ -559,6 +819,9 @@ class VoiceoverMixin:
             meta = speaker_voices.with_name(f"{speaker_voices.stem}.meta.json")
             if meta.exists():
                 argv += ["--speaker-voice-meta", str(meta)]
+        cue_voices = getattr(self, "_cue_voices", None) if self.engine == "f5" else None
+        if cue_voices is not None and Path(cue_voices).is_file():  # only made with fallback: "donor"
+            argv += ["--cue-voices", str(cue_voices)]
         argv += ["--report", f"dub.report.{self.engine}.json"]
         on_screen = self.on_screen()
         argv += ["--on-screen-voice", str(on_screen["voice"]), "--neutral-gender", str(on_screen["neutral_gender"])]
@@ -586,7 +849,8 @@ class VoiceoverMixin:
     def dub_policy_key(self) -> str:
         """What the dubbing script depends on beside its inputs: the show policies
         (``stt.shows.ShowProfile.dub_key``) and, only for ESpeech with ``fallback: "donor"``, that mode with the
-        donor library's version. The other modes add nothing, so their episodes' stamps stay valid."""
+        donor library's version and the twin matcher (``twins=v2``: the line twins and the v2 voice match). The
+        other modes add nothing, so their episodes' stamps stay valid."""
         key = str(self.profile.dub_key())
         if self.engine != "f5":
             return key
@@ -599,7 +863,7 @@ class VoiceoverMixin:
             version = load_library(f5_donors_dir(f5_cfg)).library_version
         except (OSError, ValueError):  # the dub stage itself reports the missing library
             version = "missing"
-        return f"{key}|f5_fallback=donor:{version}"
+        return f"{key}|f5_fallback=donor:{version}|twins=v2"
 
     @property
     def dub_policy_stamp(self) -> Path:

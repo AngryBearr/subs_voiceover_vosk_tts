@@ -59,7 +59,7 @@ import re
 import sys
 from bisect import bisect_left
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -317,6 +317,7 @@ def plan(
     non_speech: bool = False,
     op_ed: Sequence[tuple[float, float]] = (),
     speaker_voice_meta: dict[str, dict[str, Any]] | None = None,
+    cue_voices: Mapping[tuple[int, int], Mapping[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return (voiced lines, skipped lines with reasons).
 
@@ -335,6 +336,12 @@ def plan(
     their times (`start`, `end`), so nothing after them moves.
     `speaker_voice_meta` (``speaker_voices.<engine>.meta.json``): per speaker, where their voice came from; it only
     fills each voiced line's `voice_assignment` (kind, source_id, reason) and never changes the voice.
+    `cue_voices` (``load_cue_voices``; ``fallback: "donor"`` only): per line, keyed by its ``(start_ms, end_ms)``, a
+    donor twin of its own (``stt.donor_cast.assign_line_donors``): a line that would take the generic voice of its
+    gender (heard as the other gender, a speaker without a voice of that gender) takes it instead when the donor
+    is of the line's gender. Lines with a filled / captioned neutral voice or a gender changed by hand keep theirs.
+    Such a line's `voice_assignment` is ``{"kind": "donor_twin", "source_id": "ref:<donor>", "reason": <why the
+    line had no voice>, "scope": "line"}``. Without `cue_voices` nothing changes.
     """
     from stt.show_events import in_intervals, is_non_speech
 
@@ -411,11 +418,75 @@ def plan(
         assignment = voice_assignment(rec, voice, own_voice, gender, on_screen_voice=on_screen_voice,
                                       fill_voice=fill_voice, corrected=corrected,
                                       speaker_voice_meta=speaker_voice_meta)
+        cue = _cue_voice(rec, own_voice, gender, cue_voices, on_screen_voice=on_screen_voice,
+                         fill_voice=fill_voice, corrected=corrected)
+        if cue is not None:
+            voice = cue["voice"]
+            assignment = {"kind": "donor_twin", "source_id": str(cue.get("source_id") or donor_source_id(voice)),
+                          "reason": assignment["reason"], "scope": "line"}
         voiced.append({**rec, "voice": voice, "voice_assignment": assignment})
     for i, rec in enumerate(voiced, start=1):  # contiguous numbering for downstream tools
         rec["source_index"] = rec["index"]
         rec["index"] = i
     return voiced, skipped
+
+
+def cue_key(rec: Mapping[str, Any]) -> tuple[int, int]:
+    """The ``(start_ms, end_ms)`` key of a line (rounded to whole milliseconds)."""
+    return int(round(float(rec["start"]))), int(round(float(rec["end"])))
+
+
+def line_twin_eligible(rec: Mapping[str, Any], *, on_screen_voice: str, fill_voice: str,
+                       corrected: Collection[int]) -> bool:
+    """Whether a line may take a donor twin of its own (``stt.episode_vo`` profiles exactly these lines): not a
+    gender changed by hand (it takes that gender's voice), not a line ``plan`` gives the neutral voice (a fill with
+    ``fill_voice="neutral"``, a caption with ``on_screen_voice="neutral"``) and not a caption shown as text, unless a
+    person corrected the line's speaker or gender (``corrected``). A fill or caption with the speaker's own voice
+    (``"speaker"`` / ``"hero"``) is spoken like any line and may take one."""
+    if rec.get("gender_changed"):
+        return False
+    if rec["index"] in corrected:
+        return True
+    if rec.get("fill") and fill_voice == "neutral":
+        return False
+    return not (rec.get("on_screen") and on_screen_voice in ("neutral", "text"))
+
+
+def _cue_voice(rec: Mapping[str, Any], own_voice: int | str | None, gender: str,
+               cue_voices: Mapping[tuple[int, int], Mapping[str, Any]] | None, *, on_screen_voice: str,
+               fill_voice: str, corrected: set[int] | frozenset[int]) -> Mapping[str, Any] | None:
+    """The line's own donor twin from ``cue_voices`` when the line would take its gender's generic voice."""
+    if not cue_voices or own_voice is not None or gender not in ("male", "female"):
+        return None
+    if not line_twin_eligible(rec, on_screen_voice=on_screen_voice, fill_voice=fill_voice, corrected=corrected):
+        return None
+    try:
+        cue = cue_voices.get(cue_key(rec))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not isinstance(cue, Mapping) or not cue.get("voice") or cue.get("gender") != gender:
+        return None
+    return cue
+
+
+def load_cue_voices(path: Path | None) -> dict[tuple[int, int], dict[str, Any]] | None:
+    """``cue_voices.<engine>.json`` (``{"cues": [{"start", "end", "voice", "gender", "source_id", ...}]}``) as
+    ``{(start_ms, end_ms): cue}``; None for no file, an unreadable one or one without cues (logged)."""
+    if path is None or not Path(path).is_file():
+        return None
+    try:
+        data = load_json(Path(path))
+        rows = data.get("cues") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError("no cue list")
+        out: dict[tuple[int, int], dict[str, Any]] = {}
+        for row in rows:
+            if isinstance(row, dict) and row.get("voice") and row.get("gender") in ("male", "female"):
+                out[cue_key(row)] = dict(row)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        log.warning("cue voices %s not used: %s", path, error)
+        return None
+    return out or None
 
 
 def voice_assignment(rec: dict[str, Any], voice: int | str, own_voice: int | str | None, gender: str, *,
@@ -478,8 +549,7 @@ def donor_gender(voice: int | str, meta: Mapping[str, Any] | None = None, *,
             return load_library(donors_dir).get(parse_ref_id(text)).gender
         path = voice_path(voice)
         if _is_donor_library(str(path.parent)):
-            resolved = path.resolve()
-            donor = next((d for d in load_library(path.parent).donors if d.wav_path == resolved), None)
+            donor = load_library(path.parent).find_by_wav(path)  # a manner clip is the donor too
             if donor is not None:
                 return donor.gender
     except (OSError, ValueError, KeyError):  # a broken manifest: leave the decision to the caller
@@ -498,10 +568,9 @@ def donor_source_id(voice: int | str) -> str:
         try:
             from stt.donor_cast import load_library
 
-            resolved = path.resolve()
-            donor = next((d for d in load_library(path.parent).donors if d.wav_path == resolved), None)
-            if donor is not None:
-                return f"ref:{donor.id}"
+            spec = load_library(path.parent).spec_of_wav(path)  # ref:<id>, or ref:<id>@<manner> for a manner clip
+            if spec is not None:
+                return spec
         except (OSError, ValueError, KeyError):  # a broken manifest: the clip's name still says who it is
             pass
     return f"ref:{voice_stem(voice)}"
@@ -605,6 +674,25 @@ def parse_intervals(spec: str) -> list[tuple[float, float]]:
     return out
 
 
+def load_records(folder: Path, input_name: str = "subs.ru.json") -> tuple[list[dict[str, Any]], set[int], set[int]]:
+    """The translated lines of ``folder`` with ``corrections.json`` applied: ``(records, skipped line numbers,
+    line numbers a person gave a speaker or gender)``, as the dubbing script sees them."""
+    records = load_json(Path(folder) / input_name)
+    skip: set[int] = set()
+    corrected: set[int] = set()
+    if (Path(folder) / "corrections.json").exists():
+        from stt.review import apply_corrections, resolve_corrections
+
+        corrections = load_json(Path(folder) / "corrections.json")
+        # the lines a person gave a speaker or gender, by their current number (a "t:<start>-<end>" key or a fix
+        # whose "_anchor" moved to another line included); found before the fixes retime anything
+        corrected = {int(r["index"]) for _, fix, r in resolve_corrections(records, corrections)
+                     if r is not None and ("speaker" in fix or "gender" in fix)}
+        records, skip = apply_corrections(records, corrections, load_json(Path(folder) / "speakers.json"))
+        log.info("corrections.json: %d lines corrected", len(corrections))
+    return records, skip, corrected
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Prepare the dubbing script (voiced lines and voices)")
     parser.add_argument("folder", help="Output folder of stt.translate")
@@ -637,6 +725,9 @@ def main(argv: list[str] | None = None) -> None:
                         help="Do not voice sound descriptions ([laughter], (applause), ♪ ... ♪): the original sound stays")
     parser.add_argument("--op-ed", default="",
                         help="Opening / ending intervals in seconds on the video, 'start-end,start-end': not voiced")
+    parser.add_argument("--cue-voices", default=None,
+                        help="JSON {\"cues\": [{start, end, voice, gender, source_id}]}: a donor twin per line for "
+                             "lines that would take the generic voice of their gender (ESpeech fallback='donor')")
     parser.add_argument("--subtitle-check", action=argparse.BooleanOptionalAction, default=True,
                         help="Tell the lines under a burned-in caption by the official subtitles (subs.source.en.srt, "
                              "which leave captions out): a line they have is voiced, a line they lack is the caption's")
@@ -644,19 +735,7 @@ def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
 
     folder = Path(args.folder)
-    records = load_json(folder / args.input)
-    skip: set[int] = set()
-    corrected: set[int] = set()
-    if (folder / "corrections.json").exists():
-        from stt.review import apply_corrections, resolve_corrections
-
-        corrections = load_json(folder / "corrections.json")
-        # the lines a person gave a speaker or gender, by their current number (a "t:<start>-<end>" key or a fix
-        # whose "_anchor" moved to another line included); found before the fixes retime anything
-        corrected = {int(r["index"]) for _, fix, r in resolve_corrections(records, corrections)
-                     if r is not None and ("speaker" in fix or "gender" in fix)}
-        records, skip = apply_corrections(records, corrections, load_json(folder / "speakers.json"))
-        log.info("corrections.json: %d lines corrected", len(corrections))
+    records, skip, corrected = load_records(folder, args.input)
     if args.single_voice is not None:
         voices = {"female": args.single_voice, "male": args.single_voice, "unknown": args.single_voice}
     else:
@@ -679,7 +758,8 @@ def main(argv: list[str] | None = None) -> None:
                            on_screen_voice=args.on_screen_voice, neutral_gender=args.neutral_gender,
                            corrected=corrected, caption_texts=captions, fill_voice=args.fill_voice,
                            subtitle_share=shares, non_speech=args.preserve_non_speech, op_ed=op_ed,
-                           speaker_voice_meta=speaker_voice_meta)
+                           speaker_voice_meta=speaker_voice_meta,
+                           cue_voices=load_cue_voices(Path(args.cue_voices)) if args.cue_voices else None)
     save_json(folder / args.output, voiced)
     assignments = Counter(str((r.get("voice_assignment") or {}).get("kind")) for r in voiced)
     report = {"voices": voices, "interjections": args.interjections,
@@ -691,6 +771,8 @@ def main(argv: list[str] | None = None) -> None:
               **({"op_ed": [list(i) for i in op_ed]} if op_ed else {}),
               "voice_assignments": dict(sorted(assignments.items())),
               "teratts_lines": sum(1 for r in voiced if str(r.get("voice")).startswith("teratts:")),
+              **({"line_twins": sum(1 for r in voiced if (r.get("voice_assignment") or {}).get("scope") == "line")}
+                 if args.cue_voices else {}),
               "skipped": skipped}
     engine_name = engine_of(args.output, args.report)
     if engine_name is not None:  # readers of the legacy dub.report.json can tell whose voices it holds

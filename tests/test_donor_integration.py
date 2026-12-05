@@ -61,6 +61,64 @@ def _no_local_weights(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(donor_cast, "active_embedding_sha256", lambda *args, **kwargs: "")
 
 
+class _TwinFakes:
+    """Stand-ins for the vocal stem and the voice profiler of the donor twins (``stt.episode_vo``): no Demucs, no
+    WavLM. ``tones`` are (start s, end s, Hz) pieces of the fake stem; without any the stem is missing, as on an
+    episode never separated (the profiles stay empty)."""
+
+    def __init__(self) -> None:
+        self.tones: list[tuple[float, float, float]] = []
+        self.loads: list[list[tuple[float, float]] | None] = []
+        self.made: list[str] = []
+        self.closed = 0
+
+    def load(self, folder: Path, spans: list[tuple[float, float]] | None, device: str) -> tuple[np.ndarray, int]:
+        self.loads.append(spans)
+        if not self.tones:
+            raise FileNotFoundError("no vocal stem")
+        rate = 16_000
+        audio = np.zeros(int(max(end for _, end, _ in self.tones) * rate) + rate, dtype=np.float32)
+        for start, end, hz in self.tones:
+            t = np.arange(int(start * rate), int(end * rate))
+            audio[t] = 0.3 * np.sin(2 * np.pi * hz * t / rate)
+        return audio, rate
+
+    def profiler(self, device: str) -> Any:
+        from stt.voice_profile import VoiceProfile, aggregate_profiles, cut_span
+
+        fakes = self
+        fakes.made.append(device)
+
+        class Profiler:
+            def profile(self, audio: np.ndarray, rate: int) -> VoiceProfile:
+                spectrum = np.abs(np.fft.rfft(audio))
+                hz = float(np.argmax(spectrum) * rate / audio.size) if spectrum.max(initial=0.0) > 1.0 else None
+                return VoiceProfile(duration_s=audio.size / rate, voiced_s=audio.size / rate if hz else 0.0,
+                                    f0_median_hz=hz, f0_p10_hz=hz and hz * 0.95, f0_p90_hz=hz and hz * 1.05,
+                                    arousal=0.3)
+
+            def profile_spans(self, audio: np.ndarray, spans: list[tuple[float, float]], *, sample_rate: int,
+                              offset_s: float = 0.0) -> Any:
+                return aggregate_profiles([self.profile(cut_span(audio, sample_rate, s, offset_s), sample_rate)
+                                           for s in spans])
+
+            def close(self) -> None:
+                fakes.closed += 1
+
+        return Profiler()
+
+
+@pytest.fixture(autouse=True)
+def twin_fakes(monkeypatch: pytest.MonkeyPatch) -> _TwinFakes:
+    from stt import episode_vo
+
+    fakes = _TwinFakes()
+    monkeypatch.setattr(episode_vo, "_make_twin_profiler", fakes.profiler)
+    monkeypatch.setattr(episode_vo, "_load_twin_vocals", fakes.load)
+    monkeypatch.setattr(episode_vo, "_twin_device", lambda: "cpu")
+    return fakes
+
+
 @pytest.fixture()
 def donors(tmp_path: Path) -> Path:
     return make_library(tmp_path / "lib" / "espeech_donors")
@@ -880,7 +938,7 @@ def test_dub_gets_default_voices_that_sound_like_no_lead(tmp_path: Path, donors:
     # gender_by_voice, fills and corrections avoid the lead
     assert (generic["female"], generic["male"]) == (kimmi, low) and keith not in generic.values()
     assert episode._donor_generic == {"female": kimmi, "male": low}
-    assert episode.dub_policy_stamp.read_text(encoding="utf-8") == "k|f5_fallback=donor:v1\n"
+    assert episode.dub_policy_stamp.read_text(encoding="utf-8") == "k|f5_fallback=donor:v1|twins=v2\n"
 
     # a voice the settings name is the person's choice: kept
     episode.config["voiceover"]["engines"]["f5"]["voices"] = {"female": "auto", "male": "ref:m01_keith"}
@@ -905,17 +963,18 @@ def test_dub_is_made_again_for_the_donor_mode_and_a_new_library(tmp_path: Path, 
         assert not episode.dub_policy_changed()
 
     f5.update(fallback="donor", donors_dir=str(donors))
-    assert episode.dub_policy_key() == "subs_first|f5_fallback=donor:v1"
+    assert episode.dub_policy_key() == "subs_first|f5_fallback=donor:v1|twins=v2"
     assert episode.dub_policy_changed()  # teratts -> donor
     episode.dub_policy_stamp.write_text(episode.dub_policy_key() + "\n", encoding="utf-8")
     assert not episode.dub_policy_changed()
     make_library(donors, version="v2")  # the library was rebuilt
-    assert episode.dub_policy_changed() and episode.dub_policy_key().endswith("donor:v2")
+    assert episode.dub_policy_changed() and episode.dub_policy_key().endswith("donor:v2|twins=v2")
     episode.dub_policy_stamp.write_text(episode.dub_policy_key() + "\n", encoding="utf-8")
     f5["fallback"] = "teratts"
     assert episode.dub_policy_changed()  # and back
     f5.update(fallback="donor", donors_dir=str(tmp_path / "missing"))
-    assert episode.dub_policy_key() == "subs_first|f5_fallback=donor:missing"  # the dub stage reports the library
+    # the dub stage reports the library
+    assert episode.dub_policy_key() == "subs_first|f5_fallback=donor:missing|twins=v2"
 
     episode.engine = "vosk"  # the other engines never look at the ESpeech fallback
     assert episode.dub_policy_key() == "subs_first"
@@ -1212,3 +1271,288 @@ def test_unknown_gender_cluster_female_cue_does_not_get_male_donor(tmp_path: Pat
     m_voice, m_label = line_preview.resolve_voice(folder, "f5", 99, "S05", "male")
     assert f_voice == default_female and "женский" in f_label
     assert m_voice == male_donor and m_label == "свой голос говорящего"
+
+
+# ---------------------------------------------------------------------------------------------- line twins (v2)
+
+
+def _plan_records() -> list[dict[str, Any]]:
+    base = {"text": ["Привет, как дела?"], "text_en": ["Hello, how are you doing?"]}
+    return [
+        {**base, "index": 1, "start": 1000, "end": 3000, "speaker": "S1", "gender": "male", "gender_by_voice": True},
+        {**base, "index": 2, "start": 4000, "end": 6000, "speaker": "S1", "gender": "female"},  # her own voice
+        {**base, "index": 3, "start": 7000, "end": 9000, "speaker": "S1", "gender": "male", "gender_by_voice": True,
+         "fill": True},  # a fill line keeps the neutral voice
+        {**base, "index": 4, "start": 10_000, "end": 12_000, "speaker": "S1", "gender": "male",
+         "gender_changed": True},  # set by a person: their generic voice
+        {**base, "index": 5, "start": 13_000, "end": 15_000, "speaker": "S9", "gender": "female"},  # no voice
+        {**base, "index": 6, "start": 16_000, "end": 18_000, "speaker": "S9", "gender": "male"},  # cue of the wrong gender
+        {**base, "index": 7, "start": 19_000, "end": 21_000, "speaker": "S9", "gender": "male", "on_screen": True},
+    ]
+
+
+def test_plan_gives_lines_their_own_donor_twin(donors: Path) -> None:
+    keith, kimmi = _donor_voice(donors, "m01_keith"), _donor_voice(donors, "f01_kimmi")
+    high, alto = _donor_voice(donors, "m03_high"), _donor_voice(donors, "f02_alto")
+    voices = {"male": keith, "female": kimmi, "unknown": keith}
+    amy = "/clips/Amy.wav#abc"
+    cues = {(start, end): {"voice": voice, "gender": gender, "source_id": spec}
+            for start, end, voice, gender, spec in (
+                (1000, 3000, high, "male", "ref:m03_high"), (4000, 6000, high, "male", "ref:m03_high"),
+                (7000, 9000, high, "male", "ref:m03_high"), (10_000, 12_000, high, "male", "ref:m03_high"),
+                (13_000, 15_000, alto, "female", "ref:f02_alto"), (16_000, 18_000, alto, "female", "ref:f02_alto"),
+                (19_000, 21_000, high, "male", "ref:m03_high"))}
+    kwargs: dict[str, Any] = {"interjections": "keep", "speaker_voices": {"S1": amy}, "on_screen_voice": "neutral"}
+    before, _ = dub.plan(_plan_records(), voices, **kwargs)
+    voiced, _ = dub.plan(_plan_records(), voices, cue_voices=cues, **kwargs)
+    by_line = {r["source_index"]: r for r in voiced}
+    assert by_line[1]["voice"] == high and by_line[1]["voice_assignment"] == {
+        "kind": "donor_twin", "source_id": "ref:m03_high", "reason": "gender_by_voice", "scope": "line"}
+    assert by_line[5]["voice"] == alto and by_line[5]["voice_assignment"]["scope"] == "line"
+    assert by_line[5]["voice_assignment"]["reason"] == "no_speaker_voice"
+    for unchanged in (2, 3, 4, 6, 7):  # own voice, fill, set by hand, cue of the other gender, neutral caption
+        assert by_line[unchanged] == {r["source_index"]: r for r in before}[unchanged]
+    assert by_line[2]["voice"] == amy and by_line[3]["voice"] == keith and by_line[6]["voice"] == keith
+    assert dub.plan(_plan_records(), voices, cue_voices={}, **kwargs)[0] == before  # no cues: nothing changes
+
+
+def test_load_cue_voices(tmp_path: Path) -> None:
+    path = tmp_path / "cue_voices.f5.json"
+    assert dub.load_cue_voices(path) is None and dub.load_cue_voices(None) is None
+    path.write_text(json.dumps({"cues": [{"start": 1000.4, "end": 2000, "voice": "a.wav#1", "gender": "male"},
+                                         {"start": 3000, "end": 4000, "voice": "b.wav#2", "gender": "unknown"},
+                                         {"start": 5000, "end": 6000, "gender": "female"}]}), encoding="utf-8")
+    assert dub.load_cue_voices(path) == {(1000, 2000): {"start": 1000.4, "end": 2000, "voice": "a.wav#1",
+                                                        "gender": "male"}}
+    path.write_text("{broken", encoding="utf-8")
+    assert dub.load_cue_voices(path) is None
+
+
+def _twin_records(episode: Any) -> None:
+    base = {"text": ["Привет, как дела?"], "text_en": ["Hello, how are you doing?"]}
+    records = [{**base, "index": i, "start": i * 5000, "end": i * 5000 + 2000, "speaker": c["id"],
+                "gender": c["gender"]} for i, c in enumerate(CARDS, start=1)]
+    records += [
+        {**base, "index": 7, "start": 300_000, "end": 302_000, "speaker": "S1", "gender": "male",
+         "gender_by_voice": True},  # Amy's cluster, a high man's voice
+        {**base, "index": 8, "start": 304_000, "end": 306_000, "speaker": "S1", "gender": "male",
+         "gender_by_voice": True},  # the same man a moment later: the same donor
+        {**base, "index": 9, "start": 500_000, "end": 502_000, "speaker": "S9", "gender": "female"},  # nobody's
+        {**base, "index": 10, "start": 600_000, "end": 602_000, "speaker": "S1", "gender": "male",
+         "gender_by_voice": True, "fill": True},  # a fill: the neutral voice, never profiled
+    ]
+    (episode.out / "subs.ru.json").write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+
+
+def _own_voices(sample: Path) -> Any:
+    def voices_of(folder: Path, speakers: list[str], config: dict[str, Any], reasons: dict[str, str] | None = None,
+                  **_: Any) -> dict[str, Path]:
+        assert reasons is not None
+        reasons["S4"] = "no clean prompt"
+        return {"S3": sample}
+
+    return mock.patch("stt.own_voice.build_voices", side_effect=voices_of)
+
+
+def test_donor_mode_gives_lines_without_a_voice_their_own_twin(tmp_path: Path, donors: Path,
+                                                               twin_fakes: _TwinFakes) -> None:
+    episode, _, sample = _season(tmp_path, {"fallback": "donor", "donors_dir": str(donors)})
+    _dub_ready(episode)
+    _twin_records(episode)
+    twin_fakes.tones = [(300.0, 302.0, 150.0), (304.0, 306.0, 148.0), (500.0, 502.0, 250.0), (600.0, 602.0, 90.0)]
+    with _own_voices(sample):
+        episode.dub()
+    cues = json.loads((episode.out / "cue_voices.f5.json").read_text(encoding="utf-8"))
+    assert cues["schema"] == "cue-voices-v1" and cues["library_version"] == "v1"
+    by_start = {c["start"]: c for c in cues["cues"]}
+    assert set(by_start) == {300_000, 304_000, 500_000}  # the fill line is not a target
+    assert by_start[300_000]["source_id"] == by_start[304_000]["source_id"] == "ref:m03_high"
+    assert by_start[300_000]["reason"] == "gender_by_voice" and by_start[300_000]["speaker"] == "S1"
+    assert by_start[300_000]["match"]["kind"] == "line_twin" and by_start[300_000]["match"]["group_lines"] == 2
+    assert by_start[500_000]["source_id"] == "ref:f03_high" and by_start[500_000]["reason"] == "no_speaker_voice"
+    assert twin_fakes.loads == [[(300.0, 302.0), (304.0, 306.0), (500.0, 502.0)]]
+    assert twin_fakes.made == ["cpu"] and twin_fakes.closed == 1  # the models left before ESpeech
+
+    script = {r["source_index"]: r for r in json.loads((episode.out / "dub.ru.f5.json").read_text(encoding="utf-8"))}
+    assert script[7]["voice"] == script[8]["voice"] == _donor_voice(donors, "m03_high")
+    assert script[7]["voice_assignment"] == {"kind": "donor_twin", "source_id": "ref:m03_high",
+                                             "reason": "gender_by_voice", "scope": "line"}
+    assert script[9]["voice"] == _donor_voice(donors, "f03_high")
+    assert script[10]["voice_assignment"]["kind"] == "neutral" and "scope" not in script[10]["voice_assignment"]
+    assert not any(str(r["voice"]).startswith("teratts:") for r in script.values())
+    report = json.loads((episode.out / "dub.report.f5.json").read_text(encoding="utf-8"))
+    assert report["line_twins"] == 3
+
+
+def test_donor_mode_without_a_vocal_stem_keeps_the_generic_voices(tmp_path: Path, donors: Path,
+                                                                  twin_fakes: _TwinFakes) -> None:
+    episode, _, sample = _season(tmp_path, {"fallback": "donor", "donors_dir": str(donors)})
+    _dub_ready(episode)
+    _twin_records(episode)
+    (episode.out / "cue_voices.f5.json").write_text('{"cues": []}', encoding="utf-8")  # stale from a rerun
+    with _own_voices(sample), mock.patch("stt.dub.main", wraps=dub.main) as main:
+        episode.dub()
+    assert not (episode.out / "cue_voices.f5.json").exists() and "--cue-voices" not in main.call_args.args[0]
+    script = {r["source_index"]: r for r in json.loads((episode.out / "dub.ru.f5.json").read_text(encoding="utf-8"))}
+    assert script[7]["voice"] == _donor_voice(donors, "m01_keith") and "scope" not in script[7]["voice_assignment"]
+    assert twin_fakes.made == []  # no stem: no model is even loaded
+
+
+def test_teratts_mode_never_profiles_lines(tmp_path: Path, twin_fakes: _TwinFakes) -> None:
+    episode, _, sample = _season(tmp_path, {"fallback": "teratts"})
+    _dub_ready(episode)
+    _twin_records(episode)
+    twin_fakes.tones = [(300.0, 302.0, 150.0)]
+    refs = {"male": str(_clip(tmp_path / "m.wav")), "female": str(_clip(tmp_path / "f.wav"))}
+    with _own_voices(sample), mock.patch("stt.dub.main") as main, \
+            mock.patch("voiceover.engine_f5.fallback_references", return_value=refs):  # no real Vosk
+        episode.dub()
+    argv = main.call_args.args[0]
+    assert "--cue-voices" not in argv and not (episode.out / "cue_voices.f5.json").exists()
+    assert twin_fakes.made == [] and twin_fakes.loads == []
+
+
+# ---------------------------------------------------------------------------------------------------- fix pack B
+
+
+def _profiler_with_prints(twin_fakes: _TwinFakes) -> Any:
+    """The fake twin profiler, its profiles carrying a voice print (as the real one does)."""
+
+    def make(device: str) -> Any:
+        inner = twin_fakes.profiler(device)
+
+        class Printing:
+            def profile(self, audio: np.ndarray, rate: int) -> Any:
+                prof = inner.profile(audio, rate)
+                prof.embedding = _vec(2)
+                return prof
+
+            def profile_spans(self, *args: Any, **kwargs: Any) -> Any:
+                return inner.profile_spans(*args, **kwargs)
+
+            def close(self) -> None:
+                inner.close()
+
+        return Printing()
+
+    return make
+
+
+@pytest.mark.parametrize("active_sha, kept", [("other-weights", False), ("abc", True)])
+def test_line_twins_drop_prints_of_other_weights(tmp_path: Path, donors: Path, twin_fakes: _TwinFakes,
+                                                 monkeypatch: pytest.MonkeyPatch, active_sha: str,
+                                                 kept: bool) -> None:
+    from stt import episode_vo
+
+    monkeypatch.setattr(donor_cast, "active_embedding_sha256", lambda *args, **kwargs: active_sha)
+    monkeypatch.setattr(episode_vo, "_make_twin_profiler", _profiler_with_prints(twin_fakes))
+    episode, _, sample = _season(tmp_path, {"fallback": "donor", "donors_dir": str(donors)})
+    _dub_ready(episode)
+    _twin_records(episode)
+    twin_fakes.tones = [(300.0, 302.0, 150.0), (304.0, 306.0, 148.0), (500.0, 502.0, 250.0)]
+    seen: list[Any] = []
+    real = donor_cast.assign_line_donors
+
+    def spy(lines: Any, **kwargs: Any) -> Any:
+        seen.extend(lines)
+        return real(lines, **kwargs)
+
+    with _own_voices(sample), mock.patch("stt.donor_cast.assign_line_donors", side_effect=spy), \
+            mock.patch("stt.refine_speakers.make_embedder", side_effect=AssertionError("no model in this test")):
+        episode._speaker_voices()
+    profiled = [t.profile for t in seen if t.profile is not None]
+    assert profiled and all((p.embedding is not None) is kept for p in profiled)
+
+
+def test_twin_session_separates_each_stretch_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                  twin_fakes: _TwinFakes) -> None:
+    import types
+
+    from stt import episode_vo, voice_profile
+
+    tones = [(0.0, 4.0, 150.0), (10.0, 12.0, 200.0), (100.0, 102.0, 120.0)]
+    loads: list[list[tuple[float, float]]] = []
+
+    def separate(folder: Path, spans: list[tuple[float, float]], device: str) -> tuple[np.ndarray, int]:
+        """Like load_episode_vocals: only the requested spans (padded by 1 s) hold the voices."""
+        loads.append(list(spans))
+        rate = 16_000
+        audio = np.zeros(110 * rate, dtype=np.float32)
+        for lo, hi in voice_profile.merge_spans(spans, pad_s=1.0, gap_s=2.0):
+            for start, end, hz in tones:
+                a, b = max(start, lo), min(end, hi)
+                if b > a:
+                    t = np.arange(int(a * rate), int(b * rate))
+                    audio[t] = 0.3 * np.sin(2 * np.pi * hz * t / rate)
+        return audio, rate
+
+    released: list[int] = []
+    monkeypatch.setattr(episode_vo, "_load_twin_vocals", separate)
+    monkeypatch.setattr(voice_profile, "release_separator", lambda: released.append(1))
+    episode = types.SimpleNamespace(out=tmp_path, media=types.SimpleNamespace(stem="E01"))
+    session = episode_vo._TwinSession(episode)
+    subs = [{"speaker": "S1", "start": 0, "end": 4000}, {"speaker": "S2", "start": 10_000, "end": 12_000}]
+    profiles = session.speaker_profiles(["S1", "S2"], subs)
+    assert profiles["S1"].f0_median_hz == pytest.approx(150.0, abs=2) and set(profiles) == {"S1", "S2"}
+    lines = session.line_profiles([(10.5, 11.5), (100.0, 102.0)])
+    assert loads == [[(0.0, 4.0), (10.0, 12.0)], [(100.0, 102.0)]]  # (10.5, 11.5) was separated already
+    assert lines[0].f0_median_hz == pytest.approx(200.0, abs=2)  # kept from the first separation
+    assert lines[1].f0_median_hz == pytest.approx(120.0, abs=2)  # merged in from the second
+    assert session.line_profiles([(100.5, 101.5)])[0].f0_median_hz == pytest.approx(120.0, abs=2)
+    assert len(loads) == 2  # nothing new to separate
+    session.close()
+    assert released and twin_fakes.closed == 1 and session._vocals is None
+
+
+def test_twin_session_tries_a_missing_stem_once(tmp_path: Path, twin_fakes: _TwinFakes) -> None:
+    import types
+
+    from stt import episode_vo
+
+    session = episode_vo._TwinSession(types.SimpleNamespace(out=tmp_path, media=types.SimpleNamespace(stem="E")))
+    assert session.speaker_profiles(["S1"], [{"speaker": "S1", "start": 0, "end": 3000}]) == {}
+    assert session.line_profiles([(0.0, 2.0)]) == [None]
+    assert len(twin_fakes.loads) == 1
+
+
+@pytest.mark.parametrize("rec, fill_voice, on_screen_voice, corrected, eligible", [
+    ({"index": 1}, "neutral", "text", set(), True),
+    ({"index": 1, "fill": True}, "neutral", "text", set(), False),
+    ({"index": 1, "fill": True}, "speaker", "text", set(), True),  # a fill spoken in the speaker's voice
+    ({"index": 1, "fill": True}, "neutral", "text", {1}, True),  # a person fixed its speaker
+    ({"index": 1, "on_screen": True}, "neutral", "neutral", set(), False),
+    ({"index": 1, "on_screen": True}, "neutral", "hero", set(), True),
+    ({"index": 1, "on_screen": True}, "neutral", "neutral", {1}, True),
+    ({"index": 1, "gender_changed": True}, "neutral", "text", {1}, False),
+])
+def test_line_twin_eligibility(rec: dict[str, Any], fill_voice: str, on_screen_voice: str, corrected: set[int],
+                               eligible: bool) -> None:
+    assert dub.line_twin_eligible(rec, on_screen_voice=on_screen_voice, fill_voice=fill_voice,
+                                  corrected=corrected) is eligible
+
+
+def test_spoken_fills_get_a_line_twin_too(tmp_path: Path, donors: Path, twin_fakes: _TwinFakes) -> None:
+    episode, _, sample = _season(tmp_path, {"fallback": "donor", "donors_dir": str(donors)})
+    _dub_ready(episode)
+    episode.config["fill"] = {"voice": "speaker"}  # the fill lines are spoken by the speaker's voice
+    _twin_records(episode)
+    twin_fakes.tones = [(300.0, 302.0, 150.0), (304.0, 306.0, 148.0), (500.0, 502.0, 250.0), (600.0, 602.0, 90.0)]
+    with _own_voices(sample):
+        episode.dub()
+    cues = json.loads((episode.out / "cue_voices.f5.json").read_text(encoding="utf-8"))
+    assert {c["start"] for c in cues["cues"]} == {300_000, 304_000, 500_000, 600_000}
+    script = {r["source_index"]: r for r in json.loads((episode.out / "dub.ru.f5.json").read_text(encoding="utf-8"))}
+    assert script[10]["voice_assignment"]["scope"] == "line" and script[10]["voice"] == _donor_voice(donors, "m02_low")
+
+
+def test_native_shouts_recognize_a_manner_clip(donors: Path) -> None:
+    _clip(donors / "m01_keith.energetic.wav", 130.0)
+    data = json.loads((donors / donor_cast.MANIFEST_NAME).read_text(encoding="utf-8"))
+    data["donors"][0]["manner_clips"] = {"energetic": {"wav": "m01_keith.energetic.wav", "arousal": 0.8},
+                                         "calm": {"wav": "m01_keith.wav", "arousal": 0.3}}
+    (donors / donor_cast.MANIFEST_NAME).write_text(json.dumps(data), encoding="utf-8")
+    lib = donor_cast.DonorLibrary.load(donors)
+    energetic = voice_id(donors / "m01_keith.energetic.wav")
+    assert crowd._native_donor(energetic, lib, "male").id == "m01_keith"
+    assert crowd._native_donor(energetic, lib, "female") is None
+    assert crowd._native_donor(_donor_voice(donors, "m02_low"), lib).id == "m02_low"
