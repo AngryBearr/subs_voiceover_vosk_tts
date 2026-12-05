@@ -61,6 +61,10 @@ def test_agglomerate_keeps_at_most_five_pure_voices_and_moves_extra_to_outliers(
     # Death Note E01 S05: two student lines and two harasser lines
     small = np.stack([_v(1.0, 0.2), _v(0.1, 1.0), _v(1.0, 0.1), _v(0.2, 1.0)])
     assert agglomerate(small, np.array([1.5, 1.2, 1.4, 1.1]))[0] == [[0, 2], [1, 3]]
+    # Noise-attractor guard: identical noisy prints of confident opposite genders must never merge
+    noisy = np.stack([_e(0, 0.01, i) for i in range(4)])
+    split_g, split_out = agglomerate(noisy, np.full(4, 2.0), p_female=[0.97, 0.03, 0.95, 0.04])
+    assert split_g == [[0, 2], [1, 3]] and not split_out
 
 
 # ------------------------------------------------------------------------------------------------- step 3: phone band

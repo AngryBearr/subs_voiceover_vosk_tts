@@ -168,13 +168,22 @@ class CueSample:
 # step 2: bounded agglomerative clustering
 
 
+def _has_gender_conflict(probs: Sequence[float | None], conflict_p: float = CONFLICT_P) -> bool:
+    """Whether ``probs`` hold both confident female (>= conflict_p) and confident male (<= 1 - conflict_p) lines."""
+    clean = [float(p) for p in probs if p is not None and np.isfinite(p)]
+    return any(p >= conflict_p for p in clean) and any(p <= 1.0 - conflict_p for p in clean)
+
+
 def agglomerate(vectors: np.ndarray, weights: np.ndarray, *, merge_cos: float = MERGE_COS,
                 max_clusters: int = MAX_SUBCLUSTERS, min_major_s: float = MIN_MAJOR_S,
-                min_singleton_s: float = MIN_SINGLETON_S) -> tuple[list[list[int]], list[int]]:
+                min_singleton_s: float = MIN_SINGLETON_S,
+                p_female: Sequence[float | None] | None = None,
+                conflict_p: float = CONFLICT_P) -> tuple[list[list[int]], list[int]]:
     """``(groups, outliers)`` of the rows of ``vectors`` (unit prints, one per line; ``weights``: seconds).
 
     Every line starts as its own group; the two groups with the most alike duration-weighted centroids are merged
-    while their cosine is at least ``merge_cos``. A group of less than ``min_major_s`` seconds, or a single line under
+    while their cosine is at least ``merge_cos`` and merging them does not combine confident opposite-gender lines
+    (when ``p_female`` is given). A group of less than ``min_major_s`` seconds, or a single line under
     ``min_singleton_s``, is an outlier. When more than ``max_clusters`` pure groups remain, only the ``max_clusters``
     largest by speech duration are kept and the smaller ones become outliers (tails): unrelated voices below
     ``merge_cos`` are never force-merged, which would poison ``own_voice`` with a mixed cluster. Groups are sorted by
@@ -183,6 +192,7 @@ def agglomerate(vectors: np.ndarray, weights: np.ndarray, *, merge_cos: float = 
     if n == 0:
         return [], []
     w = np.maximum(np.asarray(weights, dtype=np.float64), 1e-3)
+    probs = list(p_female) if p_female is not None else [None] * n
     groups: list[list[int]] = [[i] for i in range(n)]
 
     def centres(items: list[list[int]]) -> np.ndarray:
@@ -191,6 +201,13 @@ def agglomerate(vectors: np.ndarray, weights: np.ndarray, *, merge_cos: float = 
     def closest(items: list[list[int]]) -> tuple[float, int, int]:
         sims = centres(items) @ centres(items).T
         np.fill_diagonal(sims, -np.inf)
+        if p_female is not None:
+            has_f = [any(probs[i] is not None and float(probs[i]) >= conflict_p for i in g) for g in items]
+            has_m = [any(probs[i] is not None and float(probs[i]) <= 1.0 - conflict_p for i in g) for g in items]
+            for a in range(len(items)):
+                for b in range(a + 1, len(items)):
+                    if (has_f[a] or has_f[b]) and (has_m[a] or has_m[b]):
+                        sims[a, b] = sims[b, a] = -np.inf
         a, b = np.unravel_index(int(np.argmax(sims)), sims.shape)
         return float(sims[a, b]), int(min(a, b)), int(max(a, b))
 
@@ -220,11 +237,14 @@ def agglomerate(vectors: np.ndarray, weights: np.ndarray, *, merge_cos: float = 
 
 def merge_by_inband(groups: list[list[int]], weights: Sequence[float], inband: Inband, *,
                     max_cos: float = INBAND_SPLIT_MAX_COS,
-                    min_s: float = MIN_INBAND_S) -> tuple[list[list[int]], list[dict[str, Any]]]:
+                    min_s: float = MIN_INBAND_S,
+                    p_female: Sequence[float | None] | None = None,
+                    conflict_p: float = CONFLICT_P) -> tuple[list[list[int]], list[dict[str, Any]]]:
     """``groups`` with every pair that is one voice in the phone band merged: the pair with the highest
     ``inband(a, b)`` above ``max_cos`` is merged and the rest compared again, until no pair is above it. Groups with
-    less than ``min_s`` seconds (``weights`` per member) are never compared. Returns the groups and the cosines seen
-    (``{"a", "b", "inband_cos", "merged"}``, groups named by their first member)."""
+    less than ``min_s`` seconds (``weights`` per member) or with confident opposite-gender lines (when ``p_female`` is
+    given) are never merged. Returns the groups and the cosines seen (``{"a", "b", "inband_cos", "merged"}``, groups
+    named by their first member)."""
     out = [sorted(g) for g in groups]
     seen: dict[tuple[tuple[int, ...], tuple[int, ...]], float | None] = {}
     log_rows: list[dict[str, Any]] = []
@@ -237,6 +257,8 @@ def merge_by_inband(groups: list[list[int]], weights: Sequence[float], inband: I
         for a in range(len(out)):
             for b in range(a + 1, len(out)):
                 if seconds(out[a]) < min_s or seconds(out[b]) < min_s:
+                    continue
+                if p_female is not None and _has_gender_conflict([p_female[i] for i in out[a] + out[b]], conflict_p):
                     continue
                 pair = (tuple(out[a]), tuple(out[b]))
                 if pair not in seen:
@@ -499,11 +521,13 @@ def split_speaker(speaker: str, samples: Sequence[CueSample], *, trigger: str, i
         return result
     vectors = np.stack([samples[i].vector for i in printed])  # type: ignore[misc]
     weights = np.array([samples[i].weight for i in printed], dtype=np.float64)
-    groups, outliers = agglomerate(vectors, weights, merge_cos=merge_cos, max_clusters=max_clusters)
+    clean_p = [samples[i].p_female if samples[i].clean else None for i in printed]
+    groups, outliers = agglomerate(vectors, weights, merge_cos=merge_cos, max_clusters=max_clusters, p_female=clean_p)
     groups = [[printed[i] for i in g] for g in groups]
     result.telemetry.update(agglomerative=len(groups), outlier_lines=len(outliers))
     all_weights = [s.weight for s in samples]
-    groups, merges = merge_by_inband(groups, all_weights, inband)
+    all_clean_p = [s.p_female if s.clean else None for s in samples]
+    groups, merges = merge_by_inband(groups, all_weights, inband, p_female=all_clean_p)
     result.telemetry["inband"] = merges
     labels = [-1] * len(samples)
     for g, members in enumerate(groups):
@@ -1026,6 +1050,8 @@ class EpisodeSplitter:
                 report[sid].setdefault("reclaim", []).append({"group": g, **info})
                 if hero is not None:
                     plans[sid].append((g, "reassign", hero))
+                elif _has_gender_conflict([samples[i].p_female for i in group.members if samples[i].clean]):
+                    plans[sid].append((g, "tail", "clean lines of both genders"))
                 elif group.seconds >= min_s:
                     ranges = [(samples[i].start, samples[i].end) for i in group.members]
                     targets.append((sid, ranges))
