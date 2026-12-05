@@ -761,3 +761,75 @@ def test_a_reused_prompt_keeps_the_flags_heard_after_the_separation(tmp_path: Pa
     meta_path.write_text(json.dumps({**meta, "degraded": own_voice.RADIO_DEGRADED}), encoding="utf-8")
     own_voice.build_prompts(folder, ["S1"], config, "cpu", {}, _SpanEmbedder())
     assert len(cut) == 1 and _report(folder)["speakers"]["S1"]["degraded"] == own_voice.RADIO_DEGRADED
+
+
+# --- parts of a mixed speaker (stt.voice_split): <sid>@<first start ms> ---
+
+def test_a_part_of_a_speaker_gets_its_own_prompt_from_its_cues_only_and_is_reused(
+        tmp_path: Path, monkeypatch: Any) -> None:
+    import json
+
+    words = (_said("hello there my friend", 101.0) + _said("it was fine today", 110.0)
+             + _said("another voice speaks here", 115.0))
+    cues = [{"index": 0, "speaker": "S1", "start": 100900, "end": 103300},
+            {"index": 1, "speaker": "S1", "start": 109900, "end": 112300},
+            {"index": 2, "speaker": "S1", "start": 114900, "end": 117300}]
+    folder, cut = _prompt_episode(tmp_path, monkeypatch, words, cues, loud=[(1.0, 3.15), (10.0, 12.15), (15.0, 17.2)])
+    config = {"min_s": 1.5, "max_s": 10.0}
+    parts = [("S1", [(109.9, 112.3), (100.9, 103.3)]), ("S1", [(114.9, 117.3)])]
+    reasons: dict[str, str] = {}
+    prompts = own_voice.build_subcluster_prompts(folder, parts, config, "cpu", reasons, _SpanEmbedder())
+    assert prompts == {"S1@100900": folder / "own_voice" / "S1@100900.wav",
+                       "S1@114900": folder / "own_voice" / "S1@114900.wav"} and not reasons
+    first = json.loads((folder / "own_voice" / "S1@100900.json").read_text(encoding="utf-8"))
+    assert first["ranges"] == [[100.95, 103.2], [109.95, 112.2]] and first["speaker"] == "S1"
+    assert first["subcluster"] == "S1@100900" and first["sub_ranges"] == [[100.9, 103.3], [109.9, 112.3]]
+    assert first["text"] == "hello there my friend it was fine today"  # the real speaker's words in its cues only
+    second = json.loads((folder / "own_voice" / "S1@114900.json").read_text(encoding="utf-8"))
+    assert second["text"] == "another voice speaks here" and len(cut) == 2
+    assert not (folder / "own_voice" / "S1.json").exists() and not (folder / "own_voice" / "report.json").exists()
+    stamp = (folder / "own_voice" / "S1@100900.json").stat().st_mtime_ns
+    again = own_voice.build_subcluster_prompts(folder, parts, config, "cpu", {}, _SpanEmbedder())
+    assert again == prompts and len(cut) == 2  # a rerun reuses both: nothing cut, nothing written
+    assert (folder / "own_voice" / "S1@100900.json").stat().st_mtime_ns == stamp
+    too_short: dict[str, str] = {}
+    assert own_voice.build_subcluster_prompts(folder, [("S1", [(1.0, 1.2)])], config, "cpu", too_short,
+                                              _SpanEmbedder()) == {}
+    assert too_short == {"S1@1000": "no clean speech in the plain cues"}
+
+
+def test_the_parts_samples_are_named_by_their_part_but_made_from_the_real_speaker(
+        tmp_path: Path, monkeypatch: Any) -> None:
+    import voiceover.speech_check
+
+    made: list[tuple[str, str | None]] = []
+
+    def prompts(episode_dir: Path, targets: Any, config: Any, device: str, reasons: Any, embedder: Any,
+                audio: Any = None) -> dict[str, Path]:
+        return {own_voice.subcluster_id(sid, ranges): tmp_path / f"{own_voice.subcluster_id(sid, ranges)}.wav"
+                for sid, ranges in targets}
+
+    def sample(episode_dir: Path, speaker: str, prompt: Path, *, key: str | None = None, reasons: Any = None,
+               **_: Any) -> Path | None:
+        made.append((speaker, key))
+        if key == "S7@20000":
+            reasons[key] = "no usable X-Voice take"
+            return None
+        return prompt.with_suffix(".ru.wav")
+
+    monkeypatch.setattr(own_voice, "build_subcluster_prompts", prompts)
+    monkeypatch.setattr(own_voice, "russian_sample", sample)
+    monkeypatch.setattr(voiceover.speech_check, "Recognizer", lambda device: object())
+    reasons: dict[str, str] = {}
+    voices = own_voice.build_subcluster_voices(tmp_path, [("S7", [(10.0, 12.0)]), ("S7", [(20.0, 22.0)])], {}, "cpu",
+                                               reasons=reasons, embedder=object())
+    assert voices == {"S7@10000": tmp_path / "S7@10000.ru.wav"} and reasons == {"S7@20000": "no usable X-Voice take"}
+    assert made == [("S7", "S7@10000"), ("S7", "S7@20000")]
+
+
+def test_a_word_of_the_next_cue_starting_a_little_early_is_not_in_this_cue() -> None:
+    this_cue = [(100.0, 102.0)]
+    assert own_voice.in_ranges((100.2, 101.8), this_cue)
+    assert own_voice.in_ranges((99.97, 101.0), this_cue)  # the 50 ms slack of speech_spans
+    assert not own_voice.in_ranges((101.98, 103.5), this_cue)  # the next cue's word, 20 ms early
+    assert not own_voice.in_ranges((98.0, 99.9), this_cue)

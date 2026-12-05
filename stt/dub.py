@@ -318,6 +318,7 @@ def plan(
     op_ed: Sequence[tuple[float, float]] = (),
     speaker_voice_meta: dict[str, dict[str, Any]] | None = None,
     cue_voices: Mapping[tuple[int, int], Mapping[str, Any]] | None = None,
+    donors_dir: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return (voiced lines, skipped lines with reasons).
 
@@ -342,6 +343,14 @@ def plan(
     is of the line's gender. Lines with a filled / captioned neutral voice or a gender changed by hand keep theirs.
     Such a line's `voice_assignment` is ``{"kind": "donor_twin", "source_id": "ref:<donor>", "reason": <why the
     line had no voice>, "scope": "line"}``. Without `cue_voices` nothing changes.
+    A mixed speaker split per line (``stt.voice_split``, ``own_voice.split_mixed``) adds rows of other kinds
+    (``split_row``): ``subcluster`` (the own clone of one voice of the cluster) and ``reassign`` (a known hero's
+    voice) win over the speaker's voice, ``tail`` (a line of a voice too short to clone; it may also be a ``donor_twin``
+    row marked ``tail``) takes the speaker's voice away, so the line gets its twin or the generic voice of its gender
+    (the row's gender for a line of unknown gender). The order: a person's speaker / gender fix, the neutral voice of a
+    fill / caption, a ``subcluster`` / ``reassign`` row, the speaker's voice, a ``donor_twin`` row, the generic voice.
+    The voice of every voiced line is ``resolve_line_voice`` (the line preview uses the same function).
+    `donors_dir`: the donor library whose manifest tells a donor voice's gender (None: the default library).
     """
     from stt.show_events import in_intervals, is_non_speech
 
@@ -401,34 +410,79 @@ def plan(
                             "text_en": text_en, "text": rec["text"], "reason": reason,
                             **({"skip_reason": skip_reason} if skip_reason else {})})
             continue
-        gender = rec.get("gender", "unknown")
-        speaker = str(rec.get("speaker") or "")
-        speaker_meta = (speaker_voice_meta if isinstance(speaker_voice_meta, dict) else {}).get(speaker)
-        own_voice = None if rec.get("gender_changed") or rec.get("gender_by_voice") \
-            else (speaker_voices or {}).get(speaker)  # a changed gender needs that gender's voice
-        if own_voice is not None and gender in ("male", "female") and is_donor_voice(own_voice):
-            dg = donor_gender(own_voice, speaker_meta)
-            if dg is not None and dg != gender:
-                own_voice = None  # e.g. an unknown-gender cluster's female line must not use a male donor
-        voice = own_voice or voices.get(gender, voices["unknown"])
-        if rec.get("on_screen") and on_screen_voice == "neutral" and rec["index"] not in corrected:
-            voice = voices.get(neutral_gender, voices["unknown"])
-        if rec.get("fill") and fill_voice == "neutral" and rec["index"] not in corrected:
-            voice = voices.get(neutral_gender, voices["unknown"])
-        assignment = voice_assignment(rec, voice, own_voice, gender, on_screen_voice=on_screen_voice,
-                                      fill_voice=fill_voice, corrected=corrected,
-                                      speaker_voice_meta=speaker_voice_meta)
-        cue = _cue_voice(rec, own_voice, gender, cue_voices, on_screen_voice=on_screen_voice,
-                         fill_voice=fill_voice, corrected=corrected)
-        if cue is not None:
-            voice = cue["voice"]
-            assignment = {"kind": "donor_twin", "source_id": str(cue.get("source_id") or donor_source_id(voice)),
-                          "reason": assignment["reason"], "scope": "line"}
+        voice, assignment = resolve_line_voice(
+            rec, voices, speaker_voices=speaker_voices, speaker_voice_meta=speaker_voice_meta, cue_voices=cue_voices,
+            on_screen_voice=on_screen_voice, fill_voice=fill_voice, neutral_gender=neutral_gender,
+            corrected=corrected, donors_dir=donors_dir)
         voiced.append({**rec, "voice": voice, "voice_assignment": assignment})
     for i, rec in enumerate(voiced, start=1):  # contiguous numbering for downstream tools
         rec["source_index"] = rec["index"]
         rec["index"] = i
     return voiced, skipped
+
+
+def resolve_line_voice(
+    rec: Mapping[str, Any],
+    voices: Mapping[str, Any],
+    *,
+    speaker_voices: Mapping[str, Any] | None = None,
+    speaker_voice_meta: Mapping[str, Mapping[str, Any]] | None = None,
+    cue_voices: Mapping[tuple[int, int], Mapping[str, Any]] | None = None,
+    on_screen_voice: str = "text",
+    fill_voice: str = "neutral",
+    neutral_gender: str = "male",
+    corrected: Collection[int] = (),
+    donors_dir: Path | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """``(voice, voice_assignment)`` of one voiced line, exactly as `plan` picks them (the one source of truth for
+    `plan` and the line preview of the UI).
+
+    The order: a person's speaker / gender fix (``corrected``, ``gender_changed``), the neutral voice of a fill /
+    caption, a ``subcluster`` / ``reassign`` row of a split mixed speaker (``split_row``), the speaker's voice
+    (``speaker_voices``; a donor of the other gender than a gendered line is not used), a ``donor_twin`` row of
+    ``cue_voices``, the generic voice of the line's gender (``voices``; a ``tail`` row's gender for a line of unknown
+    gender). ``voices`` needs an ``"unknown"`` entry (``parse_voices`` adds it)."""
+    gender = rec.get("gender", "unknown")
+    speaker = str(rec.get("speaker") or "")
+    meta_by_speaker = speaker_voice_meta if isinstance(speaker_voice_meta, Mapping) else {}
+    speaker_meta = meta_by_speaker.get(speaker)
+    split = split_row(rec, cue_voices, on_screen_voice=on_screen_voice, fill_voice=fill_voice, corrected=corrected)
+    tail = split is not None and _row_kind(split) not in SPLIT_KINDS
+    heard = split.get("gender") if split is not None and tail else None
+    if heard in ("male", "female") and gender not in ("male", "female"):
+        gender = str(heard)  # the gender heard on the tail's voice, for its twin / generic voice
+    own_voice = None if rec.get("gender_changed") or rec.get("gender_by_voice") or tail \
+        else (speaker_voices or {}).get(speaker)  # a changed gender needs that gender's voice
+    if own_voice is not None and gender in ("male", "female") and is_donor_voice(own_voice):
+        dg = donor_gender(own_voice, speaker_meta, donors_dir=donors_dir)
+        if dg is not None and dg != gender:
+            own_voice = None  # e.g. an unknown-gender cluster's female line must not use a male donor
+    voice = own_voice or voices.get(gender, voices["unknown"])
+    if rec.get("on_screen") and on_screen_voice == "neutral" and rec["index"] not in corrected:
+        voice = voices.get(neutral_gender, voices["unknown"])
+    if rec.get("fill") and fill_voice == "neutral" and rec["index"] not in corrected:
+        voice = voices.get(neutral_gender, voices["unknown"])
+    assignment: dict[str, Any] = voice_assignment(
+        dict(rec), voice, own_voice, gender, on_screen_voice=on_screen_voice, fill_voice=fill_voice,
+        corrected=corrected, speaker_voice_meta=dict(meta_by_speaker))
+    if split is not None and tail:
+        assignment = generic_voice_assignment(voice, str(split.get("reason") or TAIL_REASON))
+    cue = None if split is not None and not tail else _cue_voice(
+        rec, own_voice, gender, cue_voices, on_screen_voice=on_screen_voice, fill_voice=fill_voice,
+        corrected=corrected)
+    if split is not None and not tail:  # one voice of a mixed cluster: its own clone or a known hero's voice
+        voice = split["voice"]
+        assignment = {"kind": _row_kind(split), "source_id": str(split.get("source_id") or ""),
+                      "reason": str(split.get("reason") or "mixed_cluster_split"), "scope": "line"}
+        if split.get("gender") in ("male", "female", "unknown"):  # for the audit: whose gender the voice has
+            assignment["voice_gender"] = str(split["gender"])
+        if _row_kind(split) == "reassign" and split.get("hero_speaker"):
+            assignment["hero_speaker"] = str(split["hero_speaker"])
+    elif cue is not None:
+        voice = cue["voice"]
+        assignment = {"kind": "donor_twin", "source_id": str(cue.get("source_id") or donor_source_id(voice)),
+                      "reason": assignment["reason"], "scope": "line"}
+    return voice, assignment
 
 
 def cue_key(rec: Mapping[str, Any]) -> tuple[int, int]:
@@ -454,8 +508,9 @@ def line_twin_eligible(rec: Mapping[str, Any], *, on_screen_voice: str, fill_voi
 
 def _cue_voice(rec: Mapping[str, Any], own_voice: int | str | None, gender: str,
                cue_voices: Mapping[tuple[int, int], Mapping[str, Any]] | None, *, on_screen_voice: str,
-               fill_voice: str, corrected: set[int] | frozenset[int]) -> Mapping[str, Any] | None:
-    """The line's own donor twin from ``cue_voices`` when the line would take its gender's generic voice."""
+               fill_voice: str, corrected: Collection[int]) -> Mapping[str, Any] | None:
+    """The line's own donor twin from ``cue_voices`` when the line would take its gender's generic voice (rows of
+    other kinds are ``split_row``'s)."""
     if not cue_voices or own_voice is not None or gender not in ("male", "female"):
         return None
     if not line_twin_eligible(rec, on_screen_voice=on_screen_voice, fill_voice=fill_voice, corrected=corrected):
@@ -464,14 +519,64 @@ def _cue_voice(rec: Mapping[str, Any], own_voice: int | str | None, gender: str,
         cue = cue_voices.get(cue_key(rec))
     except (KeyError, TypeError, ValueError):
         return None
-    if not isinstance(cue, Mapping) or not cue.get("voice") or cue.get("gender") != gender:
+    if not isinstance(cue, Mapping) or _row_kind(cue) != "donor_twin" or not cue.get("voice") \
+            or cue.get("gender") != gender:
         return None
     return cue
 
 
-def load_cue_voices(path: Path | None) -> dict[tuple[int, int], dict[str, Any]] | None:
-    """``cue_voices.<engine>.json`` (``{"cues": [{"start", "end", "voice", "gender", "source_id", ...}]}``) as
-    ``{(start_ms, end_ms): cue}``; None for no file, an unreadable one or one without cues (logged)."""
+SPLIT_KINDS = ("subcluster", "reassign")  # cue_voices rows of a split mixed speaker that win over its voice
+TAIL_KIND = "tail"  # ... a line of that speaker on no voice of its own (too short to clone)
+TAIL_REASON = "mixed_cluster_tail"
+
+
+def _row_kind(row: Mapping[str, Any]) -> str:
+    """The kind of a ``cue_voices`` row; rows of Wave 1 have none and are donor twins."""
+    return str(row.get("kind") or "donor_twin")
+
+
+def split_row(rec: Mapping[str, Any], cue_voices: Mapping[tuple[int, int], Mapping[str, Any]] | None, *,
+              on_screen_voice: str, fill_voice: str, corrected: Collection[int]) -> Mapping[str, Any] | None:
+    """The row of a split mixed speaker (``subcluster`` / ``reassign`` / ``tail``, or a ``donor_twin`` marked
+    ``tail``) that applies to the line, else None. Never for a line a person gave a speaker or gender
+    (``corrected``: the person decided), a line now of another speaker than the row's, a line ``plan`` gives the
+    neutral voice or shows as text, or a gender changed by hand. A ``subcluster`` / ``reassign`` row of the other
+    gender than a line whose gender was heard on its own voice (``gender_by_voice``) is not used either."""
+    if not cue_voices:
+        return None
+    try:
+        row = cue_voices.get(cue_key(rec))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not isinstance(row, Mapping):
+        return None
+    kind = _row_kind(row)
+    if kind not in (*SPLIT_KINDS, TAIL_KIND) and not row.get("tail"):
+        return None
+    if rec["index"] in corrected or (row.get("speaker") and str(row["speaker"]) != str(rec.get("speaker") or "")):
+        return None
+    if not line_twin_eligible(rec, on_screen_voice=on_screen_voice, fill_voice=fill_voice, corrected=()):
+        return None
+    if kind in SPLIT_KINDS:
+        if not row.get("voice"):
+            return None
+        heard, said = rec.get("gender"), row.get("gender")
+        if rec.get("gender_by_voice") and heard in ("male", "female") and said in ("male", "female") and heard != said:
+            return None
+    return row
+
+
+_split_row = split_row  # the earlier private name
+
+
+def load_cue_voices(path: Path | None, *,
+                    cues: Sequence[Mapping[str, Any]] | None = None) -> dict[tuple[int, int], dict[str, Any]] | None:
+    """``cue_voices.<engine>.json`` (``{"schema": "cue-voices-v1", "cues_sha1", "cues": [{"start", "end", "voice",
+    "kind", "gender", "source_id", "speaker", "reason", ...}]}``) as ``{(start_ms, end_ms): cue}``; None for no file,
+    an unreadable one or one without cues (logged). ``cues``: the translated lines as saved (``subs.ru.json``); a file
+    whose ``cues_sha1`` is not their ``stt.acoustic.cues_fingerprint`` was made for other lines and is ignored (a file
+    without one, of Wave 1, is still read). Rows kept: ``subcluster`` / ``reassign`` with a voice (any gender),
+    ``tail`` (any gender, no voice needed), and donor twins (no ``kind``) with a voice and a male / female gender."""
     if path is None or not Path(path).is_file():
         return None
     try:
@@ -479,9 +584,20 @@ def load_cue_voices(path: Path | None) -> dict[tuple[int, int], dict[str, Any]] 
         rows = data.get("cues") if isinstance(data, dict) else None
         if not isinstance(rows, list):
             raise ValueError("no cue list")
+        sha = data.get("cues_sha1")
+        if cues is not None and sha:
+            from stt.acoustic import cues_fingerprint
+
+            if str(sha) != cues_fingerprint(cues):
+                log.warning("cue voices %s not used: made for other lines (cues_sha1 %s)", path, sha)
+                return None
         out: dict[tuple[int, int], dict[str, Any]] = {}
         for row in rows:
-            if isinstance(row, dict) and row.get("voice") and row.get("gender") in ("male", "female"):
+            if not isinstance(row, dict):
+                continue
+            kind = _row_kind(row)
+            if (kind in SPLIT_KINDS and row.get("voice")) or kind == TAIL_KIND \
+                    or (row.get("voice") and row.get("gender") in ("male", "female")):
                 out[cue_key(row)] = dict(row)
     except (OSError, ValueError, KeyError, TypeError) as error:
         log.warning("cue voices %s not used: %s", path, error)
@@ -490,7 +606,7 @@ def load_cue_voices(path: Path | None) -> dict[tuple[int, int], dict[str, Any]] 
 
 
 def voice_assignment(rec: dict[str, Any], voice: int | str, own_voice: int | str | None, gender: str, *,
-                     on_screen_voice: str, fill_voice: str, corrected: set[int] | frozenset[int],
+                     on_screen_voice: str, fill_voice: str, corrected: Collection[int],
                      speaker_voice_meta: dict[str, dict[str, Any]] | None) -> dict[str, str]:
     """Where the voice of a voiced line came from: ``{"kind", "source_id", "reason"}``, in the order `plan` picks
     the voice (a filled line's neutral voice wins, then a captioned line's, a changed gender, the gender heard, the
@@ -522,6 +638,19 @@ def voice_assignment(rec: dict[str, Any], voice: int | str, own_voice: int | str
     else:
         reason = "unknown_gender" if gender == "unknown" else "no_speaker_voice"
     return generic_voice_assignment(voice, reason)
+
+
+def _is_line_twin(assignment: object) -> bool:
+    """A line's own donor twin (``kind: donor_twin``, ``scope: line``): what ``line_twins`` of the report counts; the
+    voices of a split mixed speaker's parts (``subcluster`` / ``reassign``) are ``line_voices``."""
+    return isinstance(assignment, Mapping) and assignment.get("kind") == "donor_twin" \
+        and assignment.get("scope") == "line"
+
+
+def _is_split_voice(assignment: object) -> bool:
+    """A line voiced by a part of a split mixed speaker (``subcluster`` / ``reassign``, ``scope: line``)."""
+    return isinstance(assignment, Mapping) and assignment.get("kind") in SPLIT_KINDS \
+        and assignment.get("scope") == "line"
 
 
 def generic_voice_assignment(voice: int | str, reason: str) -> dict[str, str]:
@@ -726,8 +855,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--op-ed", default="",
                         help="Opening / ending intervals in seconds on the video, 'start-end,start-end': not voiced")
     parser.add_argument("--cue-voices", default=None,
-                        help="JSON {\"cues\": [{start, end, voice, gender, source_id}]}: a donor twin per line for "
-                             "lines that would take the generic voice of their gender (ESpeech fallback='donor')")
+                        help="JSON {\"cues\": [{start, end, voice, kind, gender, source_id}]}: per-line voices of "
+                             "ESpeech: a donor twin for lines that would take the generic voice of their gender "
+                             "(fallback='donor'), the own clones / heroes of a split mixed speaker (split_mixed)")
     parser.add_argument("--subtitle-check", action=argparse.BooleanOptionalAction, default=True,
                         help="Tell the lines under a burned-in caption by the official subtitles (subs.source.en.srt, "
                              "which leave captions out): a line they have is voiced, a line they lack is the caption's")
@@ -759,9 +889,11 @@ def main(argv: list[str] | None = None) -> None:
                            corrected=corrected, caption_texts=captions, fill_voice=args.fill_voice,
                            subtitle_share=shares, non_speech=args.preserve_non_speech, op_ed=op_ed,
                            speaker_voice_meta=speaker_voice_meta,
-                           cue_voices=load_cue_voices(Path(args.cue_voices)) if args.cue_voices else None)
+                           cue_voices=load_cue_voices(Path(args.cue_voices), cues=load_json(folder / args.input))
+                           if args.cue_voices else None)
     save_json(folder / args.output, voiced)
     assignments = Counter(str((r.get("voice_assignment") or {}).get("kind")) for r in voiced)
+    line_voices = sum(1 for r in voiced if _is_split_voice(r.get("voice_assignment")))
     report = {"voices": voices, "interjections": args.interjections,
               "on_screen_voice": args.on_screen_voice, "neutral_gender": args.neutral_gender,
               "fill_voice": args.fill_voice, "voiced": len(voiced),
@@ -771,8 +903,9 @@ def main(argv: list[str] | None = None) -> None:
               **({"op_ed": [list(i) for i in op_ed]} if op_ed else {}),
               "voice_assignments": dict(sorted(assignments.items())),
               "teratts_lines": sum(1 for r in voiced if str(r.get("voice")).startswith("teratts:")),
-              **({"line_twins": sum(1 for r in voiced if (r.get("voice_assignment") or {}).get("scope") == "line")}
+              **({"line_twins": sum(1 for r in voiced if _is_line_twin(r.get("voice_assignment")))}
                  if args.cue_voices else {}),
+              **({"line_voices": line_voices} if line_voices else {}),
               "skipped": skipped}
     engine_name = engine_of(args.output, args.report)
     if engine_name is not None:  # readers of the legacy dub.report.json can tell whose voices it holds

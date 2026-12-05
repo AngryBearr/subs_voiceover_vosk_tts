@@ -21,6 +21,9 @@ from stt.config import F5_FALLBACKS, effective_voiceover_policy
 from stt.runner import save_json
 from stt.stage_runner import run_module
 
+if TYPE_CHECKING:
+    from stt.voice_split import EpisodeSplitter, SplitOutcome
+
 log = logging.getLogger("stt.run")
 
 
@@ -186,6 +189,28 @@ def _twin_device() -> str:
         return "cpu"
 
 
+class _SplitterEmbedder:
+    """The voice-print model of a ``split_mixed`` splitter, loaded only when first used: the own voices of the male /
+    female speakers (``stt.own_voice.build_voices``) and the split then share one ``resnet293-ft`` model."""
+
+    def __init__(self, splitter: EpisodeSplitter) -> None:
+        self._splitter = splitter
+
+    def __call__(self, audio: Any) -> Any:
+        return self._splitter.embedder(audio)
+
+    def __getattr__(self, name: str) -> Any:  # ``batch`` and the like of the real model
+        return getattr(self._splitter.embedder, name)
+
+
+def _shared_embedder(splitter: EpisodeSplitter) -> Any:
+    """The splitter's voice-print model for ``_own_voice_mapping``: the model itself when loaded, a lazy stand-in
+    when not, None when its load failed (``build_voices`` then tries its own, as without the split)."""
+    if splitter.embedder_failed:
+        return None
+    return splitter.loaded_embedder or _SplitterEmbedder(splitter)
+
+
 class _TwinSession:
     """Voice profiles on the episode's vocal stem for the donor twins of one ``dub`` stage (``fallback: "donor"``).
 
@@ -330,7 +355,7 @@ class _TwinSession:
         self._vocals, self._covered = None, []
 
 
-CUE_VOICES = "cue_voices.f5.json"  # donor mode: a donor twin per line without a voice of its own
+CUE_VOICES = "cue_voices.f5.json"  # per-line voices: donor twins (donor mode), parts of split speakers (split_mixed)
 
 
 class VoiceoverMixin:
@@ -515,10 +540,29 @@ class VoiceoverMixin:
         # speech in this episode when one can be made; the season stand-in is the fallback (The Amazing Race racers)
         offered = {c["id"]: str(c.get("gender")) for c in pending} if own_settings.get("enabled") else {}
         own_reasons: dict[str, str] = {}
-        converted = self._own_voice_mapping({**bare, **offered}, reasons_out=own_reasons)
+        # split_mixed: speakers of unknown gender that are one voice get an own voice too; mixed ones are split per
+        # line after the own voices (stt.voice_split). Off: nothing of this runs
+        splitter = self._voice_splitter(own_settings, merge)
+        unknown_ok: dict[str, str | None] = {}  # one voice of unknown gender -> its sure gender (meta only)
+        split_todo: dict[str, str] = {}
+        split: SplitOutcome | None = None
+        try:
+            if splitter is not None:
+                unknown_ok, split_todo = self._judge_unknown(splitter, {**bare, **offered})
+            converted = self._own_voice_mapping(
+                {**bare, **offered}, reasons_out=own_reasons, also=set(unknown_ok),
+                embedder=_shared_embedder(splitter) if splitter is not None else None)
+            if splitter is not None:
+                split = self._split_mixed(splitter, split_todo, own_reasons=own_reasons, converted=converted,
+                                          bank_voices=mapping, bank_meta=meta, cards=cards, unknown_ok=unknown_ok)
+        finally:
+            if splitter is not None:
+                splitter.close()  # its models leave the GPU before the donor profiling and ESpeech
+        handled = split.handled if split is not None else set()
         for card in pending:
-            if card["id"] in converted or donor_mode:  # donor mode: a pool or standins.json voice is never used as is
-                continue
+            if card["id"] in converted or card["id"] in handled or donor_mode:
+                continue  # donor mode: a pool or standins.json voice is never used as is; a split speaker's lines
+                # have voices of their own
             key = person_key(card)
             gender = card.get("gender") if card.get("gender") in pool else "male"
             known = find_standin(standins, card, bank)
@@ -544,11 +588,15 @@ class VoiceoverMixin:
             if donor_mode:  # everybody still without a voice: a matched donor of the library (season people keep theirs)
                 unassigned = {c["id"]: str(c.get("gender")) for c in pending if c["id"] not in converted}
                 unassigned.update({sid: gender for sid, gender in bare.items() if sid not in converted})
+                for sid in handled:  # its lines have voices of their own; the tails get a donor twin per line
+                    unassigned.pop(sid, None)
                 donors, donor_meta = self._donor_voices(
                     unassigned, own={**mapping, **converted}, cards=cards, bank=bank, standins=standins,
                     donors_dir=donors_dir, own_reasons=own_reasons, pending_ids={c["id"] for c in pending})
                 voices_now = {**mapping, **converted, **donors}
-                self._cue_voices = self._line_twins(voices_now, donor_meta, donors_dir=donors_dir)
+                self._cue_voices = self._line_twins(voices_now, donor_meta, donors_dir=donors_dir, split=split)
+            else:  # the parts of split speakers, or no file at all (a stale one of an earlier run is removed)
+                self._cue_voices = self._save_cue_voices([], split)
         finally:
             if self._twin is not None:
                 self._twin.close()  # the profiling models leave the GPU before ESpeech
@@ -557,6 +605,8 @@ class VoiceoverMixin:
         mapping.update(converted)
         for sid, voice in converted.items():
             meta[sid] = {"kind": _own_kind(sid, voice), "source_id": sid, "reason": "own_voice_sample"}
+            if unknown_ok.get(sid):
+                meta[sid]["inferred_gender"] = unknown_ok[sid]  # of the lines' voices; speakers.json keeps unknown
         mapping.update(donors)
         meta.update(donor_meta)
         for sid, gender in bare.items():
@@ -571,6 +621,10 @@ class VoiceoverMixin:
             else:
                 why = "no_speaker_voice"
             meta[sid] = {"assigned": False, "reason": why}
+        for sid, info in (split.summary.items() if split is not None else ()):
+            entry = dict(meta.get(sid) or {"assigned": False, "reason": f"own_voice_failed:{own_reasons[sid]}"
+                                           if sid in own_reasons else "mixed_cluster_split"})
+            meta[sid] = {**entry, "split": info}
         path = self.out / "speaker_voices.f5.json"
         save_json(path, mapping)  # schema {speaker id: voice} stays: widen, the UI and line previews read it
         save_json(self.out / "speaker_voices.f5.meta.json", meta)
@@ -684,27 +738,45 @@ class VoiceoverMixin:
         return voices, meta
 
     def _line_twins(self, voices: dict[str, str], donor_meta: dict[str, dict[str, Any]], *,
-                    donors_dir: Path | None) -> Path | None:
+                    donors_dir: Path | None, split: SplitOutcome | None = None) -> Path | None:
         """``cue_voices.f5.json``: a donor twin for each line that would otherwise take the generic voice of its
         gender (``fallback: "donor"``): lines heard as the other gender (``gender_by_voice``), lines of a speaker
         without a voice, and gendered lines of an unknown-gender cluster whose donor is of the other gender. Each
         line is profiled on the vocal stem; neighbouring lines of one speaker share a donor
         (``stt.donor_cast.assign_line_donors``). Returns the file, or None (and no stale file) when no line has
-        one. Lines with a filled / captioned / hand-set voice are left to ``stt.dub``."""
+        one. Lines with a filled / captioned / hand-set voice are left to ``stt.dub``.
+
+        ``split`` (``stt.voice_split.SplitOutcome``, ``split_mixed``): the lines of split speakers' parts keep their
+        rows (no twin) when ``stt.dub`` will use them (``dub.split_row``: not for a line a person fixed, moved to
+        another speaker or heard as the other gender), their tails get a twin even when the speaker has a voice
+        (reason ``mixed_cluster_tail``, the row marked ``tail``; a tail of unknown gender is matched by the gender
+        heard on it), and all of them are saved together (``_save_cue_voices``; a part's row a twin replaced is
+        left out, so no line has two rows)."""
         from stt import dub as dub_script
         from stt.donor_cast import LineTarget, assign_line_donors, load_library, parse_ref_id, resolve_voice_spec
 
-        path = self.out / CUE_VOICES
         twin = getattr(self, "_twin", None)
         if twin is None or not (self.out / "subs.ru.json").exists():
-            path.unlink(missing_ok=True)
-            return None
+            return self._save_cue_voices([], split)
         records, skip, corrected = dub_script.load_records(self.out)
         on_screen_voice = str(self.on_screen()["voice"])
         fill_voice = str((self.config.get("fill") or {}).get("voice", "neutral"))
+        rows_of_split: dict[tuple[int, int], dict[str, Any]] = {}
+        if split is not None:
+            rows_of_split = {(int(r["start"]), int(r["end"])): r for r in [*split.rows, *split.tail_rows()]}
+        tails: dict[tuple[int, int], dict[str, Any]] = split.tails if split is not None else {}
         targets: list[LineTarget] = []
+        tail_keys: set[tuple[int, int]] = set()
         for rec in records:
             gender = rec.get("gender")
+            key = dub_script.cue_key(rec)
+            row = dub_script.split_row(rec, rows_of_split, on_screen_voice=on_screen_voice, fill_voice=fill_voice,
+                                       corrected=corrected) if rows_of_split else None
+            if row is not None and str(row.get("kind")) in dub_script.SPLIT_KINDS:
+                continue  # a part of a split speaker that stt.dub voices: its own clone or a lead's voice
+            tail = tails.get(key) if row is not None else None  # a tail stt.dub takes as one
+            if tail is not None and gender not in ("male", "female") and tail.get("gender") in ("male", "female"):
+                gender = tail["gender"]
             if rec["index"] in skip or gender not in ("male", "female") or not " ".join(rec.get("text") or []).strip():
                 continue
             if not dub_script.line_twin_eligible(rec, on_screen_voice=on_screen_voice, fill_voice=fill_voice,
@@ -712,7 +784,10 @@ class VoiceoverMixin:
                 continue  # the same lines stt.dub would never give a line twin
             sid = str(rec.get("speaker") or "")
             own = voices.get(sid)
-            if rec.get("gender_by_voice"):
+            if tail is not None:
+                reason = str(tail.get("reason") or "mixed_cluster_tail")
+                tail_keys.add(key)
+            elif rec.get("gender_by_voice"):
                 reason = "gender_by_voice"
             elif own is None:
                 reason = "no_speaker_voice"
@@ -720,10 +795,9 @@ class VoiceoverMixin:
                 reason = "unknown_gender"  # a cluster of unknown gender: its donor is of the other gender
             else:
                 continue
-            targets.append(LineTarget(key=dub_script.cue_key(rec), gender=str(gender), speaker=sid, reason=reason))
+            targets.append(LineTarget(key=key, gender=str(gender), speaker=sid, reason=reason))
         if not targets:
-            path.unlink(missing_ok=True)
-            return None
+            return self._save_cue_voices([], split)
         lib = load_library(donors_dir)
         compatible = _embeddings_compatible(lib)
         profiles = twin.line_profiles([(t.key[0] / 1000.0, t.key[1] / 1000.0) for t in targets])
@@ -738,30 +812,136 @@ class VoiceoverMixin:
                                          speaker_donors=speaker_donors, subs=subs_rows,
                                          target_language=self._source_lang(), target_means=twin.means or None)
         if not refs:
-            path.unlink(missing_ok=True)
-            return None
+            return self._save_cue_voices([], split)
         by_key = {t.key: t for t in targets}
         rows = []
         for key, spec in sorted(refs.items()):
             info = infos.get(key) or {}
             rows.append({"start": key[0], "end": key[1], "voice": resolve_voice_spec(spec, donors_dir=donors_dir),
-                         "source_id": spec, "gender": lib.get(parse_ref_id(spec)).gender,
+                         "kind": "donor_twin", "source_id": spec, "gender": lib.get(parse_ref_id(spec)).gender,
                          "speaker": by_key[key].speaker, "reason": by_key[key].reason,
+                         **({"tail": True} if key in tail_keys else {}),
                          "match": {k: v for k, v in info.items() if (k in DONOR_MATCH_KEYS or k in (
                              "group_lines", "group_profiled", "is_mixed")) and v is not None}})
-        save_json(path, {"schema": "cue-voices-v1", "library_version": lib.library_version, "cues": rows})
         log.info("[%s] F5 voices: %d of %d lines without a voice of their own got a donor twin of their own",
                  self.media.stem, len(rows), len(targets))
+        return self._save_cue_voices(rows, split, library_version=lib.library_version)
+
+    def _save_cue_voices(self, rows: list[dict[str, Any]], split: SplitOutcome | None = None, *,
+                         library_version: str | None = None) -> Path | None:
+        """Write ``cue_voices.f5.json`` (``{"schema": "cue-voices-v1", "cues_sha1", "library_version"?, "cues"}``):
+        the donor twins ``rows`` plus the rows of the split speakers (``split``: their parts, except a part's line a
+        twin replaced, then ``tail`` rows for the tails that got no twin): one row per line. ``cues_sha1`` is
+        ``stt.acoustic.cues_fingerprint`` of ``subs.ru.json``: a file made for other lines is ignored by ``stt.dub``
+        and the line preview. No row: no file (a stale one is removed) and None."""
+        from stt.acoustic import cues_fingerprint
+
+        path = self.out / CUE_VOICES
+        matched = {(int(r["start"]), int(r["end"])) for r in rows}
+        parts = [r for r in split.rows if (int(r["start"]), int(r["end"])) not in matched] if split is not None else []
+        merged = list(rows) + (parts + split.tail_rows(matched) if split is not None else [])
+        if not merged:
+            path.unlink(missing_ok=True)
+            return None
+        subs_ru = self.out / "subs.ru.json"
+        data: dict[str, Any] = {"schema": "cue-voices-v1"}
+        if subs_ru.exists():
+            data["cues_sha1"] = cues_fingerprint(_load_json(subs_ru))
+        if library_version is not None:
+            data["library_version"] = library_version
+        data["cues"] = sorted(merged, key=lambda r: (int(r["start"]), int(r["end"])))
+        save_json(path, data)
         return path
 
-    def _own_voice_mapping(self, bare: dict[str, str], *,
-                           reasons_out: dict[str, str] | None = None) -> dict[str, str]:
+    def _voice_splitter(self, own_settings: dict[str, Any], merge_identities: bool) -> EpisodeSplitter | None:
+        """The per-line splitter of mixed speakers (``stt.voice_split.EpisodeSplitter``) when
+        ``voiceover.engines.f5.own_voice.split_mixed`` (with ``enabled``) is on and the episode has its audio and
+        words, else None: nothing of the split runs and nothing changes. Called on the ESpeech path only; a splitter
+        that cannot read the episode (a broken ``subs.ru.json``) is logged and None."""
+        if not (own_settings.get("enabled") and own_settings.get("split_mixed")):
+            return None  # off: stt.voice_split is not even imported
+        from stt.voice_split import EpisodeSplitter
+        if not all((self.out / name).is_file() for name in ("audio.wav", "words.json", "subs.en.json")):
+            log.warning("[%s] split_mixed: no audio.wav / words.json / subs.en.json: mixed speakers are not split",
+                        self.media.stem)
+            return None
+        source_lang = self._source_lang()
+        try:
+            return EpisodeSplitter(self.out, own_settings, merge_identities=merge_identities, device=_twin_device(),
+                                   source_lang=source_lang)
+        except Exception as error:  # noqa: BLE001 - the split is optional: the speakers stay as before
+            log.warning("[%s] split_mixed: the episode is not readable (%s: %s): mixed speakers are not split",
+                        self.media.stem, type(error).__name__, error)
+            return None
+
+    def _judge_unknown(self, splitter: EpisodeSplitter,
+                       speakers: dict[str, str]) -> tuple[dict[str, str | None], dict[str, str]]:
+        """``({sid: sure gender or None}, {sid: trigger})``: the speakers of unknown gender that are one voice (they
+        get an own voice like anybody) and those that hold several (split per line)."""
+        from stt.voice_split import TRIGGER_UNKNOWN
+
+        one: dict[str, str | None] = {}
+        several: dict[str, str] = {}
+        for sid, gender in speakers.items():
+            if gender in ("male", "female"):
+                continue
+            try:
+                verdict = splitter.judge_unknown(sid)
+            except Exception as error:  # noqa: BLE001 - the speaker stays as before
+                log.warning("[%s] split_mixed: %s not judged (%s: %s)", self.media.stem, sid,
+                            type(error).__name__, error)
+                continue
+            if verdict.state == "homogeneous":
+                one[sid] = verdict.gender
+            elif verdict.state == "heterogeneous":
+                several[sid] = TRIGGER_UNKNOWN
+        return one, several
+
+    def _split_mixed(self, splitter: EpisodeSplitter, todo: dict[str, str], *, own_reasons: dict[str, str],
+                     converted: dict[str, str], bank_voices: dict[str, str], bank_meta: dict[str, dict[str, Any]],
+                     cards: list[dict[str, Any]], unknown_ok: dict[str, str | None]) -> SplitOutcome | None:
+        """``stt.voice_split.SplitOutcome`` of the mixed speakers: own voice failed as mixed, unknown gender with
+        several voices (``todo``), and own voices that dropped ``HIDDEN_DROPPED_S`` of another voice. The leads a
+        part may be reclaimed by: the speakers with a season clip (``bank_voices``) or an own voice. A failure
+        leaves every speaker as before (None)."""
+        from stt.voice_split import HIDDEN_DROPPED_S, TRIGGER_HIDDEN, TRIGGER_MIXED
+
+        todo = dict(todo)
+        for sid, reason in own_reasons.items():
+            if sid not in converted and ("mixed voices" in reason or "do not agree" in reason):
+                todo.setdefault(sid, TRIGGER_MIXED)
+        try:
+            for sid in converted:
+                if splitter.hidden_dropped_s(sid) >= HIDDEN_DROPPED_S:
+                    todo.setdefault(sid, TRIGGER_HIDDEN)
+            if not todo:
+                return None
+            by_id = {str(c.get("id")): c for c in cards}
+            heroes = {sid: {"voice": voice, "gender": (by_id.get(sid) or {}).get("gender"),
+                            "source_id": str((bank_meta.get(sid) or {}).get("source_id") or sid), "hero_speaker": sid}
+                      for sid, voice in bank_voices.items() if (bank_meta.get(sid) or {}).get("kind") == "bank"}
+            heroes.update({sid: {"voice": voice, "source_id": sid, "hero_speaker": sid,
+                                 "gender": unknown_ok.get(sid) or (by_id.get(sid) or {}).get("gender")}
+                           for sid, voice in converted.items()})
+            outcome = splitter.run(todo, heroes=heroes)
+        except Exception as error:  # noqa: BLE001 - the split is optional: the speakers stay as before
+            log.warning("[%s] split_mixed failed (%s: %s): mixed speakers are left as before", self.media.stem,
+                        type(error).__name__, error)
+            return None
+        log.info("[%s] split_mixed: %d speakers split per line (%d lines with a voice of their own, %d tails)",
+                 self.media.stem, len(outcome.handled), len(outcome.rows), len(outcome.tails))
+        return outcome
+
+    def _own_voice_mapping(self, bare: dict[str, str], *, reasons_out: dict[str, str] | None = None,
+                           also: set[str] | frozenset[str] = frozenset(), embedder: Any = None) -> dict[str, str]:
         """``{speaker id: voice id of a Russian sample}`` for the male / female speakers left on the generic voice
         when ``voiceover.engines.f5.own_voice.enabled``: X-Voice says their Russian lines in the voice of a clean
         prompt of their speech in this episode (``stt.own_voice``) and ESpeech clones that sample like any clip.
-        Speakers without a prompt or sample stay as they are; the reasons are logged (and copied to ``reasons_out``)."""
+        Speakers without a prompt or sample stay as they are; the reasons are logged (and copied to ``reasons_out``).
+        ``also``: speakers of unknown gender found to be one voice (``split_mixed``), offered too; ``embedder``: a
+        voice-print model already loaded (by the split), used instead of loading another."""
         settings = self.config["voiceover"].get("engines", {}).get("f5", {}).get("own_voice") or {}
-        todo = [sid for sid, gender in bare.items() if gender in ("male", "female")]
+        todo = [sid for sid, gender in bare.items() if gender in ("male", "female") or sid in also]
         if not settings.get("enabled") or not todo:
             return {}
         from stt.own_voice import build_voices
@@ -770,6 +950,8 @@ class VoiceoverMixin:
         reasons: dict[str, str] = {}
         source_lang = self._source_lang()
         lang: dict[str, Any] = {"source_lang": source_lang} if source_lang != "en" else {}
+        if embedder is not None:
+            lang["embedder"] = embedder
         samples = build_voices(self.out, todo, settings, reasons=reasons, **lang)
         for sid, reason in reasons.items():
             log.info("[%s] no own-voice sample for %s (%s): the generic voice stays", self.media.stem, sid, reason)
@@ -820,7 +1002,7 @@ class VoiceoverMixin:
             if meta.exists():
                 argv += ["--speaker-voice-meta", str(meta)]
         cue_voices = getattr(self, "_cue_voices", None) if self.engine == "f5" else None
-        if cue_voices is not None and Path(cue_voices).is_file():  # only made with fallback: "donor"
+        if cue_voices is not None and Path(cue_voices).is_file():  # fallback: "donor" or split_mixed
             argv += ["--cue-voices", str(cue_voices)]
         argv += ["--report", f"dub.report.{self.engine}.json"]
         on_screen = self.on_screen()
@@ -849,21 +1031,28 @@ class VoiceoverMixin:
     def dub_policy_key(self) -> str:
         """What the dubbing script depends on beside its inputs: the show policies
         (``stt.shows.ShowProfile.dub_key``) and, only for ESpeech with ``fallback: "donor"``, that mode with the
-        donor library's version and the twin matcher (``twins=v2``: the line twins and the v2 voice match). The
+        donor library's version and the twin matcher (``twins=v2``: the line twins and the v2 voice match), and,
+        only for ESpeech with ``own_voice.split_mixed`` on, the per-line split of mixed speakers (``split=v1``). The
         other modes add nothing, so their episodes' stamps stay valid."""
         key = str(self.profile.dub_key())
         if self.engine != "f5":
             return key
         f5_cfg: dict[str, Any] = (self.config.get("voiceover") or {}).get("engines", {}).get("f5", {})
+        split = ""
+        own_settings = f5_cfg.get("own_voice") or {}
+        if own_settings.get("split_mixed"):
+            from stt.voice_split import SPLIT_VERSION, split_enabled
+
+            split = f"|split={SPLIT_VERSION}" if split_enabled(own_settings) else ""
         if str(f5_cfg.get("fallback", "vosk")) != "donor":
-            return key
+            return key + split
         from stt.donor_cast import load_library
 
         try:
             version = load_library(f5_donors_dir(f5_cfg)).library_version
         except (OSError, ValueError):  # the dub stage itself reports the missing library
             version = "missing"
-        return f"{key}|f5_fallback=donor:{version}|twins=v2"
+        return f"{key}|f5_fallback=donor:{version}|twins=v2{split}"
 
     @property
     def dub_policy_stamp(self) -> Path:

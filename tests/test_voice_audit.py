@@ -1318,3 +1318,63 @@ def test_markdown_cells_are_escaped_and_never_none(tmp_path: Path) -> None:
     assert len(tables) >= 5
     for table in tables:  # every row of a table has as many cells as its header
         assert len({line.replace("\\|", "").count("|") for line in table}) == 1, table[0]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# split mixed speakers (stt.voice_split)
+
+
+def test_voice_gender_of_the_parts_of_a_split_speaker() -> None:
+    cards = {"S05": {"gender": "male"}, "S02": {"gender": "female", "person_id": "P002", "name": "Ann"},
+             "S07": {"gender": "male", "label_ru": "Джефф"}}
+    line = {"voice": "/ep/own_voice/S05@1000.ru.wav#1", "gender": "male", "speaker": "S05"}
+
+    def gender(kind: str, source_id: str, **assignment: Any) -> str | None:
+        cue = {**line, "voice_assignment": {"kind": kind, "source_id": source_id, **assignment}}
+        return voice_gender(cue, cards["S05"], speakers_by_id=cards, assignment_kind=kind, source_id=source_id)
+
+    assert gender("subcluster", "S05@1000", voice_gender="female") == "female"  # recorded by stt.dub
+    assert gender("subcluster", "S05@1000") is None  # never the mixed cluster's card
+    assert gender("subcluster", "S05@1000", voice_gender="unknown") is None
+    assert gender("reassign", "Ann Person", voice_gender="female") == "female"
+    assert gender("reassign", "Ann Person", hero_speaker="S02") == "female"
+    assert gender("reassign", "P002") == "female" and gender("reassign", "Ann") == "female"
+    assert gender("reassign", "Джефф") == "male"
+    assert gender("reassign", "Nobody") == "male"  # no lead found: the line's own gender, as before
+
+
+def test_mixed_cluster_tail_is_a_mixed_cluster_reason() -> None:
+    assert canonical_teratts_reason("mixed_cluster_tail") == "mixed_cluster"
+    assert canonical_teratts_reason("manual_speaker:mixed_cluster_tail") == "mixed_cluster"
+
+
+def test_a_split_speaker_is_audited_without_false_gender_mismatches(tmp_path: Path) -> None:
+    ep = Episode(tmp_path)
+    ep.card("S05", None, "male")  # a mixed cluster: the card's gender is one of its voices'
+    ep.card("S02", "Ann", "female", person_id="P002")
+    ann = ep.bank("Ann", ANN)
+    part = _wav(ep.dir / "own_voice" / "S05@1000.ru.wav", tone(4.0, {EVE: 1.0})) + "#abc"
+    _wav(ep.dir / "own_voice" / "S05@1000.wav", tone(7.0, {ANN: 1.0}))
+    split = {"kind": "subcluster", "source_id": "S05@1000", "reason": "mixed_cluster_split", "scope": "line"}
+    ep.cue("S05", {ANN: 1}, part, voice_assignment={**split, "voice_gender": "female"})
+    ep.cue("S05", {ANN: 1}, part, voice_assignment=split)  # an older line without the gender: no opinion
+    ep.cue("S05", {ANN: 1}, ann, voice_assignment={"kind": "reassign", "source_id": "Ann", "hero_speaker": "S02",
+                                                   "reason": "subcluster_hero_reclaim", "scope": "line"})
+    ep.cue("S05", {ANN: 1}, ann, voice_assignment={"kind": "reassign", "source_id": "P002",
+                                                   "reason": "subcluster_hero_reclaim", "scope": "line"})
+    ep.cue("S05", {ANN: 1}, "teratts:ru_f1+ru_f2", gender="female",
+           voice_assignment={"kind": "generic", "source_id": "teratts:ru_f1+ru_f2", "reason": "mixed_cluster_tail"})
+    folder = ep.write()
+    _save(folder / "own_voice" / "split.json", {"version": "v1", "speakers": {"S05": {"accepted": True}}})
+    _save(folder / "own_voice" / "S05@1000.json", {"version": 2, "ranges": [[1.0, 3.0]], "reason": None,
+                                                    "subcluster": "S05@1000", "speaker": "S05",
+                                                    "total_speech_s": 4.0, "dropped_voice_s": 0.0})
+    cards = {c["id"]: c for c in ep.cards}
+    assert load_own_voice(folder, cards, ep.source_cues()) == {}  # parts and split.json are no speaker's own voice
+    report = run(folder, tmp_path)
+    rows = report["cues_detail"]
+    assert [row["voice_gender"] for row in rows] == ["female", None, "female", "female", "female"]
+    assert [row["category"] for row in rows] == ["subcluster", "subcluster", "reassign", "reassign", "teratts"]
+    assert report["gender"]["non_neutral"]["strict_090"]["cues"] == 0  # every woman heard has a woman's voice
+    assert canonical_teratts_reason(rows[4]["reason"]) == "mixed_cluster"
+    assert report["own_voice_hidden"]["speakers_checked"] == 0

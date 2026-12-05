@@ -109,7 +109,8 @@
       "teratts": {"voices": {"female": "ru_f1+ru_f2", "male": "ru_m5"}, "device": "cuda", "target_syl_per_sec": 5.0,
                   "sample_rate": 44100},
       "f5": {"voices": {"female": "auto", "male": "auto"}, "fallback": "teratts", "reference_language": "ru",
-        "own_voice": {"enabled": true, "max_s": 10.0, "min_s": 1.0, "takes": 6}, "nfe": 32, "target_syl_per_sec": 5.0,
+        "own_voice": {"enabled": true, "max_s": 10.0, "min_s": 1.0, "takes": 6, "split_mixed": false},
+             "nfe": 32, "target_syl_per_sec": 5.0,
              "rescue": true,
              "sample_rate": 24000}
     },

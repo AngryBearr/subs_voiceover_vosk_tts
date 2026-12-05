@@ -1559,3 +1559,232 @@ def test_native_shouts_recognize_a_manner_clip(donors: Path) -> None:
     pool = crowd.native_voice_pool({"male": _donor_voice(donors, "m01_keith"), "female": _donor_voice(donors, "f01_kimmi")},
                                    count=2, donors_dir=donors)
     assert pool["male"][0] == energetic and pool["female"][0] == _donor_voice(donors, "f01_kimmi")
+
+
+# ---------------------------------------------------------------------------------------------- split_mixed (wave 2)
+
+
+SPLIT_LINES = [("S05", 0.0, 2.0, 500.0), ("S05", 3.0, 2.0, 1500.0), ("S05", 6.0, 2.0, 500.0),
+               ("S05", 9.0, 2.0, 1500.0), ("S05", 12.0, 2.0, 500.0), ("S05", 15.0, 2.0, 1500.0),
+               ("S03", 20.0, 2.0, 2700.0), ("S03", 23.0, 2.0, 2700.0), ("S03", 26.0, 2.0, 2700.0),
+               ("S05", 40.0, 0.4, 2300.0),
+               ("S09", 50.0, 2.0, 1250.0), ("S09", 53.0, 2.0, 3200.0), ("S09", 56.0, 2.0, 1250.0),
+               ("S09", 59.0, 2.0, 3200.0)]  # every voice in a band of its own of the spectral stand-in
+SPLIT_CARDS = [{"id": "S05", "name": None, "identity": None, "gender": "female"},  # mixed: own voice fails
+               {"id": "S03", "name": None, "identity": None, "gender": "unknown"},  # one voice: unblocked
+               {"id": "S09", "name": None, "identity": None, "gender": "unknown"}]  # several voices: split
+
+
+def _split_episode(tmp_path: Path, f5: dict[str, Any], split_mixed: bool | None,
+                   cards: list[dict[str, Any]] | None = None) -> tuple[Any, Any, list[Any]]:
+    """A donor- or TeraTTS-mode episode with a mixed speaker (S05), an unknown speaker of one voice (S03) and one of
+    several (S09); ``split_mixed`` None leaves the key out, ``cards`` replaces ``SPLIT_CARDS``. Returns (episode, the
+    parts' build stub, the ``build_voices`` calls)."""
+    from tests.test_voice_split import BuildStub, SpectralEmbedder, make_episode
+
+    own: dict[str, Any] = {"enabled": True, "min_s": 1.0}
+    if split_mixed is not None:
+        own["split_mixed"] = split_mixed
+    episode = _dub_ready(_episode(tmp_path, {"voices": {"female": "auto", "male": "auto"}, "own_voice": own, **f5}))
+    make_episode(episode.out, SPLIT_LINES, cards or SPLIT_CARDS, p_female={7: 0.92, 8: 0.9, 9: 0.95})
+    words = [{"text": "wonderful" * 3, "start": a, "end": a + d, "speaker": sid} for sid, a, d, _ in SPLIT_LINES]
+    (episode.out / "words.json").write_text(json.dumps(words), encoding="utf-8")
+    build = BuildStub()
+    calls: list[Any] = []
+    original = episode._voice_splitter
+
+    def splitter(own_settings: dict[str, Any], merge: bool) -> Any:
+        made = original(own_settings, merge)
+        if made is not None:  # no model, no X-Voice
+            made._embedder, made._build = SpectralEmbedder(), build
+        return made
+
+    episode._voice_splitter = splitter
+    sample = _clip(episode.out / "own_voice" / "S03.ru.wav") if (episode.out / "own_voice").mkdir() is None else None
+
+    def voices_of(folder: Path, speakers: list[str], config: dict[str, Any], reasons: dict[str, str] | None = None,
+                  **kwargs: Any) -> dict[str, Path]:
+        calls.append((list(speakers), sorted(kwargs)))
+        assert reasons is not None
+        reasons["S05"] = "mixed voices: two voices of 6.0 and 6.0 s (cosine 0.10 between them)"
+        return {"S03": sample} if "S03" in speakers else {}
+
+    episode._voices_of = voices_of
+    return episode, build, calls
+
+
+def _run_split(episode: Any) -> dict[int, dict[str, Any]]:
+    with mock.patch("stt.own_voice.build_voices", side_effect=episode._voices_of), \
+            mock.patch("stt.refine_speakers.make_embedder", side_effect=AssertionError("no model in the donor match")):
+        episode.dub()
+    return {r["source_index"]: r for r in json.loads((episode.out / "dub.ru.f5.json").read_text(encoding="utf-8"))}
+
+
+def test_split_mixed_in_donor_mode_voices_every_part_and_keeps_tails_native(tmp_path: Path, donors: Path,
+                                                                            twin_fakes: _TwinFakes) -> None:
+    episode, build, calls = _split_episode(tmp_path, {"fallback": "donor", "donors_dir": str(donors)}, True)
+    twin_fakes.tones = [(40.0, 40.4, 250.0)]  # the tail line, for its donor twin
+    script = _run_split(episode)
+    assert calls[0][0] == ["S05", "S03"] and calls[0][1] == ["embedder"]  # S03 (one voice) is offered, S09 is not
+    assert [sorted({sid for sid, _ in t}) for t in build.calls] == [["S05", "S09"]]
+    voices = json.loads((episode.out / "speaker_voices.f5.json").read_text(encoding="utf-8"))
+    meta = json.loads((episode.out / "speaker_voices.f5.meta.json").read_text(encoding="utf-8"))
+    assert set(voices) == {"S03"}  # the split speakers get no speaker-level donor: their lines have voices
+    assert meta["S03"] == {"kind": "own", "source_id": "S03", "reason": "own_voice_sample", "inferred_gender": "female"}
+    assert meta["S05"]["reason"].startswith("own_voice_failed:mixed voices")
+    assert meta["S05"]["split"] == {"trigger": "mixed_skipped", "subclusters": 2, "reassigned": 0, "tail_lines": 1,
+                                    "own_kept": False}
+    assert meta["S09"]["split"]["trigger"] == "unknown_heterogeneous" and meta["S09"]["split"]["subclusters"] == 2
+
+    cues = json.loads((episode.out / "cue_voices.f5.json").read_text(encoding="utf-8"))
+    rows = json.loads((episode.out / "subs.ru.json").read_text(encoding="utf-8"))
+    from stt.acoustic import cues_fingerprint
+
+    assert cues["schema"] == "cue-voices-v1" and cues["cues_sha1"] == cues_fingerprint(rows)
+    by_start = {c["start"]: c for c in cues["cues"]}
+    assert by_start[0]["kind"] == "subcluster" and by_start[0]["source_id"] == "S05@0"
+    assert by_start[3000]["source_id"] == "S05@3000" and by_start[50000]["source_id"] == "S09@50000"
+    assert by_start[40000]["kind"] == "donor_twin" and by_start[40000]["tail"] is True
+    assert by_start[40000]["reason"] == "mixed_cluster_tail" and by_start[40000]["gender"] == "female"
+
+    assert script[1]["voice_assignment"] == {"kind": "subcluster", "source_id": "S05@0",
+                                             "reason": "mixed_cluster_split", "scope": "line",
+                                             "voice_gender": "unknown"}  # no sure line: never the card's female
+    assert script[1]["voice"] == by_start[0]["voice"] != script[2]["voice"]
+    assert script[11]["voice_assignment"]["kind"] == "subcluster"  # S09, unknown gender, has its own clones
+    assert script[10]["voice"] == by_start[40000]["voice"] and script[10]["voice_assignment"] == {
+        "kind": "donor_twin", "source_id": by_start[40000]["source_id"], "reason": "mixed_cluster_tail",
+        "scope": "line"}
+    assert not any(str(r["voice"]).startswith("teratts:") for r in script.values())
+    assert episode.dub_policy_stamp.read_text(encoding="utf-8") == "|f5_fallback=donor:v1|twins=v2|split=v1\n"
+    report = json.loads((episode.out / "dub.report.f5.json").read_text(encoding="utf-8"))
+    parts = sum(1 for r in script.values() if r["voice_assignment"]["kind"] in ("subcluster", "reassign"))
+    assert report["line_twins"] == 1 and report["line_voices"] == parts == 10  # the twins are donor twins only
+
+
+def test_split_mixed_off_changes_nothing(tmp_path: Path, donors: Path, twin_fakes: _TwinFakes) -> None:
+    scripts, keys = [], []
+    for name, flag in (("absent", None), ("off", False)):
+        episode, build, calls = _split_episode(tmp_path / name, {"fallback": "donor", "donors_dir": str(donors)}, flag)
+        with mock.patch("stt.voice_split.EpisodeSplitter", side_effect=AssertionError("never made when off")):
+            _run_split(episode)
+        assert calls[0][0] == ["S05"] and calls[0][1] == [] and build.calls == []  # unknown speakers: as before
+        assert not (episode.out / "own_voice" / "split.json").exists()
+        scripts.append((episode.out / "dub.ru.f5.json").read_bytes())
+        keys.append(episode.dub_policy_key())
+        voices = json.loads((episode.out / "speaker_voices.f5.json").read_text(encoding="utf-8"))
+        assert set(voices) == {"S03", "S05", "S09"}  # speaker-level donors, as in Wave 1
+    assert scripts[0] == scripts[1] and keys == ["|f5_fallback=donor:v1|twins=v2"] * 2
+
+
+def test_split_mixed_in_teratts_mode_writes_the_parts_and_tails(tmp_path: Path, twin_fakes: _TwinFakes) -> None:
+    episode, _, _ = _split_episode(tmp_path, {"fallback": "teratts"}, True)
+    refs = {"male": str(_clip(tmp_path / "m.wav")), "female": str(_clip(tmp_path / "f.wav"))}
+    with mock.patch("voiceover.engine_f5.fallback_references", return_value=refs):
+        script = _run_split(episode)
+    cues = json.loads((episode.out / "cue_voices.f5.json").read_text(encoding="utf-8"))
+    assert "library_version" not in cues and twin_fakes.made == []  # no donor library, no profiling
+    tail = next(c for c in cues["cues"] if c["start"] == 40000)
+    assert tail == {"start": 40000, "end": 40400, "voice": None, "kind": "tail", "source_id": "S05",
+                    "gender": "female", "speaker": "S05", "reason": "mixed_cluster_tail"}
+    assert script[1]["voice_assignment"]["kind"] == "subcluster"
+    assert script[10]["voice"] == "teratts:ru_f1+ru_f2" and script[10]["voice_assignment"] == {
+        "kind": "generic", "source_id": "teratts:ru_f1+ru_f2", "reason": "mixed_cluster_tail"}
+    assert episode.dub_policy_key() == "|split=v1"
+
+
+def test_validate_config_checks_split_mixed() -> None:
+    validate_config({"voiceover": {"engines": {"f5": {"own_voice": {"split_mixed": None}}}}})
+    with pytest.raises(ValueError, match="own_voice.split_mixed must be true or false"):
+        validate_config({"voiceover": {"engines": {"f5": {"own_voice": {"split_mixed": "yes"}}}}})
+    with pytest.raises(ValueError, match=r"shows\.Race: voiceover.engines.f5.own_voice.split_mixed"):
+        validate_config({"shows": {"Race": {"settings": {"voiceover": {"engines": {"f5": {
+            "own_voice": {"split_mixed": 1}}}}}}}})
+    repo = load_config(Path(__file__).resolve().parents[1] / "stt_config.json")
+    assert repo["voiceover"]["engines"]["f5"]["own_voice"]["split_mixed"] is False  # opt-in
+
+
+def test_the_splitter_lets_its_models_go_before_the_donor_profiling(tmp_path: Path, donors: Path,
+                                                                    twin_fakes: _TwinFakes,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt import episode_vo, voice_split
+
+    order: list[str] = []
+    close, twin_init = voice_split.EpisodeSplitter.close, episode_vo._TwinSession.__init__
+
+    def closing(self: Any) -> None:
+        order.append("close")
+        close(self)
+
+    def starting(self: Any, *args: Any, **kwargs: Any) -> None:
+        order.append("twin")
+        twin_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(voice_split.EpisodeSplitter, "close", closing)
+    monkeypatch.setattr(episode_vo._TwinSession, "__init__", starting)
+    donor = {"fallback": "donor", "donors_dir": str(donors)}
+    twin_fakes.tones = [(40.0, 40.4, 250.0)]
+    episode, _, _ = _split_episode(tmp_path / "ok", donor, True)
+    _run_split(episode)
+    assert order == ["close", "twin"]
+
+    order.clear()  # the split fails: the models still go first, and every speaker is as before
+    episode, _, _ = _split_episode(tmp_path / "failed", donor, True)
+    with mock.patch.object(voice_split.EpisodeSplitter, "run", side_effect=RuntimeError("CUDA out of memory")):
+        script = _run_split(episode)
+    assert order == ["close", "twin"] and not (episode.out / "own_voice" / "split.json").exists()
+    assert {r["voice_assignment"]["kind"] for r in script.values()} <= {"own", "donor_twin"}
+
+    order.clear()  # the own voices fail: the splitter is closed and the error goes on
+    episode, _, _ = _split_episode(tmp_path / "broken", donor, True)
+    episode._own_voice_mapping = mock.Mock(side_effect=RuntimeError("X-Voice crashed"))
+    with pytest.raises(RuntimeError, match="X-Voice crashed"):
+        episode._speaker_voices()
+    assert order == ["close"]
+
+
+def test_a_stale_cue_voices_file_is_removed_when_nothing_is_split(tmp_path: Path, twin_fakes: _TwinFakes) -> None:
+    from stt import voice_split
+
+    refs = {"male": str(_clip(tmp_path / "m.wav")), "female": str(_clip(tmp_path / "f.wav"))}
+    for name, flag in (("off", False), ("nothing", True)):
+        episode, _, _ = _split_episode(tmp_path / name, {"fallback": "teratts"}, flag)
+        stale = episode.out / "cue_voices.f5.json"
+        stale.write_text(json.dumps({"schema": "cue-voices-v1", "cues": [
+            {"start": 0, "end": 2000, "voice": "/old/S05@0.ru.wav#1", "kind": "subcluster", "gender": "female",
+             "speaker": "S05"}]}), encoding="utf-8")
+        with mock.patch("voiceover.engine_f5.fallback_references", return_value=refs), \
+                mock.patch.object(voice_split.EpisodeSplitter, "run", return_value=voice_split.SplitOutcome()):
+            script = _run_split(episode)
+        assert not stale.exists(), name
+        assert script[1]["voice_assignment"]["kind"] != "subcluster"
+
+
+def test_a_split_person_gets_no_season_stand_in(tmp_path: Path, twin_fakes: _TwinFakes) -> None:
+    cards = [{**SPLIT_CARDS[0], "name": "Zed Zero"}, *SPLIT_CARDS[1:]]  # a named person: a pool stand-in candidate
+    episode, _, _ = _split_episode(tmp_path, {"fallback": "teratts", "standin_pool": POOL}, True, cards=cards)
+    episode.references.mkdir(parents=True, exist_ok=True)
+    refs = {"male": str(_clip(tmp_path / "m.wav")), "female": str(_clip(tmp_path / "f.wav"))}
+    with mock.patch("voiceover.engine_f5.fallback_references", return_value=refs):
+        script = _run_split(episode)
+    voices = json.loads((episode.out / "speaker_voices.f5.json").read_text(encoding="utf-8"))
+    standins = episode.references / "standins.json"
+    assert "S05" not in voices  # its lines have voices of their own
+    assert not standins.exists() or "Zed Zero" not in json.loads(standins.read_text(encoding="utf-8"))
+    assert script[1]["voice_assignment"]["kind"] == "subcluster"
+
+
+def test_a_line_whose_part_is_not_used_gets_one_twin_and_one_row(tmp_path: Path, donors: Path,
+                                                                 twin_fakes: _TwinFakes) -> None:
+    episode, _, _ = _split_episode(tmp_path, {"fallback": "donor", "donors_dir": str(donors)}, True)
+    # a person confirmed the speaker of line 1 (S05 at 0-2 s): stt.dub never uses a split row for it
+    (episode.out / "corrections.json").write_text(json.dumps({"1": {"speaker": "S05"}}), encoding="utf-8")
+    twin_fakes.tones = [(0.0, 2.0, 230.0), (40.0, 40.4, 250.0)]
+    script = _run_split(episode)
+    cues = json.loads((episode.out / "cue_voices.f5.json").read_text(encoding="utf-8"))["cues"]
+    keys = [(c["start"], c["end"]) for c in cues]
+    assert len(keys) == len(set(keys))  # one row per line
+    first = next(c for c in cues if c["start"] == 0)
+    assert first["kind"] == "donor_twin" and first["reason"] == "no_speaker_voice" and "tail" not in first
+    assert script[1]["voice"] == first["voice"] and script[1]["voice_assignment"]["kind"] == "donor_twin"
+    assert script[3]["voice_assignment"]["kind"] == "subcluster"  # the other lines of the part keep its clone

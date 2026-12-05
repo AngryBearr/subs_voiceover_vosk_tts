@@ -70,6 +70,7 @@ _CANONICAL_REASONS = {
     "unknown_gender": "unknown_gender",
     "no_speaker_voice": "generic_teratts", "own_voice_disabled": "generic_teratts",
     "generic_teratts": "generic_teratts",
+    "mixed_cluster_tail": "mixed_cluster",  # stt.voice_split: a line of a split speaker's voice too short to clone
 }
 GENDER_THRESHOLDS = {"confident_085": 0.85, "strict_090": 0.90}
 HIDDEN_DROPPED_S = 2.0  # a built own voice with this much speech dropped as another voice is listed
@@ -331,9 +332,12 @@ def voice_gender(cue: Mapping[str, Any], card: Mapping[str, Any] | None = None, 
     """The gender of the voice a line is spoken with (``"female"``, ``"male"`` or None when unknown).
 
     ``card``: the card of the line's speaker. ``assignment_kind`` / ``source_id`` (``classify_cue_voice``) say whose
-    voice it is: a reassigned line has the voice of the speaker ``source_id`` (looked up in ``speakers_by_id``), a
-    neutral, generic or donor clip is nobody's own voice (its file name, else the line's gender, tells), any other
-    clip is the speaker's own unless the line's gender was changed."""
+    voice it is: a part of a split mixed speaker (``subcluster`` / ``reassign``, ``stt.voice_split``) first takes the
+    ``voice_gender`` its ``voice_assignment`` records; a reassigned line has the voice of the lead
+    ``hero_speaker`` / ``source_id`` (a speaker id of ``speakers_by_id``, else a card's ``person_id``, ``name`` or
+    ``label_ru``), a ``subcluster`` line the own clone of one voice of a mixed cluster (never the cluster card's
+    gender: None when not recorded), a neutral, generic or donor clip is nobody's own voice (its file name, else the
+    line's gender, tells), any other clip is the speaker's own unless the line's gender was changed."""
     voice = str(cue.get("voice") or "")
     if voice.startswith(TERATTS):
         return "female" if "ru_f" in voice else "male" if "ru_m" in voice else None
@@ -342,8 +346,14 @@ def voice_gender(cue: Mapping[str, Any], card: Mapping[str, Any] | None = None, 
     if "fallback_male" in voice:
         return "male"
     own_gender = cue.get("gender") if cue.get("gender") in ("female", "male") else None
+    assignment = cue.get("voice_assignment")
+    assignment = assignment if isinstance(assignment, Mapping) else {}
+    if assignment_kind in ("subcluster", "reassign") and assignment.get("voice_gender") in ("female", "male"):
+        return str(assignment["voice_gender"])
+    if assignment_kind == "subcluster":
+        return None  # the clone of one voice of a mixed cluster: the cluster's card says nothing about it
     if assignment_kind == "reassign":
-        target = (speakers_by_id or {}).get(str(source_id or ""), {}).get("gender")
+        target = _lead_gender(speakers_by_id or {}, assignment.get("hero_speaker"), source_id)
         return target if target in ("female", "male") else own_gender
     if assignment_kind in ("neutral", "generic", "donor_twin"):
         return _filename_gender(voice) or own_gender
@@ -351,6 +361,23 @@ def voice_gender(cue: Mapping[str, Any], card: Mapping[str, Any] | None = None, 
         speaker_gender = (card or {}).get("gender")
         return speaker_gender if speaker_gender in ("female", "male") else own_gender
     return own_gender
+
+
+def _lead_gender(speakers_by_id: Mapping[str, Mapping[str, Any]], hero_speaker: object,
+                 source_id: object) -> str | None:
+    """The card gender of the lead whose voice a reassigned line has: by ``hero_speaker`` (their speaker id), else
+    ``source_id`` as a speaker id, a ``person_id``, a ``name`` or a ``label_ru``; None when no card is found."""
+    for sid in (hero_speaker, source_id):
+        card = speakers_by_id.get(str(sid or "")) if sid else None
+        if isinstance(card, Mapping):
+            return card.get("gender") if card.get("gender") in ("female", "male") else None
+    wanted = str(source_id or "").strip()
+    if wanted:
+        for card in speakers_by_id.values():
+            if isinstance(card, Mapping) and any(str(card.get(k) or "").strip() == wanted
+                                                 for k in ("person_id", "name", "label_ru")):
+                return card.get("gender") if card.get("gender") in ("female", "male") else None
+    return None
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -744,11 +771,13 @@ def load_own_voice(episode_dir: Path, speakers_by_id: Mapping[str, Mapping[str, 
         return own_voice.same_person(dict(person) if isinstance(person, Mapping) else None,
                                      person_now(speakers_by_id.get(sid)))
 
-    ids = {str(sid) for sid in report} | ({p.stem for p in folder.glob("*.json") if p.name != own_voice.REPORT}
-                                          if folder.is_dir() else set())
+    ids = {str(sid) for sid in report if "@" not in str(sid)} | (
+        {p.stem for p in folder.glob("*.json") if _speaker_file(p)} if folder.is_dir() else set())
     entries: dict[str, dict[str, Any]] = {}
     for sid in sorted(ids):
         meta = _optional_json(folder / f"{sid}.json")
+        if isinstance(meta, dict) and meta.get("subcluster") is not None:
+            continue  # a part of a split speaker (stt.voice_split), not a speaker's own voice
         meta = dict(meta) if isinstance(meta, dict) and mine(sid, meta) else {}
         entry = report.get(sid)
         if isinstance(entry, Mapping) and mine(sid, entry):
@@ -758,6 +787,15 @@ def load_own_voice(episode_dir: Path, speakers_by_id: Mapping[str, Mapping[str, 
         elif "ranges" in meta:
             entries[sid] = {**meta, "status": "built"}
     return entries
+
+
+def _speaker_file(path: Path) -> bool:
+    """``own_voice/<sid>.json`` of a whole speaker: not ``report.json`` or ``split.json`` and not a part of a split
+    speaker (``<sid>@<first start ms>.json``, ``stt.voice_split``)."""
+    from stt import own_voice
+    from stt.voice_split import SPLIT_REPORT
+
+    return path.name not in (own_voice.REPORT, SPLIT_REPORT) and "@" not in path.stem
 
 
 def audit_own_voice(rows: Sequence[Mapping[str, Any]], entries: Mapping[str, Mapping[str, Any]],

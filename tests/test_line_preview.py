@@ -352,3 +352,388 @@ def test_merged_unit_does_not_play_whole_and_slices_member_without_track(tmp_pat
     _wav(vo / "export" / "track.wav", 12.0, -0.4)
     _, dub_track, _ = edits.line_audio(str(folder.parent), "ep", 1, ["f5"])
     assert dub_track is not None and float(np.mean(dub_track[1])) == pytest.approx(-0.4, abs=1e-3)
+
+
+# ---------------------------------------------------------------- per-line voices (cue_voices.f5.json)
+
+MALE = "/clips/male.wav#mmm"
+FEMALE = "/clips/female.wav#fff"
+
+
+def _planned(folder: Path, voices: dict[str, Any], settings: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    """The episode's lines as ``stt.dub.plan`` voices them (the dubbing script), by line number: the same files and
+    settings the preview reads."""
+    from stt import dub
+
+    records, skip, corrected = dub.load_records(folder)
+    own = folder / "speaker_voices.f5.json"
+    meta = folder / "speaker_voices.f5.meta.json"
+    on_screen = settings.get("on_screen") or {}
+    voiced, _ = dub.plan(
+        records, voices, interjections="keep", skip=skip, corrected=corrected,
+        speaker_voices=json.loads(own.read_text(encoding="utf-8")) if own.exists() else None,
+        speaker_voice_meta=dub.load_speaker_voice_meta(meta) if meta.exists() else None,
+        cue_voices=dub.load_cue_voices(folder / "cue_voices.f5.json",
+                                       cues=json.loads((folder / "subs.ru.json").read_text(encoding="utf-8"))),
+        on_screen_voice=str(on_screen.get("voice", "text")),
+        neutral_gender=str(on_screen.get("neutral_gender", "male")),
+        fill_voice=str((settings.get("fill") or {}).get("voice", "neutral")))
+    return {int(r["source_index"]): r for r in voiced}
+
+
+def _cue_episode(tmp_path: Path) -> Path:
+    """The episode of `_episode` whose script voices only line 3 (and one more male line on the generic male voice):
+    lines 1 (Jeff, his own clip) and 2 (Julie, no clip) are resolved by the rules, not taken from the script."""
+    folder = _episode(tmp_path)
+    subs = json.loads((folder / "subs.ru.json").read_text(encoding="utf-8"))
+    _write(folder / "dub.ru.f5.json", [
+        {**subs[2], "index": 1, "source_index": 3, "voice": FEMALE},
+        {"index": 2, "source_index": 99, "start": 90000, "end": 91000, "text": ["Да."], "speaker": "S09",
+         "gender": "male", "voice": MALE}])
+    return folder
+
+
+def _cues(folder: Path, rows: list[dict[str, Any]], **extra: Any) -> None:
+    _write(folder / "cue_voices.f5.json", {"schema": "cue-voices-v1", **extra, "cues": rows})
+
+
+def _clip(tmp_path: Path, name: str) -> str:
+    return _wav(tmp_path / "cue_clips" / f"{name}.ru.wav", 0.5) + "#abc"
+
+
+def test_line_clone_of_cue_voices_wins_over_the_speaker_voice(tmp_path: Path) -> None:
+    folder = _cue_episode(tmp_path)
+    assert lp.resolve_voice(folder, "f5", 1, "S01", "male") == (JEFF, "свой голос говорящего")
+    assert lp.resolve_voice(folder, "f5", 2, "S02", "female") == (FEMALE, "общий женский голос")
+    sub, hero = _clip(tmp_path, "S02@4000"), _clip(tmp_path, "Jeff Probst")
+    _cues(folder, [
+        {"start": 4000, "end": 6000, "voice": sub, "kind": "subcluster", "source_id": "S02@4000", "gender": "female",
+         "speaker": "S02"},
+        {"start": 1000, "end": 3000, "voice": hero, "kind": "reassign", "source_id": "Jeff Probst", "gender": "male",
+         "speaker": "S01"}])
+    voice, note = lp.resolve_voice(folder, "f5", 2, "S02", "female")
+    assert voice == sub and "подкластер S02@4000" in note
+    voice, note = lp.resolve_voice(folder, "f5", 1, "S01", "male")  # not Jeff's clip of speaker_voices
+    assert voice == hero and "героя Jeff Probst" in note and "переназначена" in note
+    # the line is found by its time, not by its number: another time has no entry
+    _cues(folder, [{"start": 4001, "end": 6000, "voice": sub, "kind": "subcluster", "gender": "female"}])
+    assert lp.resolve_voice(folder, "f5", 2, "S02", "female")[0] == FEMALE
+    # other engines never read the ESpeech file
+    _cues(folder, [{"start": 4000, "end": 6000, "voice": sub, "kind": "subcluster", "gender": "female"}])
+    _write(folder / "dub.ru.vosk.json", [{"index": 1, "source_index": 3, "gender": "female", "voice": 49}])
+    assert lp.resolve_voice(folder, "vosk", 2, "S02", "female")[0] == 49
+
+
+def test_donor_twin_of_cue_voices_is_used_only_without_a_speaker_voice(tmp_path: Path) -> None:
+    folder = _cue_episode(tmp_path)
+    twin = _clip(tmp_path, "donor_f")
+    _cues(folder, [  # no "kind": files written before it was added hold donor twins
+        {"start": 4000, "end": 6000, "voice": twin, "source_id": "ref:donor_f", "gender": "female", "speaker": "S02"},
+        {"start": 1000, "end": 3000, "voice": twin, "kind": "donor_twin", "source_id": "ref:donor_m",
+         "gender": "male", "speaker": "S01"}])
+    voice, note = lp.resolve_voice(folder, "f5", 2, "S02", "female")
+    assert voice == twin and "донор" in note
+    assert lp.resolve_voice(folder, "f5", 1, "S01", "male") == (JEFF, "свой голос говорящего")
+    # a twin of another gender than the line's is never used
+    _cues(folder, [{"start": 4000, "end": 6000, "voice": twin, "kind": "donor_twin", "gender": "male"}])
+    assert lp.resolve_voice(folder, "f5", 2, "S02", "female")[0] == FEMALE
+
+
+def test_stale_cue_voices_and_missing_clips_are_ignored(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    from stt.acoustic import cues_fingerprint
+
+    folder = _cue_episode(tmp_path)
+    sub = _clip(tmp_path, "S02@4000")
+    row = {"start": 4000, "end": 6000, "voice": sub, "kind": "subcluster", "source_id": "S02@4000", "gender": "female"}
+    subs = json.loads((folder / "subs.ru.json").read_text(encoding="utf-8"))
+    _cues(folder, [row], cues_sha1=cues_fingerprint(subs))
+    assert lp.resolve_voice(folder, "f5", 2, "S02", "female")[0] == sub
+    _cues(folder, [row], cues_sha1="0123456789ab")  # made for other lines
+    with caplog.at_level("WARNING", logger=lp.log.name):
+        assert lp.resolve_voice(folder, "f5", 2, "S02", "female") == (FEMALE, "общий женский голос")
+    assert "stale" in caplog.text
+    _cues(folder, [row])
+    Path(sub.split("#")[0]).unlink()  # the clip was removed since
+    assert lp.resolve_voice(folder, "f5", 2, "S02", "female") == (FEMALE, "общий женский голос")
+    (folder / "cue_voices.f5.json").write_text("{broken", encoding="utf-8")
+    assert lp.resolve_voice(folder, "f5", 2, "S02", "female") == (FEMALE, "общий женский голос")
+    _write(folder / "cue_voices.f5.json", {"schema": "cue-voices-v1"})  # no cue list
+    assert lp.resolve_voice(folder, "f5", 2, "S02", "female") == (FEMALE, "общий женский голос")
+
+
+@pytest.mark.parametrize("kind", ["subcluster", "reassign", "donor_twin"])
+def test_speaker_or_gender_changed_by_hand_drops_the_line_voice(tmp_path: Path, kind: str) -> None:
+    folder = _cue_episode(tmp_path)
+    clip = _clip(tmp_path, "line2")
+    _cues(folder, [{"start": 4000, "end": 6000, "voice": clip, "kind": kind, "source_id": "X", "gender": "female",
+                    "speaker": "S02"}])
+    assert lp.resolve_voice(folder, "f5", 2, "S02", "female")[0] == clip
+    # another speaker chosen in the form: their voice, not the old speaker's line voice
+    assert lp.resolve_voice(folder, "f5", 2, "S01", "male") == (JEFF, "свой голос говорящего")
+    # ... a speaker without a voice: the generic one; only the donor picked for this very line stays (as stt.dub
+    # does: it was matched to the line's sound, not to the old speaker)
+    assert lp.resolve_voice(folder, "f5", 2, "S03", "female") == (
+        (clip, "студийный донор, подобранный для этой реплики") if kind == "donor_twin"
+        else (FEMALE, "общий женский голос"))
+    # another gender chosen in the form: the generic voice of that gender
+    assert lp.resolve_voice(folder, "f5", 2, "S02", "male") == (MALE, "общий мужской голос")
+    # the same once the gender is saved in corrections.json, even with an entry of the new gender
+    _write(folder / "corrections.json", {"2": {"gender": "male"}})
+    _cues(folder, [{"start": 4000, "end": 6000, "voice": clip, "kind": kind, "source_id": "X", "gender": "male",
+                    "speaker": "S02"}])
+    assert lp.resolve_voice(folder, "f5", 2, "S02", "male") == (MALE, "общий мужской голос")
+
+
+def test_neutral_line_keeps_the_neutral_voice_unless_corrected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = _cue_episode(tmp_path)
+    subs = json.loads((folder / "subs.ru.json").read_text(encoding="utf-8"))
+    subs[1]["fill"] = True
+    _write(folder / "subs.ru.json", subs)
+    sub = _clip(tmp_path, "S02@4000")
+    _cues(folder, [{"start": 4000, "end": 6000, "voice": sub, "kind": "subcluster", "gender": "female"}])
+    settings = {"fill": {"voice": "neutral"}, "on_screen": {"voice": "text", "neutral_gender": "male"}}
+    monkeypatch.setattr(lp, "_layered_config", lambda _folder: settings)
+    voice, note = lp.resolve_voice(folder, "f5", 2, "S02", "female")
+    assert voice == MALE and "нейтральный" in note
+    settings["fill"]["voice"] = "speaker"  # filled lines are said by their speaker: the line's own clone
+    assert lp.resolve_voice(folder, "f5", 2, "S02", "female")[0] == sub
+    settings["fill"]["voice"] = "neutral"
+    # a person named the speaker: no neutral voice, and no part of the split speaker either (the person decided who
+    # speaks); the same voice as the dubbing script gives the line
+    _write(folder / "corrections.json", {"2": {"speaker": "S02"}})
+    planned = _planned(folder, {"male": MALE, "female": FEMALE, "unknown": MALE}, settings)
+    assert lp.resolve_voice(folder, "f5", 2, "S02", "female") == (FEMALE, "общий женский голос")
+    assert planned[2]["voice"] == FEMALE and planned[2]["voice_assignment"]["kind"] == "generic"
+    (folder / "corrections.json").unlink()
+    subs[1].pop("fill")
+    subs[1]["on_screen"] = True  # a captioned line
+    _write(folder / "subs.ru.json", subs)
+    assert lp.resolve_voice(folder, "f5", 2, "S02", "female")[0] == MALE
+    assert lp.resolve_voice(folder, "f5", 2, "S01", "male") == (JEFF, "свой голос говорящего")  # speaker changed
+
+
+def test_preview_says_where_the_voice_came_from(tmp_path: Path) -> None:
+    folder = _cue_episode(tmp_path)
+    sub = _clip(tmp_path, "S02@4000")
+    _cues(folder, [{"start": 4000, "end": 6000, "voice": sub, "kind": "subcluster", "source_id": "S02@4000",
+                    "gender": "female"}])
+    made = _wav(tmp_path / "tts" / "line2.wav", 0.7)
+    voices: list[Any] = []
+
+    def runner(command: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        job = json.loads(Path(command[3]).read_text(encoding="utf-8"))
+        voices.append(job["voice"])
+        Path(job["result"]).write_text(json.dumps({"path": made, "tts_text": "Аг+а.", "speech_sec": 0.7,
+                                                   "cached": False, "error": None}), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    wav, message = lp.preview_line(folder, 2, "Ага.", "S02", "female", "f5", root=tmp_path / "previews",
+                                   runner=runner)
+    assert wav == Path(made) and voices == [sub] and "подкластер S02@4000" in message
+    # a line played with the voice of the script names where the script took it
+    dub = json.loads((folder / "dub.ru.f5.json").read_text(encoding="utf-8"))
+    dub[0]["voice_assignment"] = {"kind": "donor_twin", "source_id": "ref:donor_f", "reason": "no_speaker_voice"}
+    _write(folder / "dub.ru.f5.json", dub)
+    assert lp.resolve_voice(folder, "f5", 3, "S02", "female") == (FEMALE, "голос из озвучки серии: донор")
+
+
+# ---------------------------------------------------------------- the preview and the dubbing script pick one voice
+
+S09_OWN = "/clips/S09.wav#999"
+S15_OWN = "/clips/S15.wav#151"
+PARITY_LINES = (  # number, speaker, gender
+    (1, "S01", "male"), (2, "S15", "female"), (3, "S15", "female"), (4, "S09", "unknown"), (5, "S09", "unknown"),
+    (6, "S15", "unknown"), (7, "S15", "female"), (8, "S02", "female"), (9, "S02", "female"), (10, "S15", "female"))
+
+
+class Parity:
+    """An episode with a split mixed speaker, where ``stt.dub.plan`` (track A) and ``ui.line_preview.resolve_voice``
+    (track B) are run on the same files."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from voiceover.engine_f5 import voice_id
+
+        self.tmp_path = tmp_path
+        self.folder = tmp_path / "out" / "ep"
+        subs = [{"index": n, "start": 3000 * n - 2000, "end": 3000 * n, "duration": 2000, "text": [f"Реплика {n}."],
+                 "text_en": [f"Line {n}."], "speaker": speaker, "speaker_name": speaker, "gender": gender,
+                 "window_ms": 2500} for n, speaker, gender in PARITY_LINES]
+        _write(self.folder / "subs.ru.json", subs)
+        _write(self.folder / "speakers.json", [
+            {"id": "S01", "name": "Jeff Probst", "gender": "male", "cues": 1},
+            {"id": "S02", "name": "Julie", "gender": "female", "cues": 2},
+            {"id": "S09", "name": None, "gender": "unknown", "cues": 2},
+            {"id": "S15", "name": None, "gender": "female", "cues": 5, "hidden_built": True}])
+        _write(self.folder / "speaker_voices.f5.json", {"S01": JEFF, "S09": S09_OWN, "S15": S15_OWN})
+        generic = {g: voice_id(_wav(tmp_path / "generic" / f"{g}.wav", 0.5)) for g in ("male", "female")}
+        self.voices: dict[str, Any] = {**generic, "unknown": generic["male"]}
+        self.settings: dict[str, Any] = {
+            "voiceover": {"engines": {"f5": {"voices": {g: v.split("#")[0] for g, v in generic.items()}}}},
+            "fill": {"voice": "neutral"}, "on_screen": {"voice": "text", "neutral_gender": "male"}}
+        monkeypatch.setattr(lp, "_layered_config", lambda _folder: self.settings)
+        self.clips = {name: _clip(tmp_path, name) for name in ("S15@4000", "Jeff Probst", "S09@10000", "Julie",
+                                                               "donor_f", "S02@22000", "S02@25250")}
+        self.rows: list[dict[str, Any]] = [
+            self.row(2, "subcluster", "S15@4000", "male", "S15"),  # a male voice inside the female S15
+            self.row(3, "reassign", "Jeff Probst", "male", "S15", hero_speaker="S01"),  # the host inside S15
+            self.row(4, "subcluster", "S09@10000", "female", "S09"),  # a female voice inside the unknown S09
+            self.row(5, "reassign", "Julie", "female", "S09", hero_speaker="S02"),
+            {"start": 16000, "end": 18000, "voice": None, "kind": "tail", "gender": "male", "speaker": "S15",
+             "reason": "mixed_cluster_tail"},  # line 6: a voice of S15 too short to clone
+            {**self.row(7, "donor_twin", "donor_f", "female", "S15"), "source_id": "ref:donor_f", "tail": True},
+            self.row(8, "subcluster", "S02@22000", "female", "S02"),
+            # line 9 at the time its correction gives it (the file is made from the corrected lines)
+            {**self.row(9, "subcluster", "S02@25250", "female", "S02"), "start": 25250, "end": 27500}]
+        _cues(self.folder, self.rows)
+
+    def row(self, line: int, kind: str, clip: str, gender: str, speaker: str, **extra: Any) -> dict[str, Any]:
+        return {"start": 3000 * line - 2000, "end": 3000 * line, "voice": self.clips[clip], "kind": kind,
+                "source_id": clip, "gender": gender, "speaker": speaker, **extra}
+
+    def planned(self) -> dict[int, dict[str, Any]]:
+        return _planned(self.folder, self.voices, self.settings)
+
+    def write_script(self, planned: dict[int, dict[str, Any]]) -> None:
+        _write(self.folder / "dub.ru.f5.json", [planned[n] for n in sorted(planned)])
+
+    def previewed(self, line: int) -> Any:
+        """The voice of the preview for the line as the form opens it (an unknown gender is shown as male)."""
+        from stt.dub import load_records
+
+        record = next(r for r in load_records(self.folder)[0] if r["index"] == line)
+        gender = "female" if record.get("gender") == "female" else "male"
+        return lp.resolve_voice(self.folder, "f5", line, record.get("speaker"), gender)[0]
+
+    def check(self, lines: tuple[int, ...] = tuple(n for n, _, _ in PARITY_LINES)) -> dict[int, Any]:
+        """The voice of every line, the same in the script and in the preview."""
+        planned = self.planned()
+        voices = {n: planned[n]["voice"] for n in lines}
+        assert {n: self.previewed(n) for n in lines} == voices
+        return voices
+
+
+@pytest.fixture
+def parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Parity:
+    return Parity(tmp_path, monkeypatch)
+
+
+def test_parity_parts_of_a_split_speaker_of_the_other_gender(parity: Parity) -> None:
+    clips, generic = parity.clips, parity.voices
+    expected = {
+        1: JEFF,  # an ordinary line: the speaker's own voice
+        2: clips["S15@4000"],  # the male part of the female S15, not S15's clip
+        3: clips["Jeff Probst"],  # the host heard inside S15
+        4: clips["S09@10000"],  # the female part of the unknown S09 (the form says "male" for an unknown gender)
+        5: clips["Julie"],
+        6: generic["male"],  # the tail without a voice: not S15's clip, the generic voice of the gender heard
+        7: clips["donor_f"],  # the tail with a donor twin: not S15's clip either
+        8: clips["S02@22000"],
+        9: generic["female"],  # its row is at another time (see the timing test)
+        10: S15_OWN}  # a line of S15 with no row keeps S15's voice
+    assert parity.check() == expected  # before the episode is dubbed: every voice comes from the rules
+    planned = parity.planned()
+    assert [planned[n]["voice_assignment"]["kind"] for n in (2, 3, 4, 5, 6, 7)] == [
+        "subcluster", "reassign", "subcluster", "reassign", "generic", "donor_twin"]
+    assert planned[6]["voice_assignment"]["reason"] == "mixed_cluster_tail" and planned[6]["gender"] == "unknown"
+    parity.write_script(planned)  # dubbed: the lines play with the voices of the script
+    assert parity.check() == expected
+    assert lp.resolve_voice(parity.folder, "f5", 4, "S09", "male") == (clips["S09@10000"],
+                                                                       "голос из озвучки серии: подкластер")
+
+
+def test_parity_notes_name_the_part_and_the_tail(parity: Parity) -> None:
+    folder = parity.folder
+    assert "подкластер S15@4000" in lp.resolve_voice(folder, "f5", 2, "S15", "female")[1]
+    note = lp.resolve_voice(folder, "f5", 3, "S15", "female")[1]
+    assert "героя Jeff Probst" in note and "переназначена" in note
+    assert "подкластер S09@10000" in lp.resolve_voice(folder, "f5", 4, "S09", "male")[1]
+    note = lp.resolve_voice(folder, "f5", 6, "S15", "male")[1]
+    assert note.startswith("общий мужской голос") and "смешанного говорящего" in note
+    assert lp.resolve_voice(folder, "f5", 7, "S15", "female")[1] == "студийный донор, подобранный для этой реплики"
+    assert lp.resolve_voice(folder, "f5", 10, "S15", "female") == (S15_OWN, "свой голос говорящего")
+
+
+def test_parity_tail_whose_donor_clip_is_gone_still_takes_the_speaker_voice_away(parity: Parity) -> None:
+    Path(parity.clips["donor_f"].split("#")[0]).unlink()
+    # the script names the clip whatever is on disk; the preview cannot play it and falls to the generic voice,
+    # never back to S15's own clip
+    assert parity.previewed(7) == parity.voices["female"]
+    Path(parity.clips["S15@4000"].split("#")[0]).unlink()  # a part's clip is gone: the row is dropped
+    assert parity.previewed(2) == S15_OWN
+
+
+def test_parity_saved_speaker_correction_drops_the_part_also_with_an_older_script(parity: Parity) -> None:
+    old = parity.planned()
+    assert old[8]["voice"] == parity.clips["S02@22000"] and parity.previewed(8) == old[8]["voice"]
+    _write(parity.folder / "corrections.json", {"8": {"speaker": "S02"}})  # a person says who speaks
+    assert parity.check()[8] == parity.voices["female"]  # not the part's clone: the person decided
+    parity.write_script(old)  # a script made before the correction still holds the part's clone
+    assert old[8]["voice_assignment"]["kind"] == "subcluster"
+    assert parity.check()[8] == parity.voices["female"]
+    parity.write_script(parity.planned())  # dubbed again: the script is current, its voice is played
+    assert parity.check()[8] == parity.voices["female"]
+    assert lp.resolve_voice(parity.folder, "f5", 8, "S02", "female")[1].startswith("голос из озвучки серии")
+
+
+def test_parity_saved_speaker_and_gender_corrections_on_split_lines(parity: Parity) -> None:
+    old = parity.planned()
+    _write(parity.folder / "corrections.json", {"2": {"speaker": "S01"}, "3": {"gender": "male"},
+                                                "4": {"gender": "female"}, "7": {"speaker": "S15"}})
+    expected = {2: JEFF,  # given to the host: his own voice, not the part of S15
+                3: parity.voices["male"],  # S15 said to be male here: the generic male voice
+                4: S09_OWN,  # the unknown S09 said to be female: S09's voice, not the part
+                7: S15_OWN}  # said by a person to be S15: the tail no longer applies, S15's own voice does
+    for script in (None, old, "new"):  # not dubbed, an older script, dubbed again
+        if script is not None:
+            parity.write_script(old if script is old else parity.planned())
+        voices = parity.check()
+        assert {n: voices[n] for n in expected} == expected, script
+
+
+def test_parity_form_edits_sound_as_they_will_once_saved(parity: Parity) -> None:
+    """A speaker / gender chosen in the form and not saved yet: the voice the script gives after saving it."""
+    folder = parity.folder
+    cases = [(2, "S01: Jeff Probst (male)", "Женский", "S01", "female"),  # the radio left as it was
+             (2, "S15: ? (female)", "Мужской", "S15", "male"),
+             (4, "S09: ? (unknown)", "Женский", "S09", "female"),
+             (4, "S02: Julie (female)", "Мужской", "S02", "male"),
+             (8, "S09: ? (unknown)", "Женский", "S09", "female"),
+             (10, "S01: Jeff Probst (male)", "Мужской", "S01", "male")]
+    for line, choice, radio, speaker, gender in cases:
+        heard = lp.resolve_voice(folder, "f5", line, speaker, gender)[0]
+        edits.save_line(str(folder.parent), "ep", line, f"Реплика {line}.", choice, radio, False)
+        assert (folder / "corrections.json").exists(), (line, choice, radio)
+        assert heard == parity.planned()[line]["voice"], (line, choice, radio)
+        (folder / "corrections.json").unlink()
+
+
+def test_parity_timing_only_correction_keeps_the_part(parity: Parity) -> None:
+    _write(parity.folder / "corrections.json", {"9": {"start": 25250, "end": 27500}, "2": {"text": ["Другой текст."]}})
+    voices = parity.check()
+    assert voices[9] == parity.clips["S02@25250"] and voices[2] == parity.clips["S15@4000"]
+    parity.write_script(parity.planned())
+    assert parity.check() == voices
+
+
+def test_generic_voice_is_never_a_line_or_speaker_voice_of_the_script(parity: Parity) -> None:
+    folder, clips, generic = parity.folder, parity.clips, parity.voices
+    line = {"start": 0, "end": 1, "text": ["Да."], "speaker": "S15", "gender": "female"}
+    kinds = {"subcluster": clips["S15@4000"], "reassign": clips["Julie"], "donor_twin": clips["donor_f"],
+             "own": "/clips/own.wav#1", "bank": "/clips/bank.wav#1", "standin": "teratts:ru_f1", "host": "ru_f2",
+             "manual": "/clips/manual.wav#1", "neutral": "/clips/neutral.wav#1"}
+    records = [{**line, "index": n, "voice": voice, "voice_assignment": {"kind": kind, "source_id": "x"}}
+               for n, (kind, voice) in enumerate(kinds.items(), start=1) for _ in range(3)]
+    assert lp._generic_voice(folder, "f5", "female", records, {}) == generic["female"]  # the setting, none of them
+    records.append({**line, "index": 90, "voice": FEMALE, "voice_assignment": {"kind": "generic", "source_id": FEMALE}})
+    assert lp._generic_voice(folder, "f5", "female", records, {}) == FEMALE  # one generic line outweighs them all
+    # a script that does not say where voices came from: no speaker's voice, no clone
+    legacy = [{**line, "index": 1, "voice": "/season/own_voice/S15.ru.wav#1"},
+              {**line, "index": 2, "voice": "/season/clips/S15@4000.ru.wav#1"}, {**line, "index": 3, "voice": S15_OWN}]
+    assert lp._generic_voice(folder, "f5", "female", legacy, {"S15": S15_OWN}) == generic["female"]
+    assert lp._generic_voice(folder, "f5", "female", [*legacy, {**line, "index": 4, "voice": FEMALE}],
+                             {"S15": S15_OWN}) == FEMALE
+    # the voices the script was made with (its report) come first
+    _write(folder / "dub.report.f5.json", {"voices": {"male": MALE, "female": "/clips/safe_f.wav#5", "unknown": MALE}})
+    assert lp._generic_voice(folder, "f5", "female", records, {}) == "/clips/safe_f.wav#5"
+    assert lp._generic_voice(folder, "f5", "male", records, {}) == MALE
+    assert lp._generic_voice(folder, "f5", "female", [], {}) == generic["female"]  # no script: its report is not read

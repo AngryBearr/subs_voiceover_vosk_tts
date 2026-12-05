@@ -709,6 +709,19 @@ A Russian line must not run ahead of the English speech. What keeps it in sync:
   `<episode>/own_voice/<sid>.wav` (prompt) + `.json` (ranges, cosines, the `sample` block with the text, scores and the
   prompt's hash) and `<sid>.ru.wav` + `<sid>.ru.txt` (the Russian sample); the same prompt and text reuse the sample
   without running X-Voice again. `stt.run` stops at the start without `xvoice_env` when the option is on (preflight).
+  **Split of mixed speakers (`own_voice.split_mixed`, off by default).** With `"split_mixed": true` (and `enabled`)
+  a speaker cluster that holds several people is split per line (`stt/voice_split.py`) instead of getting one
+  fallback voice. Triggers: the own voice failed as mixed (`mixed_skipped`); a speaker of unknown gender whose lines
+  hold several voices (`unknown_heterogeneous`; one that is one voice simply gets an own voice); a built own voice that
+  dropped 3+ s of another voice (`hidden_built`: its main voice keeps the clone, and each other voice is split off
+  only when the phone band and a second signal agree, `stt.cluster_split.should_split_cluster`: each half 3+ s and
+  15%+ of the speech). The lines are grouped by voice (resnet293-ft prints, phone-band merge of one voice on two
+  microphones, short lines follow their neighbours); a group like a known lead of the same sure gender takes that
+  lead's voice (`reassign`, never with `merge_identities: false`), a group with `min_s` of clean speech gets its own
+  Russian sample (`own_voice/<sid>@<first start ms>.*`, `subcluster`), the rest are tails (a per-line donor twin in
+  donor mode, else the generic voice of their gender). Per-line voices go to `cue_voices.f5.json` (read by `stt.dub`
+  and the line preview; a line a person fixed keeps the fix), the decisions to `own_voice/split.json`. Off: nothing
+  of this runs and `dub.ru.f5.json` is byte-identical.
   **Stitched clips.** When no single 5-9 s solo stretch of a person passes the checks, the export tries one clip
   stitched from several shorter solo cues (at least two, 1.5 s each or longer, 0.4 s of silence between them) with
   the same checks; the index entry has `"stitched": true` and `"pieces"`. `stt.voice_bank --export ... --no-stitch`

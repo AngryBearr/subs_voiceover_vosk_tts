@@ -27,6 +27,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable
 
@@ -218,16 +219,55 @@ def _native(voice: Any, donors_dir: Path | None) -> Any:
     return resolve_voice_spec(voice, donors_dir=donors_dir) if is_ref_spec(voice) else voice
 
 
+GENERIC_KINDS = ("generic",)  # ``voice_assignment`` kinds of a script line on the generic voice of its own gender
+
+
+def _is_generic_record(record: dict[str, Any], taken: set[str]) -> bool:
+    """Whether a script line is on the generic voice of its gender. A script that says where voices came from
+    (``voice_assignment``) is believed: only ``generic`` counts, never a speaker's or a line's own voice (``bank``,
+    ``own``, ``subcluster``, ``reassign``, ``donor_twin``, ``standin``, ``host``, ``manual``); a ``neutral`` line is
+    left out too, its voice is of the neutral gender and not of the line's. An older script: any voice that is not a
+    speaker's (``taken``) and is not a clone (``own_voice`` folder, ``<speaker>@<time>`` clip)."""
+    assignment = record.get("voice_assignment")
+    if isinstance(assignment, dict):
+        return assignment.get("kind") in GENERIC_KINDS
+    voice = record["voice"]
+    text = str(voice).replace("\\", "/")
+    return json.dumps(voice, ensure_ascii=False) not in taken and "@" not in text and "/own_voice/" not in text
+
+
+def _report_voice(folder: Path, engine: str, gender: str, donors_dir: Path | None) -> Any:
+    """The generic voice of ``gender`` the last dubbing script was made with (``voices`` of
+    ``dub.report.<engine>.json``: exactly what ``stt.dub`` used, e.g. the donor that sounds like no lead), else
+    ``None``."""
+    path = folder / f"dub.report.{engine}.json"
+    if not path.is_file():
+        return None
+    try:
+        report = _load(path)
+        voices = report.get("voices") if isinstance(report, dict) else None
+        voice = voices.get(gender) if isinstance(voices, dict) else None
+        return None if voice in (None, "", "auto") else _native(voice, donors_dir)
+    except (OSError, ValueError, KeyError) as error:
+        log.warning("generic voice of %s not read (%s): the script and the settings are used", path, error)
+        return None
+
+
 def _generic_voice(folder: Path, engine: str, gender: str, records: list[dict[str, Any]],
                    own: dict[str, Any]) -> Any:
-    """The engine's voice of a gender for people without their own: the one this episode's script gives them most,
-    else the setting (``voiceover.engines.<engine>.voices``; F5 "auto": the season's cloned Vosk sentence, or with
-    ``fallback: "donor"`` the default donor of the ESpeech library). The ESpeech mode and library are the ones of
-    `_f5_settings`: the episode's saved config first."""
+    """The engine's voice of a gender for people without their own: the one the last dubbing script was made with
+    (`_report_voice`), else the one this episode's script gives the lines on a generic voice most
+    (`_is_generic_record`), else the setting (``voiceover.engines.<engine>.voices``; F5 "auto": the season's cloned
+    Vosk sentence, or with ``fallback: "donor"`` the default donor of the ESpeech library). The ESpeech mode and
+    library are the ones of `_f5_settings`: the episode's saved config first."""
+    if records:
+        donors_dir = _donors_dir(_f5_settings(folder)) if engine == "f5" else None
+        reported = _report_voice(folder, engine, gender, donors_dir)
+        if reported is not None:
+            return reported
     taken = {json.dumps(v, ensure_ascii=False) for v in own.values()}
     counts = Counter(json.dumps(r["voice"], ensure_ascii=False) for r in records
-                     if r.get("gender") == gender and r.get("voice") is not None
-                     and json.dumps(r["voice"], ensure_ascii=False) not in taken)
+                     if r.get("gender") == gender and r.get("voice") is not None and _is_generic_record(r, taken))
     if counts:
         return json.loads(counts.most_common(1)[0][0])
     layered = (_layered_config(folder).get("voiceover") or {}).get("engines", {})
@@ -251,41 +291,243 @@ def _generic_voice(folder: Path, engine: str, gender: str, records: list[dict[st
     return voice_id(clip) if clip.is_file() else None
 
 
+def _generic_voices(folder: Path, engine: str, records: list[dict[str, Any]], own: dict[str, Any]) -> dict[str, Any]:
+    """``voices`` of ``stt.dub.resolve_line_voice``: the generic voice per gender (an unknown gender speaks in the
+    male one, as ``stt.dub.parse_voices`` sets it). A gender whose voice cannot be found is ``None`` (logged): the
+    line may not need it."""
+    found: dict[str, Any] = {}
+    for gender in GENDERS:
+        try:
+            found[gender] = _generic_voice(folder, engine, gender, records, own)
+        except (OSError, KeyError, ValueError) as error:
+            log.warning("no generic %s voice of %s for %s: %s", gender, engine, folder, error)
+            found[gender] = None
+    return {**found, "unknown": found["male"]}
+
+
+# Where a line's voice came from (``voice_assignment.kind`` of ``stt.dub``), in the words the UI shows.
+VOICE_KIND_RU: dict[str, str] = {
+    "bank": "банк", "own": "свой клон", "subcluster": "подкластер", "reassign": "герой (переназнач.)",
+    "donor_twin": "донор", "manual": "ручной", "neutral": "нейтральный", "teratts": "TeraTTS", "generic": "общий",
+    "standin": "замена", "host": "ведущий",
+}
+CUE_VOICES = "cue_voices.f5.json"  # per-line voices of the ESpeech track (``stt.episode_vo``)
+# what the speaker's own voice is, when it is not their clone (``voice_assignment.kind``)
+_OWN_VOICE_RU: dict[str, str] = {"standin": "замена", "host": "голос ведущего"}
+
+
+def _episode_lines(folder: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[int]]:
+    """(lines of ``subs.ru.json``, the same lines as ``stt.dub`` sees them: ``corrections.json`` applied, line numbers
+    a person gave a speaker or gender). No translation: three empty values."""
+    path = folder / "subs.ru.json"
+    if not path.is_file():
+        return [], [], set()
+    raw: list[dict[str, Any]] = _load(path)
+    try:
+        from stt.dub import load_records
+
+        lines, _, corrected = load_records(folder)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        log.warning("corrections of %s not applied for the preview (%s)", folder, error)
+        return raw, raw, set()
+    return raw, lines, set(corrected)
+
+
+def _cue_clip(entry: Mapping[str, Any], donors_dir: Path | None) -> Any:
+    """The voice of a ``cue_voices`` entry when its clip is still on disk, else ``None`` (logged)."""
+    voice = entry.get("voice")
+    try:
+        voice = _native(voice, donors_dir)
+    except (OSError, KeyError, ValueError) as error:
+        log.warning("cue voice %s not used: %s", entry.get("voice"), error)
+        return None
+    if isinstance(voice, str) and _resolve(voice.split("#", 1)[0]).is_file():
+        return voice
+    log.warning("cue voice %s not used: its clip is not on disk", entry.get("voice"))
+    return None
+
+
+def _line_cue_voices(folder: Path, raw: list[dict[str, Any]], lines: list[dict[str, Any]], record: Mapping[str, Any],
+                     donors_dir: Path | None) -> dict[tuple[int, int], dict[str, Any]] | None:
+    """``cue_voices`` of ``stt.dub.resolve_line_voice`` for one line: its row of ``cue_voices.f5.json``
+    (``stt.dub.load_cue_voices``), found by the line's ``(start, end)`` in milliseconds (line numbers change, times
+    stay), with its voice as a clip on disk. A file whose ``cues_sha1`` is not the fingerprint of the episode's lines
+    (as saved or with the corrections applied) was made for other lines and is ignored. A ``tail`` row needs no voice
+    and is kept; a row whose clip is gone is dropped, unless it marks a ``tail``: then it stays as a voiceless
+    ``tail``, which still takes the mixed speaker's own voice away from the line."""
+    from stt.dub import TAIL_KIND, cue_key, load_cue_voices
+
+    path = folder / CUE_VOICES
+    if not path.is_file():
+        return None
+    try:
+        data = _load(path)
+        sha = data.get("cues_sha1") if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        sha = None  # `load_cue_voices` reports the unreadable file
+    if sha:
+        from stt.acoustic import cues_fingerprint
+
+        if str(sha) not in {cues_fingerprint(raw), cues_fingerprint(lines)}:
+            log.warning("%s is stale (made for other lines): per-line voices are not used in the preview", path)
+            return None
+    try:
+        key = cue_key(record)
+    except (KeyError, TypeError, ValueError):
+        return None
+    row = (load_cue_voices(path) or {}).get(key)
+    if row is None:
+        return None
+    if row.get("voice") and row.get("kind") != TAIL_KIND:
+        voice = _cue_clip(row, donors_dir)
+        if voice is not None:
+            row = {**row, "voice": voice}
+        elif row.get("tail"):
+            row = {**row, "kind": TAIL_KIND, "voice": None}
+        else:
+            return None
+    return {key: row}
+
+
+def _own_voices(own: dict[str, Any], speaker: str, donors_dir: Path | None) -> dict[str, Any]:
+    """``speaker_voices`` with the voice of ``speaker`` as a clip (``ref:<donor_id>`` resolved; the only entry
+    ``stt.dub.resolve_line_voice`` reads). A donor that is gone leaves the speaker without a voice (logged)."""
+    voice = own.get(speaker)
+    if not (isinstance(voice, str) and voice.startswith("ref:")):
+        return own
+    try:
+        return {**own, speaker: _native(voice, donors_dir)}
+    except (OSError, KeyError, ValueError) as error:
+        log.warning("voice %s of %s not used: %s", voice, speaker, error)
+        return {k: v for k, v in own.items() if k != speaker}
+
+
+def _script_note(record: dict[str, Any]) -> str:
+    """The note of a line played with the voice of the dubbing script, with where that voice came from."""
+    assignment = record.get("voice_assignment")
+    label = VOICE_KIND_RU.get(str(assignment.get("kind")), "") if isinstance(assignment, dict) else ""
+    return "голос из озвучки серии" + (f": {label}" if label else "")
+
+
+def _script_is_current(mine: Mapping[str, Any], record: Mapping[str, Any] | None, corrected: bool,
+                       speaker_id: str | None, gender: str) -> bool:
+    """Whether the voice of the script line ``mine`` is still the voice of the line as the form shows it: the same
+    speaker and gender (the form shows an unknown gender as male), and, for a line a person gave a speaker or gender
+    (``corrected``), a script made after that correction: the corrected speaker and gender, and no voice ``stt.dub``
+    never gives such a line (a part of a split mixed speaker, its tail, the neutral voice)."""
+    from stt.dub import SPLIT_KINDS, TAIL_KIND, TAIL_REASON
+
+    was = mine.get("gender")
+    if mine.get("speaker") != speaker_id:
+        return False
+    if record is None:
+        return was == gender
+    if was != gender and not (was == "unknown" and record.get("gender") == "unknown"
+                              and gender in ("male", "unknown")):
+        return False
+    if not corrected:
+        return True
+    assignment = mine.get("voice_assignment")
+    kind, reason = (assignment.get("kind"), assignment.get("reason")) if isinstance(assignment, dict) else (None, None)
+    return (mine.get("speaker") == record.get("speaker") and was == record.get("gender")
+            and bool(mine.get("gender_changed")) == bool(record.get("gender_changed"))
+            and kind not in (*SPLIT_KINDS, TAIL_KIND, "neutral") and reason != TAIL_REASON)
+
+
+def _form_record(record: Mapping[str, Any] | None, index: int, speaker_id: str | None, gender: str,
+                 card: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    """(the line as ``stt.dub`` would see it with the form's speaker and gender saved, whether the form changes
+    them). The rules are those of saving the form (``stt.subtitle_edit.changes``, ``stt.review.apply_corrections``):
+    a new speaker brings their own gender unless the gender was changed too, the form shows an unknown gender as
+    male (so "male" on such a line is no change), and ``gender_changed`` says the gender is not the speaker's. An
+    episode without a translation: a line of just this speaker and gender."""
+    card_gender = card.get("gender")
+    if record is None:
+        return {"index": index, "speaker": speaker_id, "gender": gender,
+                "gender_changed": card_gender in GENDERS and gender in GENDERS and card_gender != gender}, False
+    rec = dict(record)
+    shown = "female" if rec.get("gender") == "female" else "male"
+    asked = "female" if gender == "female" else "male"
+    new_speaker = speaker_id != rec.get("speaker")
+    new_gender = asked != shown and not (new_speaker and asked == card_gender)
+    if new_speaker:
+        rec["speaker"] = speaker_id
+        rec["gender"] = card.get("gender", rec.get("gender"))
+    if new_gender:
+        rec["gender"] = asked
+    if new_speaker or new_gender:
+        rec.pop("gender_by_voice", None)  # a person's speaker or gender wins over the voice's
+        rec["gender_changed"] = card_gender in GENDERS and rec.get("gender") != card_gender
+    return rec, new_speaker or new_gender
+
+
+def _voice_note(assignment: Mapping[str, Any], voice: Any, own_voice: Any, voices: Mapping[str, Any],
+                gender: Any) -> str:
+    """Where the voice ``stt.dub.resolve_line_voice`` picked came from, in the words the preview shows."""
+    from stt.dub import TAIL_REASON
+
+    kind, source = str(assignment.get("kind") or ""), str(assignment.get("source_id") or "").strip()
+    if assignment.get("scope") == "line":  # a voice of this line alone (``cue_voices.f5.json``)
+        if kind == "subcluster":
+            return "отдельный клон для части реплик этого говорящего" + (f" (подкластер {source})" if source else "")
+        if kind == "reassign":
+            return "голос героя" + (f" {source}" if source else "") + ": реплика переназначена ему по звучанию"
+        return "студийный донор, подобранный для этой реплики"
+    if kind == "neutral":
+        return "нейтральный голос (титр на экране или дозаполненная реплика)"
+    if own_voice is not None and voice == own_voice:
+        what = _OWN_VOICE_RU.get(kind)
+        return "свой голос говорящего" + (f" ({what})" if what else "")
+    female = voice == voices.get("female") and (voice != voices.get("male") or gender == "female")
+    note = f"общий {'женский' if female else 'мужской'} голос"
+    if assignment.get("reason") == TAIL_REASON:
+        note += " (реплика смешанного говорящего, для её голоса нет своего клона)"
+    return note
+
+
 def resolve_voice(folder: Path, engine: str, index: int, speaker_id: str | None, gender: str) -> tuple[Any, str]:
-    """(voice, where it comes from) of a line said by ``speaker_id`` in the voice of ``gender``, by the rules of
-    ``stt.dub``: the voice-over's own voice while the speaker and gender are those of the script, else the speaker's
-    own voice (``speaker_voices.<engine>.json``) unless the gender differs from the speaker's, else the generic one."""
+    """(voice, where it comes from) of a line said by ``speaker_id`` in the voice of ``gender``. The voice-over's own
+    voice while the script is still current for that speaker and gender (`_script_is_current`); else the voice
+    ``stt.dub.resolve_line_voice`` picks (the one function the dubbing script uses too) for the line as it would be
+    with the form saved (`_form_record`): a speaker or gender changed in the form is a correction by hand, so the
+    per-line voices made for the old ones are not used. The inputs are the episode's own: ``speaker_voices.<engine>``
+    (+ its meta), for ESpeech the line's row of ``cue_voices.f5.json``, the generic voices (`_generic_voice`) and the
+    ``on_screen`` / ``fill`` settings. A captioned line shown as text (``on_screen.voice`` "text") is not voiced by
+    the script at all; the preview says it in the neutral voice."""
+    from stt.dub import load_speaker_voice_meta, resolve_line_voice
+
     records = _dub_records(folder, engine)
     mine = _line_records(records, index)
-    if mine and mine[0].get("speaker") == speaker_id and mine[0].get("gender") == gender \
-            and mine[0].get("voice") is not None:
-        return mine[0]["voice"], "голос из озвучки серии"
+    raw, lines, corrected = _episode_lines(folder)
+    record = next((r for r in lines if int(r["index"]) == int(index)), None)
+    if mine and mine[0].get("voice") is not None \
+            and _script_is_current(mine[0], record, int(index) in corrected, speaker_id, gender):
+        return mine[0]["voice"], _script_note(mine[0])
     path = folder / f"speaker_voices.{engine}.json"
     own: dict[str, Any] = _load(path) if path.exists() else {}
     cards = _load(folder / "speakers.json") if (folder / "speakers.json").exists() else []
     card = next((c for c in cards if c.get("id") == speaker_id), {})
     meta_path = folder / f"speaker_voices.{engine}.meta.json"
-    meta_all: dict[str, Any] = {}
-    if meta_path.exists():
-        try:
-            loaded_meta = _load(meta_path)
-            if isinstance(loaded_meta, dict):
-                meta_all = loaded_meta
-        except (OSError, ValueError):
-            pass
-    if speaker_id in own and card.get("gender") in (gender, None, "unknown"):
-        voice = own[speaker_id]
-        donors_dir = _donors_dir(_f5_settings(folder)) if engine == "f5" else None
-        resolved_voice = (_native(voice, donors_dir)
-                          if isinstance(voice, str) and voice.startswith("ref:") else voice)
-        from stt.dub import donor_gender, is_donor_voice
-
-        dg = (donor_gender(resolved_voice, meta_all.get(speaker_id), donors_dir=donors_dir)
-              if is_donor_voice(resolved_voice) else None)
-        if gender not in GENDERS or dg is None or dg == gender:
-            return resolved_voice, "свой голос говорящего"
-    voice = _generic_voice(folder, engine, gender if gender in GENDERS else "male", records, own)
-    return voice, f"общий {'женский' if gender == 'female' else 'мужской'} голос"
+    meta = load_speaker_voice_meta(meta_path) if meta_path.exists() else None
+    donors_dir = _donors_dir(_f5_settings(folder)) if engine == "f5" else None
+    line, edited = _form_record(record, int(index), speaker_id, gender, card)
+    if edited:
+        corrected = corrected | {int(index)}
+    speaker = str(line.get("speaker") or "")
+    speaker_voices = _own_voices(own, speaker, donors_dir)
+    cue_voices = _line_cue_voices(folder, raw, lines, line, donors_dir) if engine == "f5" and record is not None \
+        else None
+    config = _layered_config(folder)
+    on_screen = config.get("on_screen") or {}
+    on_screen_voice = str(on_screen.get("voice", "text"))
+    neutral = on_screen.get("neutral_gender", "male")
+    voices = _generic_voices(folder, engine, records, own)
+    voice, assignment = resolve_line_voice(
+        line, voices, speaker_voices=speaker_voices, speaker_voice_meta=meta, cue_voices=cue_voices,
+        on_screen_voice="neutral" if on_screen_voice == "text" else on_screen_voice,
+        fill_voice=str((config.get("fill") or {}).get("voice", "neutral")),
+        neutral_gender=neutral if neutral in GENDERS else "male", corrected=corrected, donors_dir=donors_dir)
+    return voice, _voice_note(assignment, voice, speaker_voices.get(speaker), voices, line.get("gender"))
 
 
 # ---------------------------------------------------------------- the engine settings of the episode

@@ -351,7 +351,8 @@ def load_distorted_hints(folder: Path, cues: Sequence[Mapping[str, Any]] | None 
 
 
 def load_own_voice_report(folder: Path) -> dict[str, Any]:
-    """``<folder>/own_voice/report.json``, completed by the ``<sid>.json`` of prompts it does not list."""
+    """``<folder>/own_voice/report.json``, completed by the ``<sid>.json`` of prompts it does not list (not the
+    parts of split speakers: ``split.json``, ``<sid>@<first start ms>.json``)."""
     out_dir = folder / "own_voice"
     report: dict[str, Any] = {"speakers": {}}
     try:
@@ -361,13 +362,14 @@ def load_own_voice_report(folder: Path) -> dict[str, Any]:
     if isinstance(data, dict) and isinstance(data.get("speakers"), dict):
         report["speakers"].update(data["speakers"])
     for meta in sorted(out_dir.glob("*.json")) if out_dir.is_dir() else []:
-        if meta.name == "report.json" or meta.stem in report["speakers"] or "." in meta.stem:
+        if meta.name in ("report.json", "split.json") or meta.stem in report["speakers"] or "." in meta.stem \
+                or "@" in meta.stem:  # split.json and <sid>@<ms>.json: the parts of a split speaker (stt.voice_split)
             continue
         try:
             info = load_json(meta)
         except (OSError, ValueError):
             continue
-        if isinstance(info, dict) and "total_speech_s" in info:
+        if isinstance(info, dict) and "total_speech_s" in info and info.get("subcluster") is None:
             report["speakers"][meta.stem] = {"status": "built", "reason": info.get("reason"),
                                              "dropped_voice_s": info.get("dropped_voice_s"),
                                              "total_speech_s": info.get("total_speech_s"),

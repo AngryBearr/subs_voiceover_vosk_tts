@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,11 +12,15 @@ import gradio as gr
 
 from ui import seasons
 from ui.app_paths import ENGINES, _episode, _root, _season_root
+from ui.line_preview import VOICE_KIND_RU
 
 SHOW = ["Все реплики", "Для проверки", "С правками", "Не влезают по времени"]
 GENDER_RU = {"Мужской": "male", "Женский": "female"}
 FIT_MARK = {"ok": "", "fast": "быстро", "limit": "на пределе", "over": "не влезет"}
 PREVIEW_ENGINES = {"ESpeech (голоса героев)": "f5", "TeraTTS": "teratts", "Vosk": "vosk"}
+ENGINE_RU = {engine: label.split(" (")[0] for label, engine in PREVIEW_ENGINES.items()}
+SOURCE_KINDS = ("bank", "own", "subcluster")  # voices worth naming whose they are
+STALE_MARK = "в последней озвучке"  # a saved speaker / gender fix may give the line another voice at the next dub
 
 
 def list_episodes(out_root: str) -> list[str]:
@@ -61,8 +65,91 @@ def review_note(item: dict[str, Any] | None) -> str:
     return what
 
 
+def voice_badge(assignment: Mapping[str, Any] | None, detail: bool = False) -> str:
+    """Where a line's voice came from (``voice_assignment`` of the dubbing script) in a word or two; "" when it is
+    not known. ``detail``: the longer form of the opened line (whose voice a reassigned line took, a donor picked for
+    this line alone)."""
+    if not isinstance(assignment, Mapping):
+        return ""
+    kind = str(assignment.get("kind") or "")
+    label = VOICE_KIND_RU.get(kind, "")
+    if not detail or not label:
+        return label
+    source = str(assignment.get("source_id") or "").strip()
+    if kind == "reassign" and source:
+        return f"герой: {source}"
+    if kind == "donor_twin" and assignment.get("scope") == "line":
+        return "донор (реплика)"
+    return label
+
+
+def _time_key(start: Any, end: Any) -> tuple[int, int]:
+    """``(start_ms, end_ms)`` of a line as ``stt.dub`` keys it (rounded to whole milliseconds)."""
+    from stt.dub import cue_key
+
+    return cue_key({"start": start, "end": end})
+
+
+def script_engine(folder: Path, engines: list[str] | None = None) -> str:
+    """The first of ``engines`` (default: all, ESpeech first) the episode has a dubbing script of
+    (``dub.ru.<engine>.json``), else ``"f5"``."""
+    return next((e for e in engines or list(ENGINE_RU) if (folder / f"dub.ru.{e}.json").is_file()), "f5")
+
+
+def _dub_assignments(folder: Path, engine: str) -> tuple[dict[tuple[int, int], dict[str, Any]],
+                                                         dict[int, dict[str, Any]]]:
+    """``voice_assignment`` of the lines of ``dub.ru.<engine>.json`` by ``(start, end)`` in milliseconds and by line
+    number (``source_index``: the script renumbers). No script, an unreadable one or an old one without
+    ``voice_assignment``: empty."""
+    by_time: dict[tuple[int, int], dict[str, Any]] = {}
+    by_line: dict[int, dict[str, Any]] = {}
+    path = folder / f"dub.ru.{engine}.json"
+    if not path.is_file():
+        return by_time, by_line
+    try:
+        records = json.loads(path.read_text(encoding="utf-8-sig"))
+        for record in records if isinstance(records, list) else []:
+            assignment = record.get("voice_assignment") if isinstance(record, dict) else None
+            if not isinstance(assignment, dict):
+                continue
+            if record.get("start") is not None and record.get("end") is not None:
+                by_time.setdefault(_time_key(record["start"], record["end"]), assignment)
+            number = record.get("source_index", record.get("index"))
+            if number is not None:
+                by_line.setdefault(int(number), assignment)
+    except (OSError, ValueError, TypeError):
+        return {}, {}
+    return by_time, by_line
+
+
+def line_voice_assignments(folder: Path, engine: str = "f5") -> dict[tuple[int, int], dict[str, Any]]:
+    """``{(start_ms, end_ms): voice_assignment}`` of the lines voiced by ``engine`` (``dub.ru.<engine>.json``)."""
+    return _dub_assignments(folder, engine)[0]
+
+
+def line_voice_assignment(folder: Path, index: int, start: float, end: float,
+                          engine: str = "f5") -> dict[str, Any] | None:
+    """``voice_assignment`` of one line: found by its time, else by its number (a line moved by a correction)."""
+    by_time, by_line = _dub_assignments(folder, engine)
+    return by_time.get(_time_key(start, end)) or by_line.get(int(index))
+
+
+def voice_note(folder: Path, index: int, start: float, end: float, engine: str = "f5") -> str:
+    """``Голос (ESpeech): **подкластер** (S23@612340)`` for the opened line; "" while the episode has no dubbing
+    script of ``engine`` (or an old one that does not say where voices came from)."""
+    assignment = line_voice_assignment(folder, index, start, end, engine)
+    badge = voice_badge(assignment, detail=True)
+    if not badge or assignment is None:
+        return ""
+    source = str(assignment.get("source_id") or "").strip()
+    whose = f" ({source})" if source and assignment.get("kind") in SOURCE_KINDS else ""
+    return f"Голос ({ENGINE_RU.get(engine, engine)}): **{badge}**{whose}"
+
+
 def edit_rows(out_root: str, episode: str | None, show: str = SHOW[0], query: str = "") -> list[list[Any]]:
-    """Rows of the line table: №, time, speaker, gender, text, fit, the correction, what was heard."""
+    """Rows of the line table: №, time, speaker, gender, text, fit, the correction, what was heard. The columns are
+    fixed (other code reads them by position); where a line's voice came from is shown when the line is opened
+    (`voice_note`)."""
     from stt.subtitle_edit import _policy, current_lines, fit
 
     if not episode:
@@ -91,7 +178,8 @@ def _clock(ms: int) -> str:
 
 def line_audio(out_root: str, episode: str, line: int, engines: list[str]) -> tuple[Any, Any, str]:
     """(original, voice-over) clips of a line as (rate, samples), and its text. The voice-over is the line's own take
-    in the finished voice-over when one is on disk (``ui.line_preview.line_clip``), else cut from the track."""
+    in the finished voice-over when one is on disk (``ui.line_preview.line_clip``), else cut from the track. The text
+    names the voice of the engine that is played (no voice-over on disk: of the first engine with a script)."""
     import soundfile as sf
 
     from ui.line_preview import line_clip, merged_line_segment
@@ -107,28 +195,32 @@ def line_audio(out_root: str, episode: str, line: int, engines: list[str]) -> tu
     audio, rate = sf.read(str(folder / "audio.wav"), dtype="float32")
     original = (rate, audio[max(0, int((start - offset) * rate)):max(0, int((end - offset) * rate))])
     dub = None
-    for engine in engines or ["f5", "teratts", "vosk"]:
+    order = engines or ["f5", "teratts", "vosk"]
+    played: str | None = None  # the engine whose voice-over is heard
+    for engine in order:
         clip = line_clip(folder, int(line), engine)
         if clip is not None:
             samples, sr = sf.read(str(clip), dtype="float32")
-            dub = (sr, samples)
+            dub, played = (sr, samples), engine
             break
-    for engine in [] if dub is not None else engines or ["f5", "teratts", "vosk"]:
+    for engine in [] if dub is not None else order:
         track = folder / f"voiceover.{engine}" / "export" / "track.wav"
         if track.exists():
             info = sf.info(str(track))
             samples, sr = sf.read(str(track), dtype="float32", start=int(max(0.0, start) * info.samplerate),
                                   stop=int((end + 0.5) * info.samplerate))
-            dub = (sr, samples)
+            dub, played = (sr, samples), engine
             break
-    for engine in [] if dub is not None else engines or ["f5", "teratts", "vosk"]:
+    for engine in [] if dub is not None else order:
         seg = merged_line_segment(folder, int(line), engine)
         if seg is not None:
-            dub = seg
+            dub, played = seg, engine
             break
     english = " ".join(record.get("text_en") or [])
+    voice = voice_note(folder, int(line), record["start"], record["end"],
+                       engine=played or script_engine(folder, order))
     return original, dub, f"**{line}** · {record.get('speaker_name') or record.get('speaker')}\n\n" \
-                          f"EN: {english}\n\nRU: {' '.join(record['text'])}"
+                          f"EN: {english}\n\nRU: {' '.join(record['text'])}" + (f"\n\n{voice}" if voice else "")
 
 
 def speaker_choices(out_root: str, episode: str) -> list[str]:
@@ -140,7 +232,9 @@ def speaker_choices(out_root: str, episode: str) -> list[str]:
 
 
 def line_form(out_root: str, episode: str, line: int) -> tuple[str, str, str | None, str, bool, str]:
-    """(text, fit, speaker choice, gender, not voiced, hint) of a line as it will be voiced."""
+    """(text, fit, speaker choice, gender, not voiced, hint) of a line as it will be voiced. The hint names the
+    line's voice in the episode's dubbing script (`script_engine`); after a saved speaker / gender correction that
+    voice is marked as the one of the last voice-over (`STALE_MARK`): the next one may pick another."""
     from stt.subtitle_edit import current_lines, fit
 
     folder = _episode(out_root, episode)
@@ -151,6 +245,9 @@ def line_form(out_root: str, episode: str, line: int) -> tuple[str, str, str | N
     fix = _fixes(folder).get(current.index)
     if fix:
         hint += f" Уже исправлено: `{json.dumps(fix, ensure_ascii=False)}`."
+    voice = voice_note(folder, current.index, current.start, current.end, engine=script_engine(folder))
+    if voice:
+        hint += f" {voice}" + (f" ({STALE_MARK})." if fix and ("speaker" in fix or "gender" in fix) else ".")
     return (current.text, fit(current.text, current.window_ms).text, choice,
             "Женский" if current.gender == "female" else "Мужской", current.skip, hint.strip())
 

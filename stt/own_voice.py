@@ -28,6 +28,8 @@ and the prompt's ``ranges`` are media times; only the slicing of ``audio.wav`` t
 
 Files in ``<episode>/own_voice/``: ``<sid>.wav`` + ``<sid>.json`` (the prompt and what it was cut from; the
 ``sample`` block describes the Russian sample), ``<sid>.ru.wav`` + ``<sid>.ru.txt`` (the sample and its text).
+A part of a mixed speaker (one voice of a cluster that holds several, ``stt.voice_split``) gets the same files under
+``<sid>@<first start ms>`` (``build_subcluster_voices``): its spans are the real speaker's inside the part's cues.
 
     from stt.own_voice import build_voices
     voices = build_voices(episode_dir, ["S09"], {"max_s": 10.0, "min_s": 1.5, "takes": 6})   # {sid: <ep>/own_voice/S09.ru.wav}
@@ -120,18 +122,50 @@ def _under_others(span: Span, others: list[Span]) -> bool:
     return any(min(span[1], b) - max(span[0], a) > OTHER_OVERLAP_S for a, b in others)
 
 
+def other_word_spans(words: list[dict[str, Any]], speaker: str) -> list[Span]:
+    """(start, end) seconds of every word of the other speakers (``clean_cue_spans`` leaves speech under them out)."""
+    return [(float(w["start"]), float(w["end"])) for w in words
+            if w.get("speaker") != speaker and float(w["end"]) > float(w["start"])]
+
+
+def is_plain_cue(cue: dict[str, Any]) -> bool:
+    """A cue whose audio may stand for its speaker: not overlapping, filled or on-screen."""
+    return not (cue.get("overlap") or cue.get("fill") or cue.get("ocr"))
+
+
+def clean_cue_spans(words: list[dict[str, Any]], cue: dict[str, Any], speaker: str, others: list[Span]) -> list[Span]:
+    """The clean speech spans of ``speaker`` inside one cue (``speech_spans``) that are not under another speaker's
+    word (``others``: ``other_word_spans``). Cue times are in milliseconds, word times in seconds."""
+    return [s for s in speech_spans(words, speaker, float(cue["start"]) / 1000, float(cue["end"]) / 1000)
+            if not _under_others(s, others)]
+
+
 def collect_spans(words: list[dict[str, Any]], cues: list[dict[str, Any]], speaker: str) -> list[Span]:
     """The speaker's spans over the episode: plain cues only (not overlapping, filled or on-screen ones), and not
     under another speaker's word. Cue times are in milliseconds, word times in seconds."""
-    others = [(float(w["start"]), float(w["end"])) for w in words
-              if w.get("speaker") != speaker and float(w["end"]) > float(w["start"])]
+    others = other_word_spans(words, speaker)
     spans: list[Span] = []
     for cue in cues:
-        if cue.get("speaker") != speaker or cue.get("overlap") or cue.get("fill") or cue.get("ocr"):
+        if cue.get("speaker") != speaker or not is_plain_cue(cue):
             continue
-        spans += [s for s in speech_spans(words, speaker, float(cue["start"]) / 1000, float(cue["end"]) / 1000)
-                  if not _under_others(s, others)]
+        spans += clean_cue_spans(words, cue, speaker, others)
     return sorted(set(spans))
+
+
+def subcluster_id(speaker: str, sub_ranges: Sequence[Span]) -> str:
+    """The stable name of a part of a speaker's speech: ``<sid>@<first start in ms>`` (``S23@63570``), from the
+    earliest of its cue ranges (media seconds). Files of the part are ``own_voice/<sid>@<ms>.*``."""
+    if not sub_ranges:
+        raise ValueError(f"subcluster of {speaker}: no ranges")
+    return f"{speaker}@{int(round(min(float(a) for a, _ in sub_ranges) * 1000))}"
+
+
+def in_ranges(span: Span, ranges: Sequence[Span]) -> bool:
+    """Whether a span lies inside one of the (cue) ranges: its midpoint within the range, with the 50 ms slack of
+    ``speech_spans``. The start alone is not enough: a word of the next cue that starts a few ms before the end of
+    this one belongs to the next cue."""
+    middle = (float(span[0]) + float(span[1])) / 2.0
+    return any(float(a) - 0.05 <= middle <= float(b) + 0.05 for a, b in ranges)
 
 
 def _unit(x: np.ndarray) -> np.ndarray:
@@ -486,6 +520,38 @@ def build_prompts(episode_dir: Path, speakers: list[str], config: dict[str, Any]
 
     Spans, acoustic marks and the saved ``ranges`` are media times (as ``words.json``); ``audio.wav`` starts
     ``source.json["start"]`` seconds into the media, which only ``embed_spans`` takes off."""
+    targets = [PromptTarget(key=speaker, speaker=speaker) for speaker in speakers]
+    return _build_prompt_set(episode_dir, targets, config, device, reasons, embedder)
+
+
+@dataclass
+class PromptTarget:
+    """What one prompt is cut from: the whole speech of ``speaker`` (``sub_ranges`` None, the file is ``<sid>.*``) or
+    only the cues of a part of it (``sub_ranges``: their (start, end) media seconds; the file is ``key``, a
+    ``subcluster_id``). The spans, the person and the Russian text always come from the real speaker id."""
+    key: str
+    speaker: str
+    sub_ranges: list[Span] | None = None
+
+
+def build_subcluster_prompts(episode_dir: Path, targets: Sequence[tuple[str, Sequence[Span]]],
+                             config: dict[str, Any], device: str = "cuda", reasons: dict[str, str] | None = None,
+                             embedder: Any = None, audio: np.ndarray | None = None) -> dict[str, Path]:
+    """``{subcluster id: prompt WAV}`` for parts of speakers (``(speaker, cue ranges)``: the (start, end) media seconds
+    of the cues of one voice inside a mixed cluster, ``stt.voice_split``), made exactly like a speaker's prompt from
+    the speaker's spans inside those ranges. Files are ``own_voice/<sid>@<first start ms>.*``; their json also keeps
+    ``subcluster`` and ``sub_ranges``, and the same ranges reuse them. ``report.json`` is not touched (it lists whole
+    speakers); a part without a prompt gets its reason in ``reasons`` under its subcluster id."""
+    items = [PromptTarget(key=subcluster_id(speaker, ranges), speaker=speaker,
+                          sub_ranges=[(round(float(a), 3), round(float(b), 3)) for a, b in sorted(ranges)])
+             for speaker, ranges in targets if ranges]
+    return _build_prompt_set(episode_dir, items, config, device, reasons, embedder, audio=audio)
+
+
+def _build_prompt_set(episode_dir: Path, targets: list[PromptTarget], config: dict[str, Any], device: str,
+                      reasons: dict[str, str] | None, embedder: Any, *,
+                      audio: np.ndarray | None = None) -> dict[str, Path]:
+    """The prompts of ``targets`` (``build_prompts`` / ``build_subcluster_prompts``), keyed by ``PromptTarget.key``."""
     import soundfile as sf
 
     from stt.manual_clip import ClipModels, make_manual_clip
@@ -498,18 +564,21 @@ def build_prompts(episode_dir: Path, speakers: list[str], config: dict[str, Any]
     out_dir = episode_dir / "own_voice"
     acoustic_data = _episode_acoustic(episode_dir, cues)
     cues_sha1 = cues_fingerprint(cues)  # the report belongs to these cues: local ids mean nothing after a new split
-    audio: np.ndarray | None = None
     models: Any = None
     prompts: dict[str, Path] = {}
     why = reasons if reasons is not None else {}
     report: dict[str, dict[str, Any]] = {}  # own_voice/report.json: what happened to every speaker (stt.review)
-    for speaker in speakers:
+    for target in targets:
+        key, speaker = target.key, target.speaker
         spans = collect_spans(words, cues, speaker)
-        if audio is None and spans:
-            audio, rate = sf.read(str(episode_dir / "audio.wav"), dtype="float32")
-            audio = audio.mean(axis=1) if audio.ndim > 1 else audio
-            if rate != RATE:
-                raise ValueError(f"{episode_dir / 'audio.wav'}: expected {RATE} Hz, got {rate}")
+        if target.sub_ranges is not None:  # a part of the speaker: only the spans inside its cues
+            spans = [s for s in spans if in_ranges(s, target.sub_ranges)]
+        if spans and (audio is None or embedder is None):
+            if audio is None:
+                audio, rate = sf.read(str(episode_dir / "audio.wav"), dtype="float32")
+                audio = audio.mean(axis=1) if audio.ndim > 1 else audio
+                if rate != RATE:
+                    raise ValueError(f"{episode_dir / 'audio.wav'}: expected {RATE} Hz, got {rate}")
             embedder = embedder or make_embedder("resnet293-ft", device)
         vectors = np.zeros((0, 0))
         if spans and audio is not None:  # only the spans inside audio.wav (a partial run decodes a part of the media)
@@ -518,21 +587,23 @@ def build_prompts(episode_dir: Path, speakers: list[str], config: dict[str, Any]
         selection = select_spans(spans, vectors, min_s=min_s, max_s=max_s,
                                  penalties=[float(m.get("total") or 0.0) for m in marks] if marks else None,
                                  hard_radio=[bool(m.get("hard_radio")) for m in marks] if marks else None)
-        wav, meta = out_dir / f"{speaker}.wav", out_dir / f"{speaker}.json"
+        wav, meta = out_dir / f"{key}.wav", out_dir / f"{key}.json"
         total_speech_s = round(float(sum(b - a for a, b in spans)), 2)
         dropped_voice_s = round(float(sum(b - a for a, b in selection.dropped_voice)), 2)
         person = speaker_person(episode_dir, speaker)
-        report[speaker] = {"status": "skipped", "reason": selection.reason, "dropped_voice_s": dropped_voice_s,
-                           "total_speech_s": total_speech_s, "degraded": selection.degraded,
-                           "acoustic_flags": list(selection.acoustic_flags), "person": person}
+        status: dict[str, Any] = {"status": "skipped", "reason": selection.reason, "dropped_voice_s": dropped_voice_s,
+                                  "total_speech_s": total_speech_s, "degraded": selection.degraded,
+                                  "acoustic_flags": list(selection.acoustic_flags), "person": person}
+        if target.sub_ranges is None:
+            report[speaker] = status
         if selection.reason:
-            why[speaker] = selection.reason
+            why[key] = selection.reason
             continue
         if marks:  # by index: a span cut to max_s is no longer the tuple its marks were made for
             selection.acoustic_flags = sorted({str(f) for i in selection.chosen for f in marks[i].get("flags") or []})
         ranges = cut_ranges([s for s, _ in selection.kept])
         if not ranges:
-            why[speaker] = report[speaker]["reason"] = "no range long enough to cut"
+            why[key] = status["reason"] = "no range long enough to cut"
             continue
         media_ranges = ranges  # the spans are media times already (words.json): no offset is added
         info: dict[str, Any] = {"version": FILE_VERSION, "ranges": media_ranges, "speaker": speaker, "person": person,
@@ -545,18 +616,20 @@ def build_prompts(episode_dir: Path, speakers: list[str], config: dict[str, Any]
                                 "dropped_cosines": [round(c, 3) for _, c in selection.dropped], "reason": None,
                                 "acoustic_flags": list(selection.acoustic_flags), "degraded": selection.degraded,
                                 "dropped_voice_s": dropped_voice_s, "total_speech_s": total_speech_s}
+        if target.sub_ranges is not None:
+            info.update(subcluster=key, sub_ranges=[list(r) for r in target.sub_ranges])
         fresh = not _reusable(meta, wav, media_ranges, person)
         if fresh:
             models = models or ClipModels(device)
             try:
                 clip = make_manual_clip(media, media_ranges, wav, device=device, text="", models=models)
             except (ValueError, FileNotFoundError) as error:
-                why[speaker] = report[speaker]["reason"] = f"the cut failed: {error}"
+                why[key] = status["reason"] = f"the cut failed: {error}"
                 continue
             info["seconds"] = round(_strip_tail(wav), 2)
             info["warnings"] = clip.warnings
             if info["seconds"] < min_s:
-                why[speaker] = report[speaker]["reason"] = (
+                why[key] = status["reason"] = (
                     f"only {info['seconds']:.1f} s of speech after the vocal separation (need {min_s:.1f} s)")
                 wav.unlink(missing_ok=True)
                 continue
@@ -565,7 +638,7 @@ def build_prompts(episode_dir: Path, speakers: list[str], config: dict[str, Any]
                 info["acoustic_flags"] = sorted({*info["acoustic_flags"], *(str(f) for f in heard.get("flags") or [])})
             if info["degraded"]:
                 log.warning("own-voice prompt %s: degraded (%s): no clean speech of this speaker in the episode",
-                            speaker, info["degraded"])
+                            key, info["degraded"])
             write_text_atomic(meta, json.dumps(info, ensure_ascii=False, indent=1) + "\n")
         else:  # the length of the cached prompt (after the vocal separation), not of the spans it was cut from
             cached = _cached(meta)
@@ -575,11 +648,11 @@ def build_prompts(episode_dir: Path, speakers: list[str], config: dict[str, Any]
                 info["acoustic_flags"] = [str(f) for f in cached["acoustic_flags"]]
             if "degraded" in cached:
                 info["degraded"] = cached["degraded"]
-        prompts[speaker] = wav
-        report[speaker].update(status="built", reason=None, degraded=info.get("degraded"),
-                               acoustic_flags=list(info.get("acoustic_flags") or []))
+        prompts[key] = wav
+        status.update(status="built", reason=None, degraded=info.get("degraded"),
+                      acoustic_flags=list(info.get("acoustic_flags") or []))
         log.info("own-voice prompt %s%s: %.1f s from %d of %d spans (%d dropped as another voice, %d left out as "
-                 "radio), cosines %.2f-%.2f", speaker, "" if fresh else " (reused)", info["seconds"],
+                 "radio), cosines %.2f-%.2f", key, "" if fresh else " (reused)", info["seconds"],
                  len(selection.kept), len(spans), len(selection.dropped_voice), len(selection.dropped_radio),
                  min(c for _, c in selection.kept), max(c for _, c in selection.kept))
     if report:
@@ -617,7 +690,8 @@ def _sha256(path: Path) -> str:
 
 def russian_sample(episode_dir: Path, speaker: str, prompt_wav: Path, *, takes: int, recognizer: Any, embedder: Any,
                    run_worker: Callable[[list[dict[str, Any]], Path], list[dict[str, Any]]] | None = None,
-                   reasons: dict[str, str] | None = None, source_lang: str = "en") -> Path | None:
+                   reasons: dict[str, str] | None = None, source_lang: str = "en",
+                   key: str | None = None) -> Path | None:
     """The Russian sample of a speaker's prompt: ``<prompt>.ru.wav`` (+ ``.ru.txt``), None when it cannot be made.
 
     The text is the Russian translation (``subs.ru.json``) of the lines the prompt was cut from. X-Voice makes
@@ -629,7 +703,9 @@ def russian_sample(episode_dir: Path, speaker: str, prompt_wav: Path, *, takes: 
     close their manner is to the prompt's (``en_manner`` of ``ru_samples.score_take``), with the tempo only for an
     English prompt; a sample made for another language is made again. A best take outside the clean gates
     (``ru_samples.degraded_reasons``) is still kept, marked ``degraded``. The prompt's ``ranges`` and the rows of
-    ``subs.ru.json`` are both media times, so they are compared as they are."""
+    ``subs.ru.json`` are both media times, so they are compared as they are. ``key``: the name of the prompt in
+    ``reasons`` and the log when it is not the whole speaker's (a ``subcluster_id``); the text still comes from the
+    real ``speaker``'s lines inside the prompt's ranges."""
     import librosa
     import soundfile as sf
 
@@ -638,9 +714,11 @@ def russian_sample(episode_dir: Path, speaker: str, prompt_wav: Path, *, takes: 
     run_worker = run_worker or ru_samples.run_worker
     source_lang = ru_samples.normal_lang(source_lang)
 
+    name = key or speaker
+
     def fail(reason: str) -> None:
         if reasons is not None:
-            reasons[speaker] = reason
+            reasons[name] = reason
 
     meta_path = prompt_wav.with_suffix(".json")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -657,7 +735,7 @@ def russian_sample(episode_dir: Path, speaker: str, prompt_wav: Path, *, takes: 
     if (sample.is_file() and text_path.is_file() and old.get("prompt_sha256") == prompt_hash
             and old.get("text") == text and same_person(old.get("person"), person)
             and str(old.get("source_lang") or "en") == source_lang):
-        log.info("own-voice sample %s: reused", speaker)
+        log.info("own-voice sample %s: reused", name)
         return sample
     lang: dict[str, Any] = {} if source_lang == "en" else {"source_lang": source_lang}
     with tempfile.TemporaryDirectory(dir=prompt_wav.parent) as tmp_name:
@@ -667,7 +745,7 @@ def russian_sample(episode_dir: Path, speaker: str, prompt_wav: Path, *, takes: 
         try:
             for result in run_worker(items, tmp):
                 if result.get("error"):
-                    log.warning("own-voice sample %s: %s: %s", speaker, Path(result["out_wav"]).name, result["error"])
+                    log.warning("own-voice sample %s: %s: %s", name, Path(result["out_wav"]).name, result["error"])
         except (SystemExit, RuntimeError) as error:
             fail(f"X-Voice failed: {error}")
             return None
@@ -682,7 +760,7 @@ def russian_sample(episode_dir: Path, speaker: str, prompt_wav: Path, *, takes: 
             if path.exists() and (one := ru_samples.score_take(path, text, recognizer, embedder, reference_print,
                                                                en_manner, **lang)):
                 scored.append({"take": seed, **one})
-    log.debug("own-voice sample %s takes: %s", speaker,
+    log.debug("own-voice sample %s takes: %s", name,
               [(t["take"], t["cer"], t["similarity"], t["speech_s"]) for t in scored])
     best = ru_samples.select_take(scored)
     if best is None:
@@ -698,25 +776,27 @@ def russian_sample(episode_dir: Path, speaker: str, prompt_wav: Path, *, takes: 
                          if best.get("manner_similarity") is not None else {})}
     if weak := ru_samples.degraded_reasons(best):
         meta["sample"].update(degraded=True, degraded_reasons=weak)
-        log.warning("own-voice sample %s: degraded take kept (%s)", speaker, ", ".join(weak))
+        log.warning("own-voice sample %s: degraded take kept (%s)", name, ", ".join(weak))
     write_text_atomic(meta_path, json.dumps(meta, ensure_ascii=False, indent=1) + "\n")
-    log.info("own-voice sample %s: take %d of %d, CER %.1f%%, similarity %.3f, %.1f s: %s", speaker, best["take"],
+    log.info("own-voice sample %s: take %d of %d, CER %.1f%%, similarity %.3f, %.1f s: %s", name, best["take"],
              len(scored), 100 * best["cer"], best["similarity"], best["speech_s"], text)
     return sample
 
 
 def build_voices(episode_dir: Path, speakers: list[str], config: dict[str, Any], device: str = "cuda",
-                 reasons: dict[str, str] | None = None, source_lang: str = "en") -> dict[str, Path]:
+                 reasons: dict[str, str] | None = None, source_lang: str = "en",
+                 embedder: Any = None) -> dict[str, Path]:
     """``{speaker id: Russian sample WAV}`` for the speakers that got a clean prompt and a usable sample.
 
     ``config`` is ``voiceover.engines.f5.own_voice`` (``min_s``, ``max_s``, ``takes``). The speech recognizer and the
-    voice embedder are loaded once, and only when a prompt is there. Speakers left out get their reason in ``reasons``.
-    ``source_lang`` is the language of the original speech (``show.source_lang``)."""
+    voice embedder are loaded once, and only when a prompt is there (an ``embedder`` given by the caller is used
+    instead). Speakers left out get their reason in ``reasons``. ``source_lang`` is the language of the original
+    speech (``show.source_lang``)."""
     from stt.refine_speakers import make_embedder
     from voiceover.speech_check import Recognizer
 
     why = reasons if reasons is not None else {}
-    embedder = make_embedder("resnet293-ft", device)
+    embedder = embedder or make_embedder("resnet293-ft", device)
     prompts = build_prompts(episode_dir, speakers, config, device, why, embedder)
     recognizer: Any = None
     voices: dict[str, Path] = {}
@@ -726,4 +806,33 @@ def build_voices(episode_dir: Path, speakers: list[str], config: dict[str, Any],
                                 recognizer=recognizer, embedder=embedder, reasons=why, source_lang=source_lang)
         if sample is not None:
             voices[speaker] = sample
+    return voices
+
+
+def build_subcluster_voices(episode_dir: Path, targets: Sequence[tuple[str, Sequence[Span]]], config: dict[str, Any],
+                            device: str = "cuda", reasons: dict[str, str] | None = None, source_lang: str = "en",
+                            embedder: Any = None, audio: np.ndarray | None = None) -> dict[str, Path]:
+    """``{subcluster id: Russian sample WAV}`` for parts of mixed speakers (``(real speaker id, cue ranges in media
+    seconds)``, ``stt.voice_split``): the prompt of each part is cut like a speaker's (``build_subcluster_prompts``),
+    then its Russian sample is made from the real speaker's lines inside the prompt's ranges (``russian_sample``).
+    Files: ``own_voice/<sid>@<first start ms>.wav / .json / .ru.wav / .ru.txt``; a rerun with the same ranges reuses
+    them. Parts left out get their reason in ``reasons`` under their subcluster id. Models load once, when needed."""
+    from voiceover.speech_check import Recognizer
+
+    why = reasons if reasons is not None else {}
+    if embedder is None:
+        from stt.refine_speakers import make_embedder
+
+        embedder = make_embedder("resnet293-ft", device)
+    prompts = build_subcluster_prompts(episode_dir, targets, config, device, why, embedder, audio=audio)
+    speaker_of = {subcluster_id(speaker, ranges): speaker for speaker, ranges in targets if ranges}
+    recognizer: Any = None
+    voices: dict[str, Path] = {}
+    for key, prompt in prompts.items():
+        recognizer = recognizer or Recognizer(device)
+        sample = russian_sample(episode_dir, speaker_of[key], prompt, takes=int(config.get("takes", 6)),
+                                recognizer=recognizer, embedder=embedder, reasons=why, source_lang=source_lang,
+                                key=key)
+        if sample is not None:
+            voices[key] = sample
     return voices

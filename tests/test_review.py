@@ -469,3 +469,15 @@ def test_dub_main_survives_a_bad_key(tmp_path: Path) -> None:
               "--on-screen-voice", "neutral", "--no-subtitle-check"])
     out = json.loads((tmp_path / "dub.ru.json").read_text(encoding="utf-8"))
     assert {r["source_index"]: r["voice"] for r in out}[2] == "f_generic"
+
+
+def test_own_voice_report_leaves_out_the_parts_of_split_speakers(tmp_path: Path) -> None:
+    own = tmp_path / "own_voice"
+    own.mkdir()
+    (own / "S05.json").write_text(json.dumps({"dropped_voice_s": 4.0, "total_speech_s": 8.0}), encoding="utf-8")
+    (own / "S05@3000.json").write_text(json.dumps({"subcluster": "S05@3000", "dropped_voice_s": 0.0,
+                                                   "total_speech_s": 6.0}), encoding="utf-8")
+    (own / "split.json").write_text(json.dumps({"version": "v1", "total_speech_s": 1.0, "speakers": {}}),
+                                    encoding="utf-8")
+    (own / "S06.json").write_text(json.dumps({"subcluster": "S06@0", "total_speech_s": 2.0}), encoding="utf-8")
+    assert set(load_own_voice_report(tmp_path)["speakers"]) == {"S05"}
