@@ -78,13 +78,22 @@ def _native_donor(voice: Any, library: Any, gender: str | None = None) -> Any:
     return donor
 
 
+def _shout_wav(donor: Any) -> Path:
+    """Screened ``energetic`` manner clip when present (shouts are high-energy), else the donor's main clip."""
+    manner = getattr(donor, "manner_clips", None) or {}
+    energetic = manner.get("energetic")
+    if energetic is not None and getattr(energetic, "wav_path", None) and energetic.wav_path.is_file():
+        return energetic.wav_path
+    return donor.wav_path
+
+
 def native_voice_pool(dub_voices: dict[str, Any], count: int = 3, donors_dir: Path | None = None, *,
                       hero_embeddings: Sequence[Any] = ()) -> dict[str, list[int | str]]:
     """{gender: donor clips as voice ids} of the ESpeech donor library: the dub's generic voice of the gender first
     when it is a donor of this library and of that gender whose clip exists (a clip of the library or
     ``ref:<donor_id>``), then other donors spread in pitch and, with ``hero_embeddings`` (the leads' voice prints),
-    away from the leads where the library allows; ``max(count, 3)`` in all where the library has them. Never a
-    ``teratts:`` voice."""
+    away from the leads where the library allows; ``max(count, 3)`` in all where the library has them. Prefers each
+    donor's screened ``energetic`` manner clip when available. Never a ``teratts:`` voice."""
     from stt.donor_cast import load_library
     from voiceover.engine_f5 import voice_id
 
@@ -92,13 +101,13 @@ def native_voice_pool(dub_voices: dict[str, Any], count: int = 3, donors_dir: Pa
     pool: dict[str, list[int | str]] = {}
     for gender in GENDERS:
         first = _native_donor(dub_voices.get(gender), lib, gender)
-        voices: list[int | str] = [] if first is None else [voice_id(first.wav_path)]
-        taken = set() if first is None else {first.wav_path}
+        voices: list[int | str] = [] if first is None else [voice_id(_shout_wav(first))]
+        taken = set() if first is None else {first.id}
         for donor in lib.crowd_voices(gender, max(count, 3), first_id=None if first is None else first.id,
                                       hero_embeddings=hero_embeddings):
-            if donor.wav_path not in taken:
-                taken.add(donor.wav_path)
-                voices.append(voice_id(donor.wav_path))
+            if donor.id not in taken:
+                taken.add(donor.id)
+                voices.append(voice_id(_shout_wav(donor)))
         pool[gender] = voices
     return pool
 

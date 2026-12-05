@@ -140,5 +140,5 @@
     "widen": {"enabled": true, "engines": ["f5"], "max_band_hz": 7600},
     "video": {"compress": false, "target_gb": 2.0, "codec": "hevc_nvenc", "original_audio_kbps": 160}
   },
-  "crowd": {"enabled": true, "solo": true, "voices": 1, "gain_db": -3.0, "f5_native": false}
+  "crowd": {"enabled": true, "solo": true, "voices": 1, "gain_db": -3.0, "f5_native": true}
 }

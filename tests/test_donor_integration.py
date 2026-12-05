@@ -706,10 +706,10 @@ def test_validate_config() -> None:
 
 def test_load_config_validates_and_the_repo_defaults_stay_legacy(tmp_path: Path) -> None:
     repo = load_config(Path(__file__).resolve().parents[1] / "stt_config.json")
-    assert repo["crowd"]["f5_native"] is False  # native shouts are opt-in
+    assert repo["crowd"]["f5_native"] is True  # enabled by default after Wave 1 v2 blind A/B win (7-2, 58% vs 17%)
     assert repo["voiceover"]["engines"]["f5"]["fallback"] in ("teratts", "vosk", "donor")
     base = json.loads((Path(__file__).resolve().parents[1] / "stt_config.json").read_text(encoding="utf-8"))
-    assert base["voiceover"]["engines"]["f5"]["fallback"] == "teratts" and base["crowd"]["f5_native"] is False
+    assert base["voiceover"]["engines"]["f5"]["fallback"] == "teratts" and base["crowd"]["f5_native"] is True
     path = tmp_path / "cfg.json"
     path.write_text(json.dumps({"voiceover": {"engines": {"f5": {"fallback": "donor"}}}}), encoding="utf-8")
     assert load_config(path)["voiceover"]["engines"]["f5"]["fallback"] == "donor"
@@ -1556,3 +1556,6 @@ def test_native_shouts_recognize_a_manner_clip(donors: Path) -> None:
     assert crowd._native_donor(energetic, lib, "male").id == "m01_keith"
     assert crowd._native_donor(energetic, lib, "female") is None
     assert crowd._native_donor(_donor_voice(donors, "m02_low"), lib).id == "m02_low"
+    pool = crowd.native_voice_pool({"male": _donor_voice(donors, "m01_keith"), "female": _donor_voice(donors, "f01_kimmi")},
+                                   count=2, donors_dir=donors)
+    assert pool["male"][0] == energetic and pool["female"][0] == _donor_voice(donors, "f01_kimmi")
