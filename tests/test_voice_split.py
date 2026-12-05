@@ -50,11 +50,14 @@ def test_agglomerate_finds_two_three_and_four_voices_and_leaves_short_outliers()
     assert agglomerate(vectors[:7], weights[:7])[0] == [[0, 4], [1, 5], [2, 6], [3]]  # a 2 s single line is a voice
 
 
-def test_agglomerate_keeps_at_most_five_voices_and_handles_a_tiny_two_plus_two_cluster() -> None:
+def test_agglomerate_keeps_at_most_five_pure_voices_and_moves_extra_to_outliers() -> None:
+    # 7 distinct voices: top 5 by speech duration stay pure; the 2 smallest become outliers instead of force-merging
     vectors = np.stack([_e(p, 0.02, i) for i, p in enumerate([0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6])])
-    groups, outliers = agglomerate(vectors, np.full(14, 2.0))
-    assert len(groups) == voice_split.MAX_SUBCLUSTERS and not outliers
-    assert sorted(i for g in groups for i in g) == list(range(14))
+    weights = np.array([3.0, 3.0, 2.8, 2.8, 2.6, 2.6, 2.4, 2.4, 2.2, 2.2, 1.5, 1.5, 1.2, 1.2])
+    groups, outliers = agglomerate(vectors, weights)
+    assert len(groups) == voice_split.MAX_SUBCLUSTERS
+    assert groups == [[0, 1], [2, 3], [4, 5], [6, 7], [8, 9]]
+    assert outliers == [10, 11, 12, 13]
     # Death Note E01 S05: two student lines and two harasser lines
     small = np.stack([_v(1.0, 0.2), _v(0.1, 1.0), _v(1.0, 0.1), _v(0.2, 1.0)])
     assert agglomerate(small, np.array([1.5, 1.2, 1.4, 1.1]))[0] == [[0, 2], [1, 3]]
@@ -97,6 +100,13 @@ def test_a_short_line_inside_a_turn_does_not_flip_to_another_voice() -> None:
     assert smooth_labels(she, [0, 0, 1, 0], [a, b], ["male", "female"]) == [0, 0, 1, 0]
     unprinted = [*samples[:2], _sample(2, 6.0, 2.0, None)]  # an overlapping line without a print: the neighbour's
     assert smooth_labels(unprinted, [0, 0, -1], [a, b], [None, None]) == [0, 0, 0]
+    # a long printed outlier of a distinct 3rd voice (cos 0.0 to voice 0) must stay a tail (-1), not pollute voice 0
+    third = _e(2)
+    distinct_outlier = [*samples[:2], _sample(2, 6.0, 2.0, third), samples[3]]
+    assert smooth_labels(distinct_outlier, [0, 0, -1, 0], [a, b], [None, None]) == [0, 0, -1, 0]
+    # a long printed outlier that actually sounds like voice 0 (cos >= 0.40) may still join its neighbour
+    similar_outlier = [*samples[:2], _sample(2, 6.0, 2.0, _v(0.7, 0.0, 0.7)), samples[3]]
+    assert smooth_labels(similar_outlier, [0, 0, -1, 0], [a, b], [None, None]) == [0, 0, 0, 0]
 
 
 # ------------------------------------------------------------------------------------------------- step C: reclaim

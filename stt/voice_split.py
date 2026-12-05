@@ -62,6 +62,7 @@ MIN_CUE_SPEECH_S = 0.3  # a line with less clean word speech is embedded as a wh
 SHORT_CUE_S = 1.0  # shorter lines follow a sure neighbour ...
 LOW_MARGIN = 0.08  # ... and so do lines this close to two voices
 SMOOTH_GAP_S = 8.0  # ... within this gap
+SMOOTH_MIN_OUTLIER_COS = 0.40  # a printed outlier (>= short_s) joins a neighbour only if it actually sounds like them
 RECLAIM_MIN_COS = 0.72  # a group is a known lead from this cosine ...
 RECLAIM_MIN_MARGIN = 0.08  # ... clearly ahead of the next lead
 GENDER_CONFIDENT = 0.80  # p_female >= this: female, <= 1 - this: male (a group or a line)
@@ -174,8 +175,10 @@ def agglomerate(vectors: np.ndarray, weights: np.ndarray, *, merge_cos: float = 
 
     Every line starts as its own group; the two groups with the most alike duration-weighted centroids are merged
     while their cosine is at least ``merge_cos``. A group of less than ``min_major_s`` seconds, or a single line under
-    ``min_singleton_s``, is an outlier. More than ``max_clusters`` groups are merged, the most alike pair first, down
-    to that many. Groups are sorted by their first row, rows inside a group ascending."""
+    ``min_singleton_s``, is an outlier. When more than ``max_clusters`` pure groups remain, only the ``max_clusters``
+    largest by speech duration are kept and the smaller ones become outliers (tails): unrelated voices below
+    ``merge_cos`` are never force-merged, which would poison ``own_voice`` with a mixed cluster. Groups are sorted by
+    their first row, rows inside a group ascending."""
     n = len(vectors)
     if n == 0:
         return [], []
@@ -203,9 +206,11 @@ def agglomerate(vectors: np.ndarray, weights: np.ndarray, *, merge_cos: float = 
 
     majors = [g for g in groups if major(g)]
     outliers = sorted(i for g in groups if not major(g) for i in g)
-    while len(majors) > max(1, max_clusters):
-        _, a, b = closest(majors)
-        majors[a] = sorted(majors[a] + majors.pop(b))
+    limit = max(1, max_clusters)
+    if len(majors) > limit:
+        ranked = sorted(majors, key=lambda g: (-float(w[g].sum()), g[0]))
+        majors = ranked[:limit]
+        outliers = sorted(outliers + [i for g in ranked[limit:] for i in g])
     return sorted(majors, key=lambda g: g[0]), outliers
 
 
@@ -263,15 +268,17 @@ def _round(value: float | None, digits: int = 3) -> float | None:
 def smooth_labels(samples: Sequence[CueSample], labels: Sequence[int], centroids: Sequence[np.ndarray],
                   group_genders: Sequence[str | None], *, short_s: float = SHORT_CUE_S,
                   low_margin: float = LOW_MARGIN, gap_s: float = SMOOTH_GAP_S,
-                  gender_threshold: float = GENDER_CONFIDENT) -> list[int]:
+                  gender_threshold: float = GENDER_CONFIDENT,
+                  min_outlier_cos: float = SMOOTH_MIN_OUTLIER_COS) -> list[int]:
     """Labels (group index per line, -1: none) after the unsure lines followed their sure neighbours.
 
     A line is sure when it has a group, a print, lasts ``short_s`` or more and its best group is ``low_margin``
     ahead of the second. Any other line looks for the nearest sure line before and after it within ``gap_s``
     (sure lines only; unsure ones in between are passed over) whose group's gender does not contradict the line's
     own sure gender. When its own group is among them it stays; else it takes the group of the neighbour its print
-    is nearer to (the nearer one in time without a print). Without such a neighbour it keeps its label (an outlier
-    stays -1)."""
+    is nearer to (the nearer one in time without a print), EXCEPT a printed outlier lasting ``short_s`` or more
+    (e.g. a distinct extra speaker dropped by ``max_clusters``) only joins a neighbour whose centroid cosine is at
+    least ``min_outlier_cos``. Without such a neighbour it keeps its label (an outlier stays -1)."""
     n = len(samples)
     order = sorted(range(n), key=lambda i: (samples[i].start, samples[i].end))
     cosines: list[list[float] | None] = []
@@ -314,7 +321,10 @@ def smooth_labels(samples: Sequence[CueSample], labels: Sequence[int], centroids
             pick = max(near, key=lambda item: cos[labels[item[1]]])[1]
         else:
             pick = min(near)[1]
-        out[i] = labels[pick]
+        target = labels[pick]
+        if labels[i] < 0 and cos is not None and samples[i].duration >= short_s and cos[target] < min_outlier_cos:
+            continue
+        out[i] = target
     return out
 
 
