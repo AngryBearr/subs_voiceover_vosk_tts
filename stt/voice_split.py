@@ -73,6 +73,7 @@ DROPPED_SHARE = 0.25  # ... and this share of their speech holds two people
 PAIR_DISTINCT_COS = 0.55  # 2-3 spans of an unknown speaker: two this unlike are two voices (if the phone band agrees)
 HERO_MIN_S = 2.0  # a lead's print from the episode needs this much clean speech, else their clip is embedded
 MAX_HERO_SPANS = 24  # the longest spans of a lead that make their print
+MIN_SUBCLUSTER_MANNER_SIM = 0.20  # reject collapsed X-Voice subcluster samples (e.g. +50 dB noise loops -> tails)
 SPLIT_REPORT = "split.json"  # own_voice/split.json: what the split decided, per speaker
 
 TRIGGER_MIXED = "mixed_skipped"
@@ -1008,6 +1009,24 @@ class EpisodeSplitter:
             return None
         return unit(self._embed(np.asarray(audio, dtype=np.float32))) if len(audio) else None
 
+    def _collapsed_sample_reason(self, sub_id: str) -> str | None:
+        """Reject blatantly collapsed X-Voice subcluster samples (e.g. +50 dB ocean-noise loops) so they fall back to
+        tails instead of playing broken audio."""
+        meta_path = self.dir / "own_voice" / f"{sub_id}.json"
+        if not meta_path.is_file():
+            return None
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        sample = meta.get("sample") if isinstance(meta, dict) else None
+        if not isinstance(sample, dict):
+            return None
+        msim = sample.get("manner_similarity")
+        if msim is not None and np.isfinite(float(msim)) and float(msim) < MIN_SUBCLUSTER_MANNER_SIM:
+            return f"collapsed subcluster sample (manner_similarity={float(msim):.3f} < {MIN_SUBCLUSTER_MANNER_SIM})"
+        return None
+
     # -- the whole step
 
     def run(self, todo: Mapping[str, str], *, heroes: Mapping[str, Mapping[str, Any]]) -> SplitOutcome:
@@ -1065,6 +1084,12 @@ class EpisodeSplitter:
             lang: dict[str, Any] = {"source_lang": self.source_lang} if self.source_lang != "en" else {}
             voices = build(self.dir, targets, self.config, self.device, reasons=reasons, embedder=self.embedder,
                            audio=self.audio, **lang)
+            for sub_id in list(voices):
+                bad = self._collapsed_sample_reason(sub_id)
+                if bad:
+                    voices.pop(sub_id, None)
+                    reasons[sub_id] = bad
+                    log.warning("voice split: rejecting %s (%s); its lines stay tails", sub_id, bad)
         from voiceover.engine_f5 import voice_id
 
         for sid, plan in plans.items():

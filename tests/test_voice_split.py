@@ -338,6 +338,21 @@ def test_one_host_on_a_studio_and_a_field_microphone_is_never_split(tmp_path: Pa
     assert report["reason"] == "one voice after the phone-band merge" and report["inband"][0]["merged"] is True
 
 
+def test_collapsed_subcluster_sample_is_rejected_to_tails(tmp_path: Path) -> None:
+    folder_bad = make_episode(tmp_path / "ep_collapsed", MIXED, [{"id": "S05", "gender": "unknown"}],
+                              p_female={1: 0.1, 3: 0.12, 2: 0.9})
+    (folder_bad / "own_voice").mkdir(exist_ok=True)
+    (folder_bad / "own_voice" / "S05@3000.json").write_text(
+        json.dumps({"sample": {"manner_similarity": 0.03, "degraded": True, "degraded_reasons": ["too_long"]}}),
+        encoding="utf-8",
+    )
+    out_bad = _splitter(folder_bad, BuildStub()).run({"S05": voice_split.TRIGGER_MIXED}, heroes={})
+    assert {r["source_id"] for r in out_bad.rows} == {"S05@0"}
+    report_s05 = json.loads((folder_bad / "own_voice" / "split.json").read_text(encoding="utf-8"))["speakers"]["S05"]
+    assert "collapsed subcluster sample" in report_s05["clone_failed"]["S05@3000"]
+    assert report_s05["tails"] >= 3
+
+
 def test_a_voice_of_a_known_lead_is_reclaimed_unless_the_show_keeps_identities_apart(tmp_path: Path) -> None:
     folder = make_episode(tmp_path / "ep", MIXED, [{"id": "S05", "gender": "unknown"}, {"id": "S01", "gender": "male"}],
                           p_female={2: 0.05, 4: 0.06, 6: 0.04})  # the 1500 Hz voice is surely a man
