@@ -339,18 +339,52 @@ def test_one_host_on_a_studio_and_a_field_microphone_is_never_split(tmp_path: Pa
 
 
 def test_collapsed_subcluster_sample_is_rejected_to_tails(tmp_path: Path) -> None:
-    folder_bad = make_episode(tmp_path / "ep_collapsed", MIXED, [{"id": "S05", "gender": "unknown"}],
-                              p_female={1: 0.1, 3: 0.12, 2: 0.9})
-    (folder_bad / "own_voice").mkdir(exist_ok=True)
-    (folder_bad / "own_voice" / "S05@3000.json").write_text(
-        json.dumps({"sample": {"manner_similarity": 0.03, "degraded": True, "degraded_reasons": ["too_long"]}}),
+    for case, payload, expect in [
+        ("collapsed", {"sample": {"manner_similarity": 0.25}}, "collapsed subcluster sample"),
+        ("high_cer", {"sample": {"manner_similarity": 0.65, "degraded": True, "degraded_reasons": ["high_cer"]}},
+         "degraded subcluster sample (high_cer)"),
+        ("too_long", {"sample": {"manner_similarity": 0.65, "degraded": True, "degraded_reasons": ["too_long"]}},
+         "degraded subcluster sample (too_long)"),
+        ("all_noisy", {"ranges": [[3.0, 4.5], [9.0, 10.5]],
+                       "warnings": ["рядом громко звучит музыка или шум (+40 дБ)",
+                                    "рядом громко звучит музыка или шум (+45 дБ)"],
+                       "sample": {"manner_similarity": 0.55}}, "loud background noise"),
+    ]:
+        folder_bad = make_episode(tmp_path / f"ep_{case}", MIXED, [{"id": "S05", "gender": "unknown"}],
+                                  p_female={1: 0.1, 3: 0.12, 2: 0.9})
+        (folder_bad / "own_voice").mkdir(exist_ok=True)
+        (folder_bad / "own_voice" / "S05@3000.json").write_text(json.dumps(payload), encoding="utf-8")
+        out_bad = _splitter(folder_bad, BuildStub()).run({"S05": voice_split.TRIGGER_MIXED}, heroes={})
+        assert {r["source_id"] for r in out_bad.rows} == {"S05@0"}, case
+        report_s05 = json.loads((folder_bad / "own_voice" / "split.json").read_text(encoding="utf-8"))["speakers"]["S05"]
+        assert expect in report_s05["clone_failed"]["S05@3000"], case
+        assert report_s05["tails"] >= 3, case
+
+    # too_short alone with good manner_similarity and clean prompt stays accepted
+    folder_short = make_episode(tmp_path / "ep_short_ok", MIXED, [{"id": "S05", "gender": "unknown"}],
+                                p_female={1: 0.1, 3: 0.12, 2: 0.9})
+    (folder_short / "own_voice").mkdir(exist_ok=True)
+    (folder_short / "own_voice" / "S05@3000.json").write_text(
+        json.dumps({"ranges": [[3.0, 4.5]], "warnings": [],
+                    "sample": {"manner_similarity": 0.67, "degraded": True, "degraded_reasons": ["too_short"]}}),
         encoding="utf-8",
     )
-    out_bad = _splitter(folder_bad, BuildStub()).run({"S05": voice_split.TRIGGER_MIXED}, heroes={})
-    assert {r["source_id"] for r in out_bad.rows} == {"S05@0"}
-    report_s05 = json.loads((folder_bad / "own_voice" / "split.json").read_text(encoding="utf-8"))["speakers"]["S05"]
-    assert "collapsed subcluster sample" in report_s05["clone_failed"]["S05@3000"]
-    assert report_s05["tails"] >= 3
+    out_ok = _splitter(folder_short, BuildStub()).run({"S05": voice_split.TRIGGER_MIXED}, heroes={})
+    assert {r["source_id"] for r in out_ok.rows} == {"S05@0", "S05@3000"}
+
+
+def test_hidden_built_does_not_split_single_line_on_llm_hint_alone() -> None:
+    a, b = _e(0), _e(1)
+    samples = [_sample(i, 3.0 * i, 2.0, a, p_female=0.1) for i in range(6)]
+    samples.append(_sample(6, 30.0, 3.5, b, p_female=0.1))  # single 3.5 s line, same gender, only llm_mixed_with
+    split = split_speaker("S04", samples, trigger=voice_split.TRIGGER_HIDDEN,
+                          inband=lambda x, y: 0.35, own_ranges=[(0.0, 2.0), (3.0, 5.0)], mixed_with=["other"])
+    assert not split.accepted and split.reason == "single line needs non-LLM signal"
+    # With opposite clean gender, a single 3.5 s line still splits
+    samples[-1] = _sample(6, 30.0, 3.5, b, p_female=0.95)
+    split_opp = split_speaker("S04", samples, trigger=voice_split.TRIGGER_HIDDEN,
+                              inband=lambda x, y: 0.35, own_ranges=[(0.0, 2.0), (3.0, 5.0)], mixed_with=["other"])
+    assert split_opp.accepted and len(split_opp.groups) == 2
 
 
 def test_a_voice_of_a_known_lead_is_reclaimed_unless_the_show_keeps_identities_apart(tmp_path: Path) -> None:

@@ -73,7 +73,8 @@ DROPPED_SHARE = 0.25  # ... and this share of their speech holds two people
 PAIR_DISTINCT_COS = 0.55  # 2-3 spans of an unknown speaker: two this unlike are two voices (if the phone band agrees)
 HERO_MIN_S = 2.0  # a lead's print from the episode needs this much clean speech, else their clip is embedded
 MAX_HERO_SPANS = 24  # the longest spans of a lead that make their print
-MIN_SUBCLUSTER_MANNER_SIM = 0.20  # reject collapsed X-Voice subcluster samples (e.g. +50 dB noise loops -> tails)
+MIN_SUBCLUSTER_MANNER_SIM = 0.30  # reject collapsed / noisy X-Voice subcluster samples -> studio donor tails
+BAD_SUBCLUSTER_DEGRADED = frozenset({"high_cer", "too_long"})  # degraded_reasons that sound robotic / hallucinated
 SPLIT_REPORT = "split.json"  # own_voice/split.json: what the split decided, per speaker
 
 TRIGGER_MIXED = "mixed_skipped"
@@ -589,6 +590,9 @@ def _confirm_hidden(result: SpeakerSplit, samples: Sequence[CueSample], own_rang
         if g == keeper:
             continue
         decision = decide(groups[keeper], groups[g])
+        if (decision["split"] and len(groups[g].members) < 2
+                and set(decision.get("signals") or ()) <= {"llm_mixed_with"}):
+            decision = {**decision, "split": False, "reason": "single line needs non-LLM signal"}
         decisions.append({"lines": len(groups[g].members), "speech_s": round(groups[g].seconds, 2), **decision})
         if decision["split"]:
             confirmed.append(g)
@@ -1010,7 +1014,7 @@ class EpisodeSplitter:
         return unit(self._embed(np.asarray(audio, dtype=np.float32))) if len(audio) else None
 
     def _collapsed_sample_reason(self, sub_id: str) -> str | None:
-        """Reject blatantly collapsed X-Voice subcluster samples (e.g. +50 dB ocean-noise loops) so they fall back to
+        """Reject degraded/robotic or all-noisy X-Voice subcluster samples so they fall back to clean studio donor
         tails instead of playing broken audio."""
         meta_path = self.dir / "own_voice" / f"{sub_id}.json"
         if not meta_path.is_file():
@@ -1019,12 +1023,22 @@ class EpisodeSplitter:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        sample = meta.get("sample") if isinstance(meta, dict) else None
-        if not isinstance(sample, dict):
+        if not isinstance(meta, dict):
             return None
-        msim = sample.get("manner_similarity")
-        if msim is not None and np.isfinite(float(msim)) and float(msim) < MIN_SUBCLUSTER_MANNER_SIM:
-            return f"collapsed subcluster sample (manner_similarity={float(msim):.3f} < {MIN_SUBCLUSTER_MANNER_SIM})"
+        sample = meta.get("sample")
+        if isinstance(sample, dict):
+            bad_reasons = [str(r) for r in (sample.get("degraded_reasons") or []) if str(r) in BAD_SUBCLUSTER_DEGRADED]
+            if bad_reasons:
+                return f"degraded subcluster sample ({', '.join(bad_reasons)})"
+            msim = sample.get("manner_similarity")
+            if msim is not None and np.isfinite(float(msim)) and float(msim) < MIN_SUBCLUSTER_MANNER_SIM:
+                return f"collapsed subcluster sample (manner_similarity={float(msim):.3f} < {MIN_SUBCLUSTER_MANNER_SIM})"
+        ranges = meta.get("ranges")
+        warnings = meta.get("warnings")
+        if isinstance(ranges, list) and ranges and isinstance(warnings, list):
+            noisy = sum(1 for w in warnings if "музыка или шум" in str(w).lower() or "music or noise" in str(w).lower())
+            if noisy >= len(ranges):
+                return f"all {len(ranges)} prompt spans have loud background noise"
         return None
 
     # -- the whole step
