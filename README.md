@@ -114,6 +114,11 @@ downloads it once before the work starts (`stt.run --download-voice-model` from 
 pipeline logs a warning and uses the plain `resnet293` model, which is slightly less accurate (section 10). See
 [section 19](#19-training-the-speaker-model) for how it was made.
 
+**The ESpeech donor library is not in git either.** `models/espeech_donors` holds 62 screened studio Russian voices
+(31 male, 31 female) that the `f5` engine uses for people who have no usable clip of their own (section 11); it is
+built by `stt.donor_build`. `stt.selftest` checks it ("Доноры ESpeech"), and `stt.run` stops at the start
+(preflight) if the settings of the show need the library and it is missing.
+
 ## 4. Keys and personal settings
 
 Keys go into `.env` in the repository root (it is in `.gitignore`). The names the code looks for:
@@ -351,7 +356,7 @@ its own audio track to the video.
 
 | Engine (`--engine`) | Runs on | Voices |
 |---|---|---|
-| `f5` ESpeech | GPU, in `f5_env` | each person in their own voice, cloned from a 5-9 s reference clip cut from the episodes (the voice bank). People without a clip are spoken by TeraTTS |
+| `f5` ESpeech | GPU, in `f5_env` | each person in their own voice, cloned from a 5-9 s reference clip cut from the episodes (the voice bank). A person without a clip gets an own-voice sample: X-Voice (CC-BY-NC weights) makes a Russian sample from a clean piece of their speech in the same episode (`voiceover.engines.f5.own_voice`, from 1 s of speech; a noisy speaker is retried on the Demucs vocal stem). A speaker cluster that mixes several voices is split line by line (`own_voice.split_mixed`). Whoever is still left (under 1 s of speech, cameos, crowd lines) is spoken by a native studio donor twin: the closest of 62 Russian voices in `models/espeech_donors` (`fallback: "donor"`), so by default 0% of the lines go to TeraTTS. The old behaviour is `voiceover.engines.f5.fallback: "teratts"` or `--preset previous` |
 | `teratts` TeraTTS | GPU | one female and one male voice (a blend of `ru_f1` and `ru_f2`, and `ru_m5`); the season's host gets a separate voice (`host_voice`) |
 | `vosk` | CPU | Vosk's built-in voices (49 female, 56 male); the host is spoken by TeraTTS |
 

@@ -1287,3 +1287,67 @@ its "M5C" (identity layer) was built as M5B and its "M5D" (show capability plumb
 - **Not measured yet:** the folder `/media/angrybear/new_large_storage/The Amazing Race` is empty and `output/` has only
   the 8.11 trial logs, so no real TAR replay (team cards, a whole season, the self-clone fallback) was possible; the
   anime profile has no real episode either. Both wait for media.
+
+## 4–6.12 Milestone 7 («Zero-TeraTTS»): no TeraTTS lines in the ESpeech track
+
+Branch `feat/zero-teratts-wave-1` (from `origin/develop @ b089120`), completed 2026-12-06. Benchmark: 5 core episodes,
+2,988 voiced lines (Death Note E01+E02, TAR S01E01, Survivor S20E02, Survivor S50E02).
+
+- **Wave 0** (`6ea3ce8`): `voice_assignment` provenance in `dub.ru.f5.json` and `crowd.f5.json`, per-engine
+  `dub.report.<engine>.json`, `stt/voice_audit.py` over the `audit.resnet293-ft` `LinePrintCache`. Baseline:
+  `212/2988 (7.1%)` TeraTTS lines, `8/8` crowd lines TeraTTS.
+- **Wave 1 v1 → v2** (`ed27c45`, `fe0787e`, `634eb33`): v1 was rejected by the blind A/B (amateur CV21 microphones
+  and echo, pitch noise from raw audio). Rebuilt with strict studio audio QC (`stt/donor_qc.py`: NISQA, C50, Demucs
+  residual, leading/trailing splice edges): **62 studio Russian donors (31M / 31F, 35 with screened calm + energetic
+  manner clips)** in `models/espeech_donors` (closed-loop output NISQA median 4.81 M / 4.71 F, 0% CER), and **Voice
+  Twin v2** (`stt/voice_profile.py`: vocal-stem `SwiftF0` + `WavLM-Large` L3 centred + eGeMAPS + Praat VTL + arousal;
+  B1 96-pair top-1 `0.979`, top-3 `1.000`; B4 pitch error at 0 dB noise `0.275 st`). Blind A/B passed: speech
+  **`79% vs 0%`** (`19W / 5T / 0L`, `Чисто 22/24`, 0 echo / robotic tags), crowd **`58% vs 17%`** (`7W / 3T / 2L`,
+  `Чисто 11/12`), so `crowd.f5_native: true` became the default.
+- **Wave 2** (`7d77596`..`685729f`): per-cue split of mixed clusters (`stt/voice_split.py`, `cue_voices.f5.json`,
+  `own_voice.split_mixed`), safe `gender="unknown"` unblock, one `ui/line_preview.py` + `ui/tabs/edits.py` badge.
+  Calibrated by ear (`30/30` blind A/B): `subcluster` cos median `0.681`, p10 `0.435`, `<0.45: 12.2%` (`0%` on Death
+  Note E01, S20E02, S50E02).
+- **Wave 3** (`83f6d34`): conservative `gender_by_voice` resolver (`stt/gender_resolve.py`; off for anime / Japanese /
+  `merge_identities: false`) on the shared `audit.resnet293-ft` `LinePrintCache`; automatic `gender_by_voice` kept
+  apart from manual `gender_changed`. Reclaimed Survivor S50E02 `#252` (Colby → Genevieve Mushaluk, `cos=0.579`),
+  0 wrong hero swaps.
+- **Wave 4** (`6ab720a`):
+  - Offline `min_s` curve (12 speakers × 6 durations, 267 ESpeech clips): `own_voice.min_s = 1.0` is the exact knee
+    (`0.5 s` collapses to `69.4% < 0.45`; `1.0 s` matches `1.5 s` at `33.3%`, p10 `0.355`, NISQA `4.77`, `0%` CER).
+  - Hard quality / similarity floor in `stt/ru_samples.py` and `stt/own_voice.py` (`MIN_SIMILARITY = 0.35`,
+    `HARD_MAX_CER = 0.15`, `1.0–12.0 s` of speech), calibrated on 80 m6 samples; it rejects the broken S20E02 `S15`
+    (`sim=0.298`).
+  - Selective batched Demucs vocal recovery (`own_voice.demucs_recovery: true` by default) for whole speakers
+    `>= 3.0 s` rejected for low agreeing speech: TAR S01E01 `S14` Brenda Mehta `0.6 s → 7.58 s`, `sim=0.532`, `0%` CER.
+  - The existing cross-episode `ref_pool` (`stt/voice_bank.py`, `POOL_IDENTITY_STRONG = 0.78`) is reused for unnamed
+    recurring identities; `identity_pool` cards stay out of `SeasonVoices`.
+  - Combined 5-episode audit (2,988 lines): **`0 (0.0%)` TeraTTS**, `94.58%` real voices (`2415 bank`, `367 own`,
+    `43 subcluster`, `1 reassign`, `162 donor_twin`).
+  - Combined Wave 3 + Wave 4 blind A/B (12/12 rated): **`wave34_after = 2.00/2.00`**, `Чисто: 12/12 (100%) vs 5/12
+    (42%)`, `Точнее голос: 11/12 (92%) vs 1/12 (8%)` (`5/5` Demucs recovery, `5/5` short `own_voice`, `1/1` Wave 3
+    hero reclaim, a clean donor on S20E02 `S15`).
+- **Wave 5** (`939b79a`, `32181ba`):
+  - The pre-translate structural `cluster_split` was skipped on data: 0 first-person gender errors in the Russian
+    translation across all 2,988 lines; the remaining 162 donor lines are `<1 s` tails and cameos.
+  - Validated settings became defaults in `stt_config.json`: `voiceover.engines.f5.fallback: "donor"`,
+    `own_voice.split_mixed: true`, `resolve_gender_by_voice: true` (joining `crowd.f5_native: true`,
+    `demucs_recovery: true`, `min_similarity: 0.35`). The pre-M7 settings are pinned in `presets.previous`.
+  - Per-show `preflight` donor-library guard (`stt/preflight.py`, `stt/run.py`), config-aware `stt.selftest` check
+    (`_espeech_donors`), movie `standins.json` isolation (`voice_bank.enabled: false`), settings exposed in the UI and
+    `/dub-run` (`ui/settings.py`, `ui/run_setup.py`, `ui/help.md`).
+  - Upstream `RUAccent` bug with capitalized homographs fixed by `CaseAwareRUAccent` in `utils/text_normalizer.py`:
+    40 of 42 such errors across the 5 episodes (`"Готов?" -> "Гот+ов?"`, `"Порой..." -> "Пор+ой..."`,
+    `"Стоит..." -> "Сто+ит..."`); `stress.json` dictionary precedence kept; `prepare_version` `3 -> 4`.
+- **Live end-to-end check on unseen media with the default settings** (`$0`, subscription):
+  - **TAR `The.Amazing.Race.S01E02`, seeded with the E01 season bank:** `0/869 (0.0%)` TeraTTS, `0/1` crowd TeraTTS,
+    `93.7%` real voices (`623 bank`, `150 own`, `41 subcluster`, `55 donor_twin`), gender mismatch `0.5%` (`0.90`),
+    `S12` Bill recovered by Demucs (`0.4 s → 3.86 s`), Brenda matched through the E01 `ref_pool` (`P019`), the false
+    gender flip on Frank (`#109`, own cos `0.550`) retained in his own voice, 0 capitalized-homograph errors in
+    `stress.json`.
+  - **Animated feature film `Superman: Doomsday`** (77.7 min, `--show movie --engine f5`): `0/721 (0.0%)` TeraTTS,
+    `84.7%` real voices with `voice_bank.enabled: false` (`603 own` across 17 characters, cos median `0.663`;
+    `7 subcluster`, cos median `0.765`, `0% < 0.45`; `1 reassign` to Lois Lane `#553`, `cos=0.713`; `6 own_retain`
+    false gender flips on Dr. Murphy; `110 donor_twin` cameos / tails), 0 `standins.json` files created.
+  - Noticed there: `Superman.Doomsday.2007.mkv` has a Russian dub as stream `0:a:0` and English as `0:a:1`; choosing
+    the stream by `source_lang` is an open item in `docs/roadmap.md`.

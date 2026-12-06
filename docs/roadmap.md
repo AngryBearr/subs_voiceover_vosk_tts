@@ -29,6 +29,30 @@ preview in `ui/line_preview.py`, and the 6-episode neighbor-pause scheduling aud
 - Remaining small M5 follow-ups folded into M6 below: promoting `subtitles.short_hint_repair: true` after listening
   and multi-episode TAR S01 validation.
 
+### M7: «Zero-TeraTTS» — done (06.12.2026)
+
+Branch `feat/zero-teratts-wave-1` (from `origin/develop @ b089120`); details and every number in `docs/history.md`.
+
+- **Result:** on the 5 core episodes (2,988 voiced lines: Death Note E01+E02, TAR S01E01, Survivor S20E02, S50E02)
+  the `f5` track went from `212/2988 (7.1%)` TeraTTS lines and `8/8` TeraTTS crowd lines to **`0 (0.0%)` TeraTTS**,
+  `94.58%` real voices (`2415 bank`, `367 own`, `43 subcluster`, `1 reassign`, `162 donor_twin`).
+- **What was built:** `voice_assignment` provenance and `stt/voice_audit.py` (Wave 0); 62 studio Russian donors
+  (31M / 31F) in `models/espeech_donors` matched by Voice Twin v2, native ESpeech crowd (Wave 1 v2, blind A/B
+  speech `79% vs 0%`, crowd `58% vs 17%`); per-cue split of mixed clusters (`stt/voice_split.py`, Wave 2);
+  conservative `gender_by_voice` resolver (`stt/gender_resolve.py`, Wave 3); `own_voice.min_s = 1.0` confirmed, hard
+  quality floor (`MIN_SIMILARITY = 0.35`, `HARD_MAX_CER = 0.15`), batched Demucs vocal recovery and cross-episode
+  `ref_pool` for unnamed recurring identities (Wave 4; Wave 3 + 4 blind A/B `2.00/2.00`, `Чисто 12/12 vs 5/12`).
+- **Defaults since Wave 5:** `voiceover.engines.f5.fallback: "donor"`, `own_voice.split_mixed: true`,
+  `resolve_gender_by_voice: true`, `crowd.f5_native: true`, `own_voice.demucs_recovery: true`,
+  `min_similarity: 0.35`; the pre-M7 behaviour is pinned in `presets.previous`. Per-show preflight donor-library
+  guard, `stt.selftest` donor check, movie `standins.json` isolation, `CaseAwareRUAccent` (40/42 capitalized-homograph
+  stress errors fixed, `prepare_version` `3 -> 4`).
+- **Live check on unseen media with the defaults (`$0`):** TAR `S01E02` seeded with the E01 season bank —
+  `0/869` TeraTTS, `93.7%` real voices, gender mismatch `0.5%`; `Superman: Doomsday` (77.7 min, `--show movie
+  --engine f5`) — `0/721` TeraTTS, `84.7%` real voices with `voice_bank.enabled: false`.
+- **Skipped on data:** the pre-translate structural `cluster_split` (0 first-person translation gender errors in
+  all 2,988 lines; the remaining 162 donor lines are `<1 s` tails and cameos).
+
 ---
 
 ## Milestone 6 (Next): Acoustic Hygiene, Clean Multi-Episode Voice Selection & Speaker/Gender Robustness
@@ -99,18 +123,29 @@ speaker identity and gender stable through loudspeakers, crying, shouting, and v
      imitating another voice.
   3. **Multi-episode TAR S01 benchmark (`E01-E05`):** run 3–5 episodes of `/media/angrybear/large_storage/Downloads/The Amazing Race Season 1 - 30/Season 01` together with the new guards and M6B clean reference selection to verify dramatic reduction in `standin_pool` usage and gender errors.
 
-## Remaining generic voices (tracked under M6B/M6C)
+## Remaining generic voices (mostly closed by M7)
 
-After own-voice clones, `fill.voice: speaker` and `season_voices.guests: home` (all on by default since 21.11,
-`docs/history.md`, study of 20.11), what is left per season: mixed clusters (S20 34, S49 65, S50 36 lines),
-speakers under 1 s of clean speech (1-22 lines), fill lines whose speaker has no voice (1-21), speakers of
-unknown gender (S50 84: the tribe "Kalo" named as a person). Planned:
+M7 (06.12) removed TeraTTS from the `f5` track by default: `0 (0.0%)` of 2,988 lines on the 5 core episodes and
+`0/869`, `0/721` on two unseen ones. The groups listed here before are handled as follows:
 
-- (a) voice identities across episodes for Survivor (`voice_bank.identities` / `stitch`, today on only for
-  The Amazing Race), so a small unnamed voice gathers speech from several episodes and a mixed cluster splits
-  into its voices; measured on S51 (SDH labels) before any default;
-- (b) a tribe name is never a speaker name ("Kalo") — done 30.11 (`nonpersons`);
-- (c) subtitle labels as hints where they exist.
+- mixed clusters — split per cue (`own_voice.split_mixed`, `stt/voice_split.py`, `cue_voices.f5.json`);
+- speakers under 1 s of clean speech and other people without a usable clip — a native studio donor twin
+  (`fallback: "donor"`, `models/espeech_donors`) instead of TeraTTS; whole speakers `>= 3.0 s` rejected for low
+  agreeing speech are first retried on the Demucs vocal stem (`own_voice.demucs_recovery`);
+- speakers of unknown gender — safe `gender="unknown"` unblock; the tribe "Kalo" named as a person — done 30.11
+  (`nonpersons`);
+- unnamed recurring voices across episodes — the existing cross-episode `ref_pool` (`stt/voice_bank.py`,
+  `POOL_IDENTITY_STRONG = 0.78`), `identity_pool` cards stay out of `SeasonVoices`.
+
+Still open:
+
+- the remaining donor-twin lines are not the person's own voice (162 of 2,988 on the core set, `<1 s` tails and
+  cameos; 55 of 869 on TAR `S01E02`, 110 of 721 on `Superman: Doomsday`);
+- known false gender flips that are kept in the own voice rather than fixed at the source (Frank `#109` on TAR
+  `S01E02`, 6 `own_retain` lines of Dr. Murphy in `Superman: Doomsday`);
+- voice identities across episodes for Survivor (`voice_bank.identities` / `stitch`, today on only for The Amazing
+  Race), measured on S51 (SDH labels) before any default;
+- subtitle labels as hints where they exist.
 
 ## Listening and reference follow-ups
 
@@ -123,10 +158,12 @@ unknown gender (S50 84: the tribe "Kalo" named as a person). Planned:
 ## Other shows: The Amazing Race (follow-up under M6C)
 
 Code done 01.12 (M5C, `docs/history.md`) and single-episode live replay done on `S01E01` (`output/stt_demo_m5/`):
-team-card parser, `cast_kind: teams`, 93/94 Stremio SDH labels pinned, 93.3% cloned lines. Next (under M6C):
-run 3–5 episodes of `/media/angrybear/large_storage/Downloads/The Amazing Race Season 1 - 30/Season 01` together
-so `voice_bank` and `season_voices` gather clean multi-episode clips instead of short `own_voice` / `standin_pool`
-fallbacks.
+team-card parser, `cast_kind: teams`, 93/94 Stremio SDH labels pinned, 93.3% cloned lines. First multi-episode
+check done in M7 (06.12): `S01E02` seeded with the E01 season bank and the default settings — `0/869 (0.0%)`
+TeraTTS, `93.7%` real voices (`623 bank`, `150 own`, `41 subcluster`, `55 donor_twin`), gender mismatch `0.5%`,
+`Brenda` matched through the E01 `ref_pool` (`P019`). Next (under M6C): run 3–5 episodes of
+`/media/angrybear/large_storage/Downloads/The Amazing Race Season 1 - 30/Season 01` together so `voice_bank` and
+`season_voices` gather clean multi-episode clips and the share of donor twins and short `own_voice` clips drops.
 
 ## Smaller open items
 
@@ -138,6 +175,8 @@ fallbacks.
   31.10); a LavaSR fine-tune for narrowband seasons (plan of 7.11).
 - S20E02 / E03 in cloned voices: re-voice with `--engine f5` so Courtney and Danielle get their clips.
 - Tips from Telegram and 4pda still untested: `docs/history.md` §6.
+- Multi-audio MKVs: pick the audio stream that matches `source_lang` instead of the first one. Noticed in M7 on
+  `Superman.Doomsday.2007.mkv`, where stream `0:a:0` was a Russian dub and English was `0:a:1`.
 
 ## Not planned
 
