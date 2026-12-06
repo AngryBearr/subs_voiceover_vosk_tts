@@ -1049,7 +1049,12 @@ def run_all(args: argparse.Namespace, config: dict[str, Any], files: list[Path],
     args.planned_engines = engines  # the finished video's size budget counts these voice-over tracks
     from stt import preflight
 
-    absent = preflight.missing_envs(REPO_ROOT, config, engines, args.until, STAGES)
+    forced = getattr(args, "show", None)
+    show_configs = ([apply_show(config, show) for show in dict.fromkeys(show_of(config, media, forced) for media in files)]
+                    if files else [config])
+    absent = list(dict.fromkeys(
+        item for show_cfg in show_configs
+        for item in preflight.missing_envs(REPO_ROOT, show_cfg, engines, args.until, STAGES)))
     if absent:  # stop now instead of a quietly worse result hours later
         raise SystemExit(preflight.message(absent))
     if args.season_voices_only:

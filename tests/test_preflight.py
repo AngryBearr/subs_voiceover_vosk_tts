@@ -201,3 +201,57 @@ def test_shared_config_needs_the_donor_library_for_f5_only() -> None:
     assert preflight.donor_library_need(shared, ["teratts", "vosk"], "mix", STAGES) is None
     previous = apply_preset(shared, "previous")
     assert preflight.donor_library_need(previous, ["f5"], "mix", STAGES) is None  # pre-M7: TeraTTS, no f5 crowd
+
+
+def test_run_all_preflight_uses_show_specific_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+
+    from stt import run
+
+    _make_env(tmp_path, "f5_env")
+    custom_donors = _make_donors(tmp_path / "custom_donors")
+    monkeypatch.setattr(run, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(run, "check_paid_steps", lambda config: None)
+    monkeypatch.setattr(run, "check_subscription", lambda config: True)
+    monkeypatch.setattr(run, "season_voices_files", lambda files, config, args: [])
+    ran: list[list[Path]] = []
+    monkeypatch.setattr(run, "run_lanes", lambda files, out_root, args, config, engines, **kw: ran.append(list(files)))
+
+    def make_args(show: str | None) -> argparse.Namespace:
+        return argparse.Namespace(
+            engine="f5", until="mix", force=None, show=show,
+            download_voice_model=False, season_voices_only=False, prepare=False,
+        )
+
+    media = tmp_path / "ep01.mkv"
+    base_donor = {
+        "diarizer": "pyannote-community-1",
+        "voiceover": {"engines": {"f5": {"fallback": "donor"}}},
+        "crowd": {"enabled": True, "f5_native": True},
+        "shows": {
+            "custom": {"auto_match": False, "settings": {
+                "voiceover": {"engines": {"f5": {"donors_dir": str(custom_donors)}}}}},
+            "legacy": {"auto_match": False, "settings": {
+                "voiceover": {"engines": {"f5": {"fallback": "teratts"}}},
+                "crowd": {"enabled": True, "f5_native": False}}},
+        },
+    }
+    # 1. Show with valid custom donors_dir succeeds even though default models/espeech_donors is missing
+    run.run_all(make_args("custom"), base_donor, [media], tmp_path / "out")
+    assert ran == [[media]]
+    # 2. Show switching to teratts + non-native crowd is not blocked by missing default donors
+    ran.clear()
+    run.run_all(make_args("legacy"), base_donor, [media], tmp_path / "out")
+    assert ran == [[media]]
+    # 3. Show enabling donor mode on a teratts base config IS caught at preflight
+    base_teratts = {
+        "diarizer": "pyannote-community-1",
+        "voiceover": {"engines": {"f5": {"fallback": "teratts"}}},
+        "crowd": {"enabled": True, "f5_native": False},
+        "shows": {
+            "donor_only": {"auto_match": False, "settings": {
+                "voiceover": {"engines": {"f5": {"fallback": "donor"}}}}},
+        },
+    }
+    with pytest.raises(SystemExit, match="donors_manifest.json"):
+        run.run_all(make_args("donor_only"), base_teratts, [media], tmp_path / "out")
