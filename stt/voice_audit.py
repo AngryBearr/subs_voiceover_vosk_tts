@@ -332,12 +332,17 @@ def voice_gender(cue: Mapping[str, Any], card: Mapping[str, Any] | None = None, 
     """The gender of the voice a line is spoken with (``"female"``, ``"male"`` or None when unknown).
 
     ``card``: the card of the line's speaker. ``assignment_kind`` / ``source_id`` (``classify_cue_voice``) say whose
-    voice it is: a part of a split mixed speaker (``subcluster`` / ``reassign``, ``stt.voice_split``) first takes the
-    ``voice_gender`` its ``voice_assignment`` records; a reassigned line has the voice of the lead
-    ``hero_speaker`` / ``source_id`` (a speaker id of ``speakers_by_id``, else a card's ``person_id``, ``name`` or
-    ``label_ru``), a ``subcluster`` line the own clone of one voice of a mixed cluster (never the cluster card's
+    voice it is: a ``voice_gender`` the line's ``voice_assignment`` records comes first (a part of a split mixed
+    speaker, ``subcluster`` / ``reassign`` of ``stt.voice_split``, and a ``gender_by_voice`` line that kept its
+    speaker's own voice or took a lead's, ``stt.gender_resolve``: not the flipped gender of the line); a reassigned
+    line has the voice of the lead ``hero_speaker`` / ``source_id`` (a speaker id of ``speakers_by_id``, else a
+    card's ``person_id``, ``name`` or ``label_ru``), a ``subcluster`` line the own clone of one voice of a mixed cluster (never the cluster card's
     gender: None when not recorded), a neutral, generic or donor clip is nobody's own voice (its file name, else the
     line's gender, tells), any other clip is the speaker's own unless the line's gender was changed."""
+    assignment = cue.get("voice_assignment")
+    assignment = assignment if isinstance(assignment, Mapping) else {}
+    if assignment.get("voice_gender") in ("female", "male"):
+        return str(assignment["voice_gender"])
     voice = str(cue.get("voice") or "")
     if voice.startswith(TERATTS):
         return "female" if "ru_f" in voice else "male" if "ru_m" in voice else None
@@ -346,10 +351,6 @@ def voice_gender(cue: Mapping[str, Any], card: Mapping[str, Any] | None = None, 
     if "fallback_male" in voice:
         return "male"
     own_gender = cue.get("gender") if cue.get("gender") in ("female", "male") else None
-    assignment = cue.get("voice_assignment")
-    assignment = assignment if isinstance(assignment, Mapping) else {}
-    if assignment_kind in ("subcluster", "reassign") and assignment.get("voice_gender") in ("female", "male"):
-        return str(assignment["voice_gender"])
     if assignment_kind == "subcluster":
         return None  # the clone of one voice of a mixed cluster: the cluster's card says nothing about it
     if assignment_kind == "reassign":
@@ -537,14 +538,21 @@ def cue_prints(cues: Sequence[Mapping[str, Any]], audio: np.ndarray, embedder: E
     """Unit prints of the voiced lines of ``MIN_S`` or longer, by ``(start_ms, end_ms)``; new ones are saved in
     ``cache``. A line is cut from ``audio`` (which starts ``offset`` seconds into the media), centre-cropped to
     ``MAX_S`` and repeated up to ``PAD_S`` when shorter."""
+    spans = [(int(cue["start"]), int(cue["end"])) for cue in cues
+             if _is_voiced(cue) and _duration_ms(cue) >= MIN_S * 1000]
+    return span_prints(spans, audio, embedder, cache, offset)
+
+
+def span_prints(spans: Sequence[tuple[int, int]], audio: np.ndarray, embedder: Embed, cache: LinePrintCache,
+                offset: float = 0.0) -> dict[tuple[int, int], np.ndarray]:
+    """Unit prints of media-time spans ``(start_ms, end_ms)`` of ``MIN_S`` or longer, cut, cropped and padded as
+    ``cue_prints`` does (the same cache serves both); new ones are saved in ``cache``."""
     from stt.line_gender import crop
 
     clips: dict[tuple[int, int], np.ndarray] = {}
-    for cue in cues:
-        if not _is_voiced(cue) or _duration_ms(cue) < MIN_S * 1000:
-            continue
-        key = (int(cue["start"]), int(cue["end"]))
-        if key in clips:
+    for start, end in spans:
+        key = (int(start), int(end))
+        if key in clips or key[1] - key[0] < MIN_S * 1000:
             continue
         clip = _cue_clip(audio, key[0], key[1], offset)
         if len(clip) >= int(MIN_S * RATE):

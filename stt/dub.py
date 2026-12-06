@@ -470,7 +470,15 @@ def resolve_line_voice(
     cue = None if split is not None and not tail else _cue_voice(
         rec, own_voice, gender, cue_voices, on_screen_voice=on_screen_voice, fill_voice=fill_voice,
         corrected=corrected)
-    if split is not None and not tail:  # one voice of a mixed cluster: its own clone or a known hero's voice
+    if split is not None and _row_kind(split) == RETAIN_KIND:  # a false flip: the speaker's own voice stays
+        voice = split["voice"]
+        own_kind = str(split.get("own_kind") or "own")
+        assignment = {"kind": own_kind if own_kind in RETAIN_OWN_KINDS else "own",
+                      "source_id": str(split.get("source_id") or speaker),
+                      "reason": str(split.get("reason") or "gender_by_voice_own_retain"), "scope": "line"}
+        if split.get("gender") in ("male", "female"):  # for the audit: the speaker's gender, not the flipped one
+            assignment["voice_gender"] = str(split["gender"])
+    elif split is not None and not tail:  # one voice of a mixed cluster: its own clone or a known hero's voice
         voice = split["voice"]
         assignment = {"kind": _row_kind(split), "source_id": str(split.get("source_id") or ""),
                       "reason": str(split.get("reason") or "mixed_cluster_split"), "scope": "line"}
@@ -525,7 +533,9 @@ def _cue_voice(rec: Mapping[str, Any], own_voice: int | str | None, gender: str,
     return cue
 
 
-SPLIT_KINDS = ("subcluster", "reassign")  # cue_voices rows of a split mixed speaker that win over its voice
+RETAIN_KIND = "own_retain"  # a gender_by_voice line that keeps its speaker's own voice (stt.gender_resolve)
+SPLIT_KINDS = ("subcluster", "reassign", RETAIN_KIND)  # cue_voices rows of a line's own voice, over the speaker's
+RETAIN_OWN_KINDS = ("bank", "own", "host")  # the real voices an ``own_retain`` row may keep
 TAIL_KIND = "tail"  # ... a line of that speaker on no voice of its own (too short to clone)
 TAIL_REASON = "mixed_cluster_tail"
 
@@ -541,7 +551,9 @@ def split_row(rec: Mapping[str, Any], cue_voices: Mapping[tuple[int, int], Mappi
     ``tail``) that applies to the line, else None. Never for a line a person gave a speaker or gender
     (``corrected``: the person decided), a line now of another speaker than the row's, a line ``plan`` gives the
     neutral voice or shows as text, or a gender changed by hand. A ``subcluster`` / ``reassign`` row of the other
-    gender than a line whose gender was heard on its own voice (``gender_by_voice``) is not used either."""
+    gender than a line whose gender was heard on its own voice (``gender_by_voice``) is not used either. An
+    ``own_retain`` row (``stt.gender_resolve``: a ``gender_by_voice`` flip that is the speaker's own voice after all)
+    applies only to a ``gender_by_voice`` line of the row's speaker; its gender is the speaker's, not the line's."""
     if not cue_voices:
         return None
     try:
@@ -557,6 +569,14 @@ def split_row(rec: Mapping[str, Any], cue_voices: Mapping[tuple[int, int], Mappi
         return None
     if not line_twin_eligible(rec, on_screen_voice=on_screen_voice, fill_voice=fill_voice, corrected=()):
         return None
+    if kind == RETAIN_KIND:
+        if not row.get("voice") or not rec.get("gender_by_voice") or rec.get("gender_changed") \
+                or not row.get("speaker") or row.get("speaker") != rec.get("speaker"):
+            return None
+        own_kind = row.get("own_kind")
+        if own_kind is not None and str(own_kind) not in ("bank", "own", "host"):
+            return None
+        return row
     if kind in SPLIT_KINDS:
         if not row.get("voice"):
             return None
@@ -575,8 +595,9 @@ def load_cue_voices(path: Path | None, *,
     "kind", "gender", "source_id", "speaker", "reason", ...}]}``) as ``{(start_ms, end_ms): cue}``; None for no file,
     an unreadable one or one without cues (logged). ``cues``: the translated lines as saved (``subs.ru.json``); a file
     whose ``cues_sha1`` is not their ``stt.acoustic.cues_fingerprint`` was made for other lines and is ignored (a file
-    without one, of Wave 1, is still read). Rows kept: ``subcluster`` / ``reassign`` with a voice (any gender),
-    ``tail`` (any gender, no voice needed), and donor twins (no ``kind``) with a voice and a male / female gender."""
+    without one, of Wave 1, is still read). Rows kept: ``subcluster`` / ``reassign`` / ``own_retain`` with a voice
+    (any gender), ``tail`` (any gender, no voice needed), and donor twins (no ``kind``) with a voice and a male /
+    female gender."""
     if path is None or not Path(path).is_file():
         return None
     try:
@@ -648,9 +669,11 @@ def _is_line_twin(assignment: object) -> bool:
 
 
 def _is_split_voice(assignment: object) -> bool:
-    """A line voiced by a part of a split mixed speaker (``subcluster`` / ``reassign``, ``scope: line``)."""
-    return isinstance(assignment, Mapping) and assignment.get("kind") in SPLIT_KINDS \
-        and assignment.get("scope") == "line"
+    """A line with a voice of its own that is no donor twin (``scope: line``): a part of a split mixed speaker
+    (``subcluster`` / ``reassign``) or a ``gender_by_voice`` line resolved by ``stt.gender_resolve`` (its speaker's
+    own voice, ``own_retain``, or a known hero's)."""
+    return isinstance(assignment, Mapping) and assignment.get("scope") == "line" \
+        and assignment.get("kind") != "donor_twin"
 
 
 def generic_voice_assignment(voice: int | str, reason: str) -> dict[str, str]:

@@ -312,6 +312,9 @@ VOICE_KIND_RU: dict[str, str] = {
     "standin": "замена", "host": "ведущий",
 }
 CUE_VOICES = "cue_voices.f5.json"  # per-line voices of the ESpeech track (``stt.episode_vo``)
+GBV_OWN_RETAIN = "gender_by_voice_own_retain"  # stt.gender_resolve: a false flip kept the speaker's own voice
+GBV_HERO_RECLAIM = "gender_by_voice_hero_reclaim"  # ... a flipped line that is a known lead's voice
+GBV_REASONS = (GBV_OWN_RETAIN, GBV_HERO_RECLAIM)
 # what the speaker's own voice is, when it is not their clone (``voice_assignment.kind``)
 _OWN_VOICE_RU: dict[str, str] = {"standin": "замена", "host": "голос ведущего"}
 
@@ -414,7 +417,8 @@ def _script_is_current(mine: Mapping[str, Any], record: Mapping[str, Any] | None
     """Whether the voice of the script line ``mine`` is still the voice of the line as the form shows it: the same
     speaker and gender (the form shows an unknown gender as male), and, for a line a person gave a speaker or gender
     (``corrected``), a script made after that correction: the corrected speaker and gender, and no voice ``stt.dub``
-    never gives such a line (a part of a split mixed speaker, its tail, the neutral voice)."""
+    never gives such a line (a part of a split mixed speaker, its tail, the neutral voice, a ``gender_by_voice``
+    voice of ``stt.gender_resolve``)."""
     from stt.dub import SPLIT_KINDS, TAIL_KIND, TAIL_REASON
 
     was = mine.get("gender")
@@ -431,7 +435,7 @@ def _script_is_current(mine: Mapping[str, Any], record: Mapping[str, Any] | None
     kind, reason = (assignment.get("kind"), assignment.get("reason")) if isinstance(assignment, dict) else (None, None)
     return (mine.get("speaker") == record.get("speaker") and was == record.get("gender")
             and bool(mine.get("gender_changed")) == bool(record.get("gender_changed"))
-            and kind not in (*SPLIT_KINDS, TAIL_KIND, "neutral") and reason != TAIL_REASON)
+            and kind not in (*SPLIT_KINDS, TAIL_KIND, "neutral") and reason not in (TAIL_REASON, *GBV_REASONS))
 
 
 def _form_record(record: Mapping[str, Any] | None, index: int, speaker_id: str | None, gender: str,
@@ -468,6 +472,10 @@ def _voice_note(assignment: Mapping[str, Any], voice: Any, own_voice: Any, voice
 
     kind, source = str(assignment.get("kind") or ""), str(assignment.get("source_id") or "").strip()
     if assignment.get("scope") == "line":  # a voice of this line alone (``cue_voices.f5.json``)
+        if assignment.get("reason") == GBV_OWN_RETAIN:
+            return "свой голос говорящего (ложная смена пола отфильтрована)"
+        if assignment.get("reason") == GBV_HERO_RECLAIM:
+            return "голос героя" + (f" {source}" if source else "") + ": реплика переназначена по звучанию"
         if kind == "subcluster":
             return "отдельный клон для части реплик этого говорящего" + (f" (подкластер {source})" if source else "")
         if kind == "reassign":
@@ -544,7 +552,8 @@ def episode_config(folder: Path, engine: str) -> tuple[dict[str, Any], str]:
     cfg = stt_cfg.get("voiceover") or {}
     vo_config = _load(REPO_ROOT / cfg.get("config", "voiceover_config.json"))
     settings = {k: v for k, v in (cfg.get("engines", {}).get(engine) or {}).items()
-                if k not in ("voices", "fallback", "own_voice", "standin_pool", "reference_language")}
+                if k not in ("voices", "fallback", "own_voice", "standin_pool", "reference_language",
+                             "resolve_gender_by_voice")}
     settings.pop("sample_rate", None)
     f5 = (cfg.get("engines", {}).get("f5") or {}) if engine == "f5" else {}
     donors_dir = _donors_dir(f5) if engine == "f5" else None

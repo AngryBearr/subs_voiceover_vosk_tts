@@ -1378,3 +1378,45 @@ def test_a_split_speaker_is_audited_without_false_gender_mismatches(tmp_path: Pa
     assert report["gender"]["non_neutral"]["strict_090"]["cues"] == 0  # every woman heard has a woman's voice
     assert canonical_teratts_reason(rows[4]["reason"]) == "mixed_cluster"
     assert report["own_voice_hidden"]["speakers_checked"] == 0
+
+
+def test_voice_gender_of_resolved_gender_by_voice_lines() -> None:
+    kim = {"gender": "female"}
+    flipped = {"voice": "/refs/Kim.wav#1", "gender": "male", "speaker": "S03", "gender_by_voice": {"p_female": 0.1}}
+    retain = {"kind": "bank", "source_id": "Kim", "reason": "gender_by_voice_own_retain", "scope": "line"}
+    cue = {**flipped, "voice_assignment": {**retain, "voice_gender": "female"}}
+    assert voice_gender(cue, kim, assignment_kind="bank", source_id="Kim") == "female"  # the voice kept, not the flip
+    own = {**flipped, "voice_assignment": {**retain, "kind": "own", "voice_gender": "female"}}
+    assert voice_gender(own, kim, assignment_kind="own", source_id="S03") == "female"
+    older = {**flipped, "voice_assignment": retain}  # nothing recorded: the line's gender, as before
+    assert voice_gender(older, kim, assignment_kind="bank", source_id="Kim") == "male"
+    hero = {**flipped, "voice": "/refs/Jeff.wav#2", "voice_assignment": {
+        "kind": "reassign", "source_id": "Jeff", "reason": "gender_by_voice_hero_reclaim", "scope": "line",
+        "voice_gender": "male", "hero_speaker": "S01"}}
+    assert voice_gender(hero, kim, assignment_kind="reassign", source_id="Jeff") == "male"
+
+
+def test_resolved_gender_by_voice_lines_are_audited_with_the_voice_they_got(tmp_path: Path) -> None:
+    ep = Episode(tmp_path)
+    ep.card("S01", "Jeff", "male")
+    ep.card("S03", "Kim", "female")
+    ep.card("S04", "Dee", "female")
+    jeff, kim, dee = ep.bank("Jeff", BOB), ep.bank("Kim", ANN), ep.bank("Dee", EVE)
+    mark = {"p_female": 0.05, "speaker_gender": "female"}
+    for _ in range(2):
+        ep.cue("S01", {BOB: 1}, jeff)
+        ep.cue("S03", {ANN: 1}, kim, gender="female")
+        ep.cue("S04", {EVE: 1}, dee, gender="female")
+    ep.cue("S03", {ANN: 1}, kim, gender="male", gender_by_voice=mark,  # a false flip: Kim keeps her voice
+           voice_assignment={"kind": "bank", "source_id": "Kim", "reason": "gender_by_voice_own_retain",
+                             "scope": "line", "voice_gender": "female"})
+    ep.cue("S04", {BOB: 1}, jeff, gender="male", gender_by_voice=mark,  # Jeff heard in Dee's cluster
+           voice_assignment={"kind": "reassign", "source_id": "Jeff", "reason": "gender_by_voice_hero_reclaim",
+                             "scope": "line", "voice_gender": "male", "hero_speaker": "S01"})
+    report = run(ep.write(), tmp_path)
+    rows = report["cues_detail"][-2:]
+    assert [(r["category"], r["voice_gender"], r["flipped"]) for r in rows] == [("bank", "female", True),
+                                                                               ("reassign", "male", True)]
+    assert report["gender"]["non_neutral"]["strict_090"]["cues"] == 0  # each line's voice is of the gender heard
+    flips = {c["index"]: c for c in report["gender_by_voice"]["cues"]}
+    assert flips[7]["class"] == "likely_false_flip_own_speaker" and flips[8]["class"] == "likely_known_hero_insert"

@@ -58,9 +58,9 @@ F5_FALLBACKS = ("vosk", "teratts", "donor")  # voiceover.engines.f5.fallback: th
 
 def validate_config(config: dict[str, Any]) -> None:
     """Check the settings whose wrong value would silently change who speaks (``ValueError``): the ESpeech fallback
-    (``voiceover.engines.f5.fallback``), ``voiceover.engines.f5.own_voice.split_mixed`` and ``crowd.f5_native``, here
-    and in the settings of every preset and show. Absent keys are fine: a minimal config stays valid; ``null`` for the
-    two flags counts as false."""
+    (``voiceover.engines.f5.fallback``), ``voiceover.engines.f5.own_voice.split_mixed``,
+    ``voiceover.engines.f5.resolve_gender_by_voice`` and ``crowd.f5_native``, here and in the settings of every preset
+    and show. Absent keys are fine: a minimal config stays valid; ``null`` for the flags counts as false."""
 
     def check(settings: Any, where: str) -> None:
         if not isinstance(settings, dict):
@@ -76,6 +76,10 @@ def validate_config(config: dict[str, Any]) -> None:
                 and not isinstance(own_voice["split_mixed"], bool):
             raise ValueError(f"{where}voiceover.engines.f5.own_voice.split_mixed must be true or false, "
                              f"got {own_voice['split_mixed']!r}")
+        if isinstance(f5, dict) and f5.get("resolve_gender_by_voice") is not None \
+                and not isinstance(f5["resolve_gender_by_voice"], bool):
+            raise ValueError(f"{where}voiceover.engines.f5.resolve_gender_by_voice must be true or false, "
+                             f"got {f5['resolve_gender_by_voice']!r}")
         crowd = settings.get("crowd")
         if isinstance(crowd, dict) and crowd.get("f5_native") is not None and not isinstance(crowd["f5_native"], bool):
             raise ValueError(f"{where}crowd.f5_native must be true or false, got {crowd['f5_native']!r}")

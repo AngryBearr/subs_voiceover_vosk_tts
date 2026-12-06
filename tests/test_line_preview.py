@@ -737,3 +737,111 @@ def test_generic_voice_is_never_a_line_or_speaker_voice_of_the_script(parity: Pa
     assert lp._generic_voice(folder, "f5", "female", records, {}) == "/clips/safe_f.wav#5"
     assert lp._generic_voice(folder, "f5", "male", records, {}) == MALE
     assert lp._generic_voice(folder, "f5", "female", [], {}) == generic["female"]  # no script: its report is not read
+
+
+# ---------------------------------------------------------------- gender_by_voice lines resolved by stt.gender_resolve
+
+GBV_LINES = (  # number, speaker, gender (the gender heard: lines 3-6 are flipped by the voice)
+    (1, "S01", "male"), (2, "S15", "female"), (3, "S15", "male"), (4, "S02", "male"), (5, "S02", "male"),
+    (6, "S15", "male"))
+
+
+class GbvParity(Parity):
+    """An episode whose ``gender_by_voice`` lines were resolved: line 3 kept S15's own voice (``own_retain``), line 4
+    is Jeff's (``reassign``), line 5 is nobody's (no row: the generic voice), line 6 kept S15's voice too."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from voiceover.engine_f5 import voice_id
+
+        self.tmp_path = tmp_path
+        self.folder = tmp_path / "out" / "ep"
+        flipped = {3, 4, 5, 6}
+        subs = [{"index": n, "start": 3000 * n - 2000, "end": 3000 * n, "duration": 2000, "text": [f"Реплика {n}."],
+                 "text_en": [f"Line {n}."], "speaker": speaker, "speaker_name": speaker, "gender": gender,
+                 "window_ms": 2500, **({"gender_by_voice": {"p_female": 0.05, "speaker_gender": "female"}}
+                                       if n in flipped else {})} for n, speaker, gender in GBV_LINES]
+        _write(self.folder / "subs.ru.json", subs)
+        _write(self.folder / "speakers.json", [
+            {"id": "S01", "name": "Jeff Probst", "gender": "male", "cues": 1},
+            {"id": "S02", "name": "Julie", "gender": "female", "cues": 2},
+            {"id": "S15", "name": "Kim", "gender": "female", "cues": 3}])
+        self.clips = {name: _clip(tmp_path, name) for name in ("Jeff Probst", "Julie", "Kim")}
+        _write(self.folder / "speaker_voices.f5.json", {"S01": self.clips["Jeff Probst"], "S02": self.clips["Julie"],
+                                                        "S15": self.clips["Kim"]})
+        _write(self.folder / "speaker_voices.f5.meta.json", {
+            "S01": {"kind": "bank", "source_id": "Jeff Probst", "reason": "voice_bank_ru"},
+            "S02": {"kind": "bank", "source_id": "Julie", "reason": "voice_bank_ru"},
+            "S15": {"kind": "bank", "source_id": "Kim", "reason": "voice_bank_ru"}})
+        generic = {g: voice_id(_wav(tmp_path / "generic" / f"{g}.wav", 0.5)) for g in ("male", "female")}
+        self.voices = {**generic, "unknown": generic["male"]}
+        self.settings = {
+            "voiceover": {"engines": {"f5": {"voices": {g: v.split("#")[0] for g, v in generic.items()}}}},
+            "fill": {"voice": "neutral"}, "on_screen": {"voice": "text", "neutral_gender": "male"}}
+        monkeypatch.setattr(lp, "_layered_config", lambda _folder: self.settings)
+        retain = {"kind": "own_retain", "own_kind": "bank", "source_id": "Kim", "gender": "female", "speaker": "S15",
+                  "reason": "gender_by_voice_own_retain"}
+        self.rows = [{"start": 7000, "end": 9000, "voice": self.clips["Kim"], **retain},
+                     {"start": 10_000, "end": 12_000, "voice": self.clips["Jeff Probst"], "kind": "reassign",
+                      "source_id": "Jeff Probst", "gender": "male", "speaker": "S02",
+                      "reason": "gender_by_voice_hero_reclaim", "hero_speaker": "S01"},
+                     {"start": 16_000, "end": 18_000, "voice": self.clips["Kim"], **retain}]
+        _cues(self.folder, self.rows)
+
+    def check(self, lines: tuple[int, ...] = tuple(n for n, _, _ in GBV_LINES)) -> dict[int, Any]:
+        return super().check(lines)
+
+
+@pytest.fixture
+def gbv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> GbvParity:
+    return GbvParity(tmp_path, monkeypatch)
+
+
+def test_parity_resolved_gender_by_voice_lines(gbv: GbvParity) -> None:
+    clips, generic = gbv.clips, gbv.voices
+    expected = {1: clips["Jeff Probst"], 2: clips["Kim"],
+                3: clips["Kim"],  # a false flip: Kim's own voice, not the generic male one
+                4: clips["Jeff Probst"],  # Jeff heard in Julie's cluster
+                5: generic["male"],  # nobody known: as before (a donor twin in donor mode)
+                6: clips["Kim"]}
+    assert gbv.check() == expected
+    planned = gbv.planned()
+    assert planned[3]["voice_assignment"] == {"kind": "bank", "source_id": "Kim",
+                                              "reason": "gender_by_voice_own_retain", "scope": "line",
+                                              "voice_gender": "female"}
+    assert planned[4]["voice_assignment"]["kind"] == "reassign"
+    assert planned[5]["voice_assignment"] == {"kind": "generic", "source_id": generic["male"],
+                                              "reason": "gender_by_voice"}
+    gbv.write_script(planned)
+    assert gbv.check() == expected
+    folder = gbv.folder
+    (folder / "dub.ru.f5.json").unlink()
+    assert lp.resolve_voice(folder, "f5", 3, "S15", "male") == (
+        clips["Kim"], "свой голос говорящего (ложная смена пола отфильтрована)")
+    assert lp.resolve_voice(folder, "f5", 4, "S02", "male") == (
+        clips["Jeff Probst"], "голос героя Jeff Probst: реплика переназначена по звучанию")
+
+
+def test_parity_a_saved_correction_wins_over_a_resolved_line(gbv: GbvParity) -> None:
+    old = gbv.planned()
+    _write(gbv.folder / "corrections.json", {"6": {"gender": "male"}, "4": {"speaker": "S02"}})
+    expected = {6: gbv.voices["male"],  # a person says this woman speaks as a man here: the generic male voice
+                4: gbv.clips["Julie"]}  # a person says Julie speaks: her own voice, not Jeff's
+    for script in (None, old, "new"):  # not dubbed, a script made before the correction, dubbed again
+        if script is not None:
+            gbv.write_script(old if script is old else gbv.planned())
+        voices = gbv.check()
+        assert {n: voices[n] for n in expected} == expected, script
+        assert voices[3] == gbv.clips["Kim"]  # an untouched line keeps its own_retain voice
+
+
+def test_a_script_voice_of_a_resolved_line_is_stale_after_a_correction() -> None:
+    mine = {"speaker": "S15", "gender": "male", "voice": "/clips/Kim.wav#1",
+            "voice_assignment": {"kind": "bank", "source_id": "Kim", "reason": "gender_by_voice_own_retain",
+                                 "scope": "line"}}
+    record = {"index": 3, "speaker": "S15", "gender": "male"}
+    assert lp._script_is_current(mine, record, False, "S15", "male") is True
+    assert lp._script_is_current(mine, record, True, "S15", "male") is False  # a person decided since
+    hero = {**mine, "voice_assignment": {"kind": "bank", "reason": "gender_by_voice_hero_reclaim"}}
+    assert lp._script_is_current(hero, record, True, "S15", "male") is False
+    plain = {**mine, "voice_assignment": {"kind": "bank", "reason": "voice_bank_ru"}}
+    assert lp._script_is_current(plain, record, True, "S15", "male") is True

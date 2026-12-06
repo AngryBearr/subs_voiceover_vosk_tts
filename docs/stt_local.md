@@ -722,6 +722,20 @@ A Russian line must not run ahead of the English speech. What keeps it in sync:
   donor mode, else the generic voice of their gender). Per-line voices go to `cue_voices.f5.json` (read by `stt.dub`
   and the line preview; a line a person fixed keeps the fix), the decisions to `own_voice/split.json`. Off: nothing
   of this runs and `dub.ru.f5.json` is byte-identical.
+  **Lines heard as the other gender (`voiceover.engines.f5.resolve_gender_by_voice`, off by default).** A line that
+  `stt.line_gender` flipped to the other gender by its voice (`gender_by_voice`) normally loses its speaker's voice and
+  gets a donor twin (donor mode) or the generic voice of the new gender. With `"resolve_gender_by_voice": true` each
+  such line is compared (`stt/gender_resolve.py`, resnet293-ft prints shared with `stt.voice_audit` in
+  `line_prints.audit.resnet293-ft.npz`) with its own speaker and with the other people of the new gender who have a
+  real voice (season clip, own-voice sample, host; a speaker's print is the mean of up to 24 of their longest clean
+  lines, else their original-language clip): a line clearly like its own speaker (cosine 0.45+, 0.10 ahead of
+  everyone else, 0.5 s+) keeps the speaker's voice (`own_retain`, the flip was wrong); a line clearly like one known
+  lead (cosine 0.72+, +0.04 for a lead heard within 90 s, 0.08 ahead of the next lead and of its own speaker,
+  0.8 s+) takes that lead's voice (`reassign`); every other line keeps the donor twin / generic voice. A line a person
+  gave a speaker or gender, or whose gender was changed by hand, is never touched. Never on for anime, a Japanese
+  original, `merge_identities: false` or `line_gender.override: false`. Rows go to `cue_voices.f5.json`, decisions to
+  `<episode>/gender_resolve.json`; the dub stamp gets `|gbv=v1`. Off: nothing of this runs and `dub.ru.f5.json` is
+  byte-identical.
   **Stitched clips.** When no single 5-9 s solo stretch of a person passes the checks, the export tries one clip
   stitched from several shorter solo cues (at least two, 1.5 s each or longer, 0.4 s of silence between them) with
   the same checks; the index entry has `"stitched": true` and `"pieces"`. `stt.voice_bank --export ... --no-stitch`

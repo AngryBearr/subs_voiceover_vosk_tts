@@ -1576,18 +1576,20 @@ SPLIT_CARDS = [{"id": "S05", "name": None, "identity": None, "gender": "female"}
 
 
 def _split_episode(tmp_path: Path, f5: dict[str, Any], split_mixed: bool | None,
-                   cards: list[dict[str, Any]] | None = None) -> tuple[Any, Any, list[Any]]:
+                   cards: list[dict[str, Any]] | None = None,
+                   lines: list[tuple[str, float, float, float]] | None = None) -> tuple[Any, Any, list[Any]]:
     """A donor- or TeraTTS-mode episode with a mixed speaker (S05), an unknown speaker of one voice (S03) and one of
-    several (S09); ``split_mixed`` None leaves the key out, ``cards`` replaces ``SPLIT_CARDS``. Returns (episode, the
-    parts' build stub, the ``build_voices`` calls)."""
+    several (S09); ``split_mixed`` None leaves the key out, ``cards`` replaces ``SPLIT_CARDS`` and ``lines``
+    ``SPLIT_LINES``. Returns (episode, the parts' build stub, the ``build_voices`` calls)."""
     from tests.test_voice_split import BuildStub, SpectralEmbedder, make_episode
 
     own: dict[str, Any] = {"enabled": True, "min_s": 1.0}
     if split_mixed is not None:
         own["split_mixed"] = split_mixed
     episode = _dub_ready(_episode(tmp_path, {"voices": {"female": "auto", "male": "auto"}, "own_voice": own, **f5}))
-    make_episode(episode.out, SPLIT_LINES, cards or SPLIT_CARDS, p_female={7: 0.92, 8: 0.9, 9: 0.95})
-    words = [{"text": "wonderful" * 3, "start": a, "end": a + d, "speaker": sid} for sid, a, d, _ in SPLIT_LINES]
+    lines = lines or SPLIT_LINES
+    make_episode(episode.out, lines, cards or SPLIT_CARDS, p_female={7: 0.92, 8: 0.9, 9: 0.95})
+    words = [{"text": "wonderful" * 3, "start": a, "end": a + d, "speaker": sid} for sid, a, d, _ in lines]
     (episode.out / "words.json").write_text(json.dumps(words), encoding="utf-8")
     build = BuildStub()
     calls: list[Any] = []
@@ -1788,3 +1790,187 @@ def test_a_line_whose_part_is_not_used_gets_one_twin_and_one_row(tmp_path: Path,
     assert first["kind"] == "donor_twin" and first["reason"] == "no_speaker_voice" and "tail" not in first
     assert script[1]["voice"] == first["voice"] and script[1]["voice_assignment"]["kind"] == "donor_twin"
     assert script[3]["voice_assignment"]["kind"] == "subcluster"  # the other lines of the part keep its clone
+
+
+# ---------------------------------------------------------------------------- resolve_gender_by_voice (wave 3)
+
+
+GBV_CARDS = [{"id": "S11", "name": "Jeff Probst", "identity": None, "gender": "male"},
+             {"id": "S12", "name": "Kim Spradlin", "identity": None, "gender": "female"},
+             {"id": "S13", "name": "Dee Valladares", "identity": None, "gender": "female"},
+             {"id": "S14", "name": "Max Dawson", "identity": None, "gender": "male"}]
+GBV_TONES = {"S11": 3750.0, "S12": 4750.0, "S13": 5750.0, "S14": 6250.0}  # bands none of SPLIT_LINES uses
+GBV_LINES = [(sid, 70.0 + 10.0 * k + 3.0 * j, 2.0, hz) for k, (sid, hz) in enumerate(GBV_TONES.items())
+             for j in range(3)]  # lines 15-26: three ordinary lines of each
+GBV_LINES += [("S12", 110.0, 2.0, 4750.0),  # 27: Kim heard as a man, her own voice: own_retain
+              ("S13", 115.0, 2.0, 3750.0),  # 28: Jeff's voice in Dee's cluster: reassign
+              ("S14", 120.0, 2.0, 7250.0),  # 29: a woman nobody knows in Max's cluster: a donor twin
+              ("S12", 125.0, 2.0, 3750.0),  # 30: gender changed by hand (and Jeff's voice): never touched
+              ("S13", 130.0, 2.0, 3750.0)]  # 31: heard as a man, then a person set the gender: never touched
+GBV_FLIPS = {27: "male", 28: "male", 29: "female", 31: "male"}
+
+
+def _gbv_episode(tmp_path: Path, f5: dict[str, Any], *, split_mixed: bool | None = False,
+                 resolve: bool | None = True, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """``_split_episode`` with four season people with a bank clip (S11-S14) and their ``gender_by_voice`` lines;
+    the voice-print model of the resolver is the spectral stand-in (shared with the split when it runs)."""
+    from tests.test_voice_split import SpectralEmbedder
+
+    if resolve is not None:
+        f5 = {**f5, "resolve_gender_by_voice": resolve}
+    episode, _, _ = _split_episode(tmp_path, f5, split_mixed, cards=[*SPLIT_CARDS, *GBV_CARDS],
+                                   lines=[*SPLIT_LINES, *GBV_LINES])
+    refs = episode.references
+    refs.mkdir(parents=True, exist_ok=True)
+    entries = []
+    for card in GBV_CARDS:
+        stem = card["name"].split()[0]
+        _clip(refs / f"{stem}.wav")
+        entries.append({"name": card["name"], "identity": None, "wav": f"{stem}.wav"})
+    (refs / "references.json").write_text(json.dumps(entries), encoding="utf-8")
+    for name in ("subs.en.json", "subs.ru.json"):
+        rows = json.loads((episode.out / name).read_text(encoding="utf-8"))
+        for row in rows:
+            if row["index"] in GBV_FLIPS:
+                row["gender_by_voice"] = {"p_female": 0.05 if GBV_FLIPS[row["index"]] == "male" else 0.95,
+                                          "speaker_gender": row["gender"]}
+                row["gender"] = GBV_FLIPS[row["index"]]
+            if row["index"] == 30:
+                row.update(gender="male", gender_changed=True)
+        (episode.out / name).write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    (episode.out / "corrections.json").write_text(json.dumps({"31": {"gender": "male"}}), encoding="utf-8")
+    monkeypatch.setattr("stt.voice_audit.LazyEmbedder", lambda device: SpectralEmbedder())
+    monkeypatch.setattr("stt.voice_audit.model_sha256", lambda: "test-weights")
+    return episode
+
+
+def _bank_voice(episode: Any, stem: str) -> str:
+    return voice_id((episode.references / f"{stem}.wav").resolve())
+
+
+def _check_gbv_lines(episode: Any, script: dict[int, dict[str, Any]], donors: Path) -> None:
+    meta = json.loads((episode.out / "speaker_voices.f5.meta.json").read_text(encoding="utf-8"))
+    assert script[27]["voice"] == _bank_voice(episode, "Kim")  # her own voice, not a male donor
+    assert script[27]["voice_assignment"] == {"kind": "bank", "source_id": meta["S12"]["source_id"],
+                                              "reason": "gender_by_voice_own_retain", "scope": "line",
+                                              "voice_gender": "female"}
+    assert script[28]["voice"] == _bank_voice(episode, "Jeff")
+    assert script[28]["voice_assignment"] == {"kind": "reassign", "source_id": meta["S11"]["source_id"],
+                                              "reason": "gender_by_voice_hero_reclaim", "scope": "line",
+                                              "voice_gender": "male", "hero_speaker": "S11"}
+    assert script[29]["voice_assignment"] == {"kind": "donor_twin", "source_id": script[29]["voice_assignment"][
+        "source_id"], "reason": "gender_by_voice", "scope": "line"}
+    assert script[29]["voice"] in {_donor_voice(donors, d) for d in DONOR_IDS["female"]}
+    for manual in (30, 31):  # set by hand: the generic voice of that gender, never a resolved voice
+        assert script[manual]["voice_assignment"]["kind"] == "manual", manual
+    report = json.loads((episode.out / REPORT_GBV).read_text(encoding="utf-8"))
+    assert {c["index"]: c["case"] for c in report["cues"]} == {27: "own_retain", 28: "reassign", 29: "fallback"}
+
+
+REPORT_GBV = "gender_resolve.json"
+
+
+def test_resolve_gender_by_voice_in_donor_mode(tmp_path: Path, donors: Path, twin_fakes: _TwinFakes,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    episode = _gbv_episode(tmp_path, {"fallback": "donor", "donors_dir": str(donors)}, monkeypatch=monkeypatch)
+    twin_fakes.tones = [(120.0, 122.0, 250.0), (40.0, 40.4, 250.0)]
+    script = _run_split(episode)
+    _check_gbv_lines(episode, script, donors)
+    cues = {c["start"]: c for c in json.loads((episode.out / "cue_voices.f5.json").read_text(encoding="utf-8"))[
+        "cues"]}
+    assert cues[110_000]["kind"] == "own_retain" and cues[115_000]["kind"] == "reassign"
+    assert cues[120_000]["kind"] == "donor_twin" and cues[120_000]["reason"] == "gender_by_voice"
+    profiled = {span for spans in twin_fakes.loads if spans for span in spans}
+    assert (120.0, 122.0) in profiled and not {(110.0, 112.0), (115.0, 117.0)} & profiled  # resolved: no twin
+    report = json.loads((episode.out / "dub.report.f5.json").read_text(encoding="utf-8"))
+    assert report["line_voices"] == 2  # own_retain and reassign: voices of their own, no donor twins
+    assert report["line_twins"] == sum(1 for r in script.values() if r["voice_assignment"].get("scope") == "line"
+                                       and r["voice_assignment"]["kind"] == "donor_twin")
+    assert episode.dub_policy_stamp.read_text(encoding="utf-8") == "|f5_fallback=donor:v1|twins=v2|gbv=v1\n"
+
+
+def test_resolve_gender_by_voice_with_split_mixed(tmp_path: Path, donors: Path, twin_fakes: _TwinFakes,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    episode = _gbv_episode(tmp_path, {"fallback": "donor", "donors_dir": str(donors)}, split_mixed=True,
+                           monkeypatch=monkeypatch)
+    with mock.patch("stt.voice_audit.LazyEmbedder", side_effect=AssertionError("the split's model is shared")):
+        twin_fakes.tones = [(120.0, 122.0, 250.0), (40.0, 40.4, 250.0)]
+        script = _run_split(episode)
+    _check_gbv_lines(episode, script, donors)
+    assert script[1]["voice_assignment"]["kind"] == "subcluster"  # the split still splits
+    cues = json.loads((episode.out / "cue_voices.f5.json").read_text(encoding="utf-8"))["cues"]
+    keys = [(c["start"], c["end"]) for c in cues]
+    assert len(keys) == len(set(keys))  # one row per line
+    assert {c["kind"] for c in cues} >= {"subcluster", "own_retain", "reassign", "donor_twin"}
+    assert episode.dub_policy_stamp.read_text(encoding="utf-8") == \
+        "|f5_fallback=donor:v1|twins=v2|split=v1|gbv=v1\n"
+    report = json.loads((episode.out / "dub.report.f5.json").read_text(encoding="utf-8"))
+    parts = sum(1 for r in script.values() if r["voice_assignment"]["kind"] in ("subcluster", "reassign"))
+    assert report["line_voices"] == parts + 1  # the parts, Jeff's line and Kim's own_retain line
+
+
+def test_resolve_gender_by_voice_without_donors(tmp_path: Path, twin_fakes: _TwinFakes,
+                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    episode = _gbv_episode(tmp_path, {"fallback": "teratts"}, monkeypatch=monkeypatch)
+    refs = {"male": str(_clip(tmp_path / "m.wav")), "female": str(_clip(tmp_path / "f.wav"))}
+    with mock.patch("voiceover.engine_f5.fallback_references", return_value=refs):
+        script = _run_split(episode)
+    assert script[27]["voice"] == _bank_voice(episode, "Kim") and script[28]["voice"] == _bank_voice(episode, "Jeff")
+    assert script[29]["voice"] == "teratts:ru_f1+ru_f2"  # no donor mode: the generic voice, as before
+    assert script[29]["voice_assignment"]["reason"] == "gender_by_voice" and twin_fakes.made == []
+    assert episode.dub_policy_key() == "|gbv=v1"
+
+
+def test_resolve_gender_by_voice_off_changes_nothing(tmp_path: Path, donors: Path, twin_fakes: _TwinFakes,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    scripts, reports, keys = [], [], []
+    for name, flag in (("absent", None), ("off", False), ("anime", True)):
+        episode = _gbv_episode(tmp_path / name, {"fallback": "donor", "donors_dir": str(donors)}, resolve=flag,
+                               monkeypatch=monkeypatch)
+        if name == "anime":
+            episode.config["show"] = {"cast_kind": "anime"}
+        (episode.out / REPORT_GBV).write_text("{}", encoding="utf-8")  # stale, of an earlier run with it on
+        twin_fakes.tones = [(110.0, 112.0, 200.0), (115.0, 117.0, 150.0), (120.0, 122.0, 250.0)]
+        with mock.patch("stt.gender_resolve.GenderResolver", side_effect=AssertionError("never made when off")):
+            script = _run_split(episode)
+        assert not (episode.out / REPORT_GBV).exists()
+        assert all(script[n]["voice_assignment"]["kind"] == "donor_twin" for n in (27, 28, 29))  # as in Wave 1
+        root = str((tmp_path / name).resolve()).encode()  # the folders' own names aside
+        scripts.append((episode.out / "dub.ru.f5.json").read_bytes().replace(root, b"<root>"))
+        reports.append((episode.out / "dub.report.f5.json").read_bytes().replace(root, b"<root>"))
+        keys.append(episode.dub_policy_key())
+    assert scripts[0] == scripts[1] == scripts[2] and reports[0] == reports[1] == reports[2]
+    assert b"line_voices" not in reports[0] and b"own_retain" not in scripts[0]
+    assert keys == ["|f5_fallback=donor:v1|twins=v2"] * 3
+
+
+def test_the_resolver_lets_its_model_go_before_the_donor_profiling(tmp_path: Path, donors: Path,
+                                                                  twin_fakes: _TwinFakes,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt import episode_vo, gender_resolve
+
+    order: list[str] = []
+    close, twin_init = gender_resolve.GenderResolver.close, episode_vo._TwinSession.__init__
+
+    def closing(self: Any) -> None:
+        order.append("close")
+        close(self)
+
+    def starting(self: Any, *args: Any, **kwargs: Any) -> None:
+        order.append("twin")
+        twin_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(gender_resolve.GenderResolver, "close", closing)
+    monkeypatch.setattr(episode_vo._TwinSession, "__init__", starting)
+    donor = {"fallback": "donor", "donors_dir": str(donors)}
+    episode = _gbv_episode(tmp_path / "ok", donor, monkeypatch=monkeypatch)
+    _run_split(episode)
+    assert order == ["close", "twin"]
+
+    order.clear()  # the resolver fails: its model still goes first, and the lines keep their donor twins
+    episode = _gbv_episode(tmp_path / "failed", donor, monkeypatch=monkeypatch)
+    twin_fakes.tones = [(110.0, 112.0, 200.0)]
+    with mock.patch.object(gender_resolve.GenderResolver, "run", side_effect=RuntimeError("CUDA out of memory")):
+        script = _run_split(episode)
+    assert order == ["close", "twin"]
+    assert script[27]["voice_assignment"]["kind"] == "donor_twin"

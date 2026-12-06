@@ -358,6 +358,19 @@ class _TwinSession:
 CUE_VOICES = "cue_voices.f5.json"  # per-line voices: donor twins (donor mode), parts of split speakers (split_mixed)
 
 
+def _with_rows(split: SplitOutcome | None, rows: list[dict[str, Any]]) -> SplitOutcome | None:
+    """``split`` with ``rows`` (``stt.gender_resolve``) added to its per-line rows, as a new outcome (the split's own
+    is not changed); ``split`` itself when there is no row."""
+    if not rows:
+        return split
+    from stt.voice_split import SplitOutcome
+
+    if split is None:
+        return SplitOutcome(rows=list(rows))
+    return SplitOutcome(rows=[*split.rows, *rows], tails=dict(split.tails), handled=set(split.handled),
+                        summary=dict(split.summary))
+
+
 class VoiceoverMixin:
     """``Episode`` methods of the voice-over: voices, engine settings and the stages after the translation."""
 
@@ -546,6 +559,12 @@ class VoiceoverMixin:
         unknown_ok: dict[str, str | None] = {}  # one voice of unknown gender -> its sure gender (meta only)
         split_todo: dict[str, str] = {}
         split: SplitOutcome | None = None
+        gbv_rows: list[dict[str, Any]] = []  # resolve_gender_by_voice: per-line voices of flipped lines
+        from stt.gender_resolve import REPORT_FILE, resolve_enabled
+
+        resolve = resolve_enabled(self.config)
+        if not resolve:
+            (self.out / REPORT_FILE).unlink(missing_ok=True)  # a report of an earlier run with the option on
         try:
             if splitter is not None:
                 unknown_ok, split_todo = self._judge_unknown(splitter, {**bare, **offered})
@@ -555,10 +574,15 @@ class VoiceoverMixin:
             if splitter is not None:
                 split = self._split_mixed(splitter, split_todo, own_reasons=own_reasons, converted=converted,
                                           bank_voices=mapping, bank_meta=meta, cards=cards, unknown_ok=unknown_ok)
+            if resolve:  # its model leaves the GPU inside, the split's below: both before the donor profiling
+                gbv_rows = self._resolve_gender_by_voice(splitter, bank_voices=mapping, bank_meta=meta,
+                                                         converted=converted, cards=cards, unknown_ok=unknown_ok,
+                                                         split=split)
         finally:
             if splitter is not None:
                 splitter.close()  # its models leave the GPU before the donor profiling and ESpeech
         handled = split.handled if split is not None else set()
+        line_split = _with_rows(split, gbv_rows)  # the rows of stt.dub per line: the split's and the resolved ones
         for card in pending:
             if card["id"] in converted or card["id"] in handled or donor_mode:
                 continue  # donor mode: a pool or standins.json voice is never used as is; a split speaker's lines
@@ -594,9 +618,10 @@ class VoiceoverMixin:
                     unassigned, own={**mapping, **converted}, cards=cards, bank=bank, standins=standins,
                     donors_dir=donors_dir, own_reasons=own_reasons, pending_ids={c["id"] for c in pending})
                 voices_now = {**mapping, **converted, **donors}
-                self._cue_voices = self._line_twins(voices_now, donor_meta, donors_dir=donors_dir, split=split)
+                self._cue_voices = self._line_twins(voices_now, donor_meta, donors_dir=donors_dir,
+                                                    split=line_split)
             else:  # the parts of split speakers, or no file at all (a stale one of an earlier run is removed)
-                self._cue_voices = self._save_cue_voices([], split)
+                self._cue_voices = self._save_cue_voices([], line_split)
         finally:
             if self._twin is not None:
                 self._twin.close()  # the profiling models leave the GPU before ESpeech
@@ -932,6 +957,55 @@ class VoiceoverMixin:
                  self.media.stem, len(outcome.handled), len(outcome.rows), len(outcome.tails))
         return outcome
 
+    def _resolve_gender_by_voice(self, splitter: EpisodeSplitter | None, *, bank_voices: dict[str, str],
+                                 bank_meta: dict[str, dict[str, Any]], converted: dict[str, str],
+                                 cards: list[dict[str, Any]], unknown_ok: dict[str, str | None],
+                                 split: SplitOutcome | None) -> list[dict[str, Any]]:
+        """``own_retain`` / ``reassign`` rows of ``cue_voices`` for the ``gender_by_voice`` lines
+        (``stt.gender_resolve``, ``resolve_gender_by_voice``). The people with a real voice: a season clip
+        (``bank_voices`` / ``bank_meta``) or an own-voice sample of the whole speaker (``converted``). Lines a split
+        row already voices or takes off their voice are left alone. The split's voice-print model is shared when there
+        is one; a model loaded here leaves the GPU before this returns. A failure gives no rows (the lines keep their
+        donor twin or generic voice)."""
+        from stt.gender_resolve import REAL_KINDS, GenderResolver
+
+        by_id = {str(c.get("id")): c for c in cards}
+
+        def gender(sid: str) -> Any:
+            card_gender = (by_id.get(sid) or {}).get("gender")
+            return card_gender if card_gender in ("male", "female") else unknown_ok.get(sid) or card_gender
+
+        voices: dict[str, dict[str, Any]] = {}
+        for sid, voice in bank_voices.items():
+            kind = (bank_meta.get(sid) or {}).get("kind")
+            if kind in REAL_KINDS:
+                voices[sid] = {"voice": voice, "kind": kind, "gender": gender(sid),
+                               "source_id": str((bank_meta.get(sid) or {}).get("source_id") or sid)}
+        for sid, voice in converted.items():
+            if _own_kind(sid, voice) in REAL_KINDS:
+                voices[sid] = {"voice": voice, "kind": _own_kind(sid, voice), "source_id": sid, "gender": gender(sid)}
+        claimed: set[tuple[int, int]] = set()
+        if split is not None:
+            claimed = {(int(r["start"]), int(r["end"])) for r in split.rows} | set(split.tails)
+        resolver: Any = None
+        try:
+            resolver = GenderResolver(
+                self.out, device=_twin_device(), embedder=_shared_embedder(splitter) if splitter is not None else None,
+                on_screen_voice=str(self.on_screen()["voice"]),
+                fill_voice=str((self.config.get("fill") or {}).get("voice", "neutral")))
+            outcome = resolver.run(voices, claimed=claimed)
+        except Exception as error:  # noqa: BLE001 - optional: the lines keep their donor twin / generic voice
+            from stt.gender_resolve import REPORT_FILE
+
+            (self.out / REPORT_FILE).unlink(missing_ok=True)
+            log.warning("[%s] resolve_gender_by_voice failed (%s: %s): flipped lines are left as before",
+                        self.media.stem, type(error).__name__, error)
+            return []
+        finally:
+            if resolver is not None:
+                resolver.close()
+        return outcome.rows
+
     def _own_voice_mapping(self, bare: dict[str, str], *, reasons_out: dict[str, str] | None = None,
                            also: set[str] | frozenset[str] = frozenset(), embedder: Any = None) -> dict[str, str]:
         """``{speaker id: voice id of a Russian sample}`` for the male / female speakers left on the generic voice
@@ -1032,8 +1106,9 @@ class VoiceoverMixin:
         """What the dubbing script depends on beside its inputs: the show policies
         (``stt.shows.ShowProfile.dub_key``) and, only for ESpeech with ``fallback: "donor"``, that mode with the
         donor library's version and the twin matcher (``twins=v2``: the line twins and the v2 voice match), and,
-        only for ESpeech with ``own_voice.split_mixed`` on, the per-line split of mixed speakers (``split=v1``). The
-        other modes add nothing, so their episodes' stamps stay valid."""
+        only for ESpeech with ``own_voice.split_mixed`` on, the per-line split of mixed speakers (``split=v1``), and,
+        only for ESpeech with ``resolve_gender_by_voice`` on (``stt.gender_resolve.resolve_enabled``), the resolved
+        ``gender_by_voice`` lines (``gbv=v1``). The other modes add nothing, so their episodes' stamps stay valid."""
         key = str(self.profile.dub_key())
         if self.engine != "f5":
             return key
@@ -1044,6 +1119,10 @@ class VoiceoverMixin:
             from stt.voice_split import SPLIT_VERSION, split_enabled
 
             split = f"|split={SPLIT_VERSION}" if split_enabled(own_settings) else ""
+        if f5_cfg.get("resolve_gender_by_voice"):
+            from stt.gender_resolve import RESOLVE_VERSION, resolve_enabled
+
+            split += f"|gbv={RESOLVE_VERSION}" if resolve_enabled(self.config) else ""
         if str(f5_cfg.get("fallback", "vosk")) != "donor":
             return key + split
         from stt.donor_cast import load_library
