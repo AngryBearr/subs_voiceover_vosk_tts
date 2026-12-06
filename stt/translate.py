@@ -347,8 +347,9 @@ def load_character_styles(folder: Path, speakers: Sequence[Mapping[str, Any]],
 
 
 def cue_windows(records: list[dict[str, Any]], extend_s: float) -> list[float]:
-    """Seconds available for each cue: until the next cue starts, at most `extend_s` past its end."""
-    starts = sorted(r["start"] for r in records)
+    """Seconds available for each cue: until the next cue starts, at most `extend_s` past its end. A ``non_speech``
+    cue ("[CRASHING]") is never said, so it does not cut the line before it short; every cue still gets its window."""
+    starts = sorted(r["start"] for r in records if not r.get("non_speech"))
     windows = []
     for r in records:
         pos = bisect.bisect_right(starts, r["start"])
@@ -637,6 +638,16 @@ def proofread_pass(
     return report
 
 
+def spoken_records(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The lines to translate: all but those marked ``non_speech`` (sound descriptions, ``stt.show_events``)."""
+    return [r for r in records if not r.get("non_speech")]
+
+
+def said_rows(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Translated rows with a text to show: a ``non_speech`` row (empty text) is left out of ``subs.ru.srt``."""
+    return [r for r in rows if " ".join(r.get("text") or []).strip()]
+
+
 def try_incremental_update(folder: Path, records: list[dict[str, Any]], speakers: list[dict[str, Any]],
                            client_factory: Callable[[], Any], *, suffix: str = "",
                            signature: Mapping[str, Any] | None = None) -> str | None:
@@ -675,6 +686,8 @@ def try_incremental_update(folder: Path, records: list[dict[str, Any]], speakers
         if not isinstance(e, dict) or e.get("index") != r["index"] or not isinstance(text, list) or not text \
                 or not all(isinstance(part, str) for part in text):
             return None
+        if not r.get("non_speech") and not " ".join(text).strip():
+            return None  # a spoken line without a translation (a sound description before): translate again
 
     translated: dict[int, str] = {r["index"]: " ".join(e["text"]) for e, r in zip(existing, records)}
     mode, details = "metadata_only", {}
@@ -686,8 +699,8 @@ def try_incremental_update(folder: Path, records: list[dict[str, Any]], speakers
         new_cues, new_speakers = new["cue_genders"], new["speaker_genders"]
         moved = {key for key in set(old_speakers) | set(new_speakers) if old_speakers.get(key) != new_speakers.get(key)}
         own = {r["index"] for r in records if old_cues.get(str(r["index"])) != new_cues[str(r["index"])]}
-        changed = [r for e, r in zip(existing, records)
-                   if r["index"] in own or str(r.get("speaker")) in moved or str(e.get("speaker")) in moved]
+        changed = [r for e, r in zip(existing, records) if not r.get("non_speech")
+                   and (r["index"] in own or str(r.get("speaker")) in moved or str(e.get("speaker")) in moved)]
         # the pattern misses "я готова", "устала", "я тебе сказал": a line whose own gender changed is always asked
         force = {r["index"] for r in changed if r["index"] in own and r.get("gender") in ("male", "female")}
         flagged = fixed = 0
@@ -701,18 +714,37 @@ def try_incremental_update(folder: Path, records: list[dict[str, Any]], speakers
         log.info("Gender changed for %d lines: %d checked for first-person forms of the wrong gender, %d fixed",
                  len(changed), flagged, fixed)
 
+    non_speech_changed = any(bool(r.get("non_speech")) != bool(e.get("non_speech"))
+                             for e, r in zip(existing, records))
+    fresh_windows: list[float] | None = None
+    fresh_duration: DurationModel | None = None
+    if non_speech_changed:
+        extend_s = _number(usage.get("extend_s")) if isinstance(usage, dict) else None
+        fresh_windows = cue_windows(records, extend_s=0.6 if extend_s is None else extend_s)
+        dm = usage.get("duration_model") if isinstance(usage, dict) else None
+        if isinstance(dm, dict):
+            intercept, slope = _number(dm.get("intercept")), _number(dm.get("slope"))
+            if intercept is not None and slope is not None and slope > 0:
+                fresh_duration = DurationModel(intercept, slope)
     out_records: list[dict[str, Any]] = []
-    for e, r in zip(existing, records):  # as the whole translation builds a line: the fresh English line + its text
-        row = {**r, "text": [translated[r["index"]]], "text_en": r["text"]}
-        for key in ("budget_chars", "window_ms"):
-            if key in e:
-                row[key] = e[key]
+    for pos, (e, r) in enumerate(zip(existing, records)):  # fresh English line + reused Russian text
+        row = {**r, "text": ["" if r.get("non_speech") else translated[r["index"]]], "text_en": r["text"]}
+        if fresh_windows is not None:
+            row["window_ms"] = round(fresh_windows[pos] * 1000)
+            if fresh_duration is not None:
+                row["budget_chars"] = fresh_duration.max_chars(fresh_windows[pos])
+            elif "budget_chars" in e:
+                row["budget_chars"] = e["budget_chars"]
+        else:
+            for key in ("budget_chars", "window_ms"):
+                if key in e:
+                    row[key] = e[key]
         out_records.append(row)
     save_json(ru_path, out_records)
 
     from stt.transcribe import write_srt
 
-    write_srt(folder / f"{name}.srt", out_records, with_speaker=False)
+    write_srt(folder / f"{name}.srt", said_rows(out_records), with_speaker=False)
     save_json(usage_path, {**usage, "input_signature": new, "incremental": {"mode": mode, **details}})
     return mode
 
@@ -783,17 +815,21 @@ def main(argv: list[str] | None = None) -> None:
 
     client = OpenRouterClient(args.model, reasoning=reasoning)
     t0 = time.perf_counter()
-    translated: dict[int, str] = {}
-    chunks = split_parts(records, args.parallel)
+    # sound descriptions ("[DINGS]", "(applause)") are never said: no model sees them, their Russian text stays empty
+    work = spoken_records(records)
+    translated: dict[int, str] = {r["index"]: "" for r in records if r.get("non_speech")}
+    if len(work) < len(records):
+        log.info("%d non-speech lines are not translated", len(records) - len(work))
+    chunks = split_parts(work, args.parallel) if work else []
     counted, lock = [0], threading.Lock()
-    progress.tick(0, len(records), "lines")
+    progress.tick(0, len(work), "lines")
 
     def lines_done(n: int) -> None:
         with lock:
             counted[0] += n
-            progress.tick(counted[0], len(records), "lines")
+            progress.tick(counted[0], len(work), "lines")
 
-    with ThreadPoolExecutor(max_workers=len(chunks)) as pool:  # independent runs, each with its own context
+    with ThreadPoolExecutor(max_workers=max(1, len(chunks))) as pool:  # independent runs, each with its own context
         futures = [  # the copied context carries the stage's progress file and answer cache into the thread
             pool.submit(contextvars.copy_context().run, translate_records, part, speakers, client, budgets=budgets,
                         batch_size=args.batch_size, context_size=args.context, glossary=glossary,
@@ -806,12 +842,12 @@ def main(argv: list[str] | None = None) -> None:
     for round_no in range(args.shorten_rounds):
         if not over_budget(translated, budgets, args.tolerance):
             break
-        improved = shorten_pass(records, speakers, translated, client, budgets=budgets, tolerance=args.tolerance,
+        improved = shorten_pass(work, speakers, translated, client, budgets=budgets, tolerance=args.tolerance,
                                 styles=styles)
         log.info("Shortening round %d: %d lines shortened, %d still over budget", round_no + 1, improved,
                  len(over_budget(translated, budgets, args.tolerance)))
     over_final = over_budget(translated, budgets, args.tolerance)
-    gender_flagged, gender_fixed = gender_fix_pass(records, translated, client)
+    gender_flagged, gender_fixed = gender_fix_pass(work, translated, client)
     if gender_flagged:
         log.info("Gender check: %d lines with first-person forms of the wrong gender, %d fixed",
                  gender_flagged, gender_fixed)
@@ -821,7 +857,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.proofread_model:
         proofread_client = OpenRouterClient(args.proofread_model,
                                             reasoning=None if args.reasoning == "default" else args.reasoning)
-        proofread = proofread_pass(records, translated, proofread_client, budgets=budgets, tolerance=args.tolerance,
+        proofread = proofread_pass(work, translated, proofread_client, budgets=budgets, tolerance=args.tolerance,
                                    batch_size=args.proofread_batch, speakers=speakers, glossary=glossary,
                                    parallel=args.parallel, source_lang=args.source_lang, styles=styles)
         log.info("Proofreading: %d lines changed, %d proposals rejected, usage %s",
@@ -840,7 +876,7 @@ def main(argv: list[str] | None = None) -> None:
 
     from stt.transcribe import write_srt
 
-    write_srt(folder / f"{name}.srt", out_records, with_speaker=False)
+    write_srt(folder / f"{name}.srt", said_rows(out_records), with_speaker=False)
     usage = client.usage.to_dict()
     save_json(
         folder / f"{name}.usage.json",

@@ -14,7 +14,8 @@
                               "fill": {"enabled": false},
                               "voiceover": {"engines": {"f5": {"fallback": "teratts", "own_voice": {"split_mixed": false},
                                                                "resolve_gender_by_voice": false}}},
-                              "mix": {"rest_duck_db": 3.0, "voice_gain_db": 0.0, "loudness_lufs": null}}}
+                              "mix": {"rest_duck_db": 3.0, "voice_gain_db": 0.0, "loudness_lufs": null},
+                              "show": {"preserve_non_speech": false}}}
   },
   "ui": {"engines": ["vosk", "teratts", "f5"]},
   "paths": {"work": "output/stt", "season": null, "finished": null, "finished_folder": "STT_{season}"},

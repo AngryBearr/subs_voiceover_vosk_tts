@@ -313,6 +313,8 @@ def from_subtitles(path: Path, words: list[Word], *, start_s: float = 0.0, end_s
     ``{"lines", "pinned", "share", "inserted", "words", "edges", "edge_words", "edge_candidates", "skipped": {reason: n}}``.
     With ``edges``, a line the words confirm only in part gets its missing first/last/middle words too (``source``
     "edge": they join the recognised phrase, they are not a ``fill`` line), where the time for them is free.
+    Sound descriptions ("[DINGS]", "(camera whirs)") and sung lines ("♪ ... ♪") never become words
+    (``stt.subtitles.read_pieces(spoken_only=True)``).
     """
     from stt.subtitles import WordIndex, local_offsets, pin_piece, pin_pieces, read_pieces
 
@@ -322,7 +324,8 @@ def from_subtitles(path: Path, words: list[Word], *, start_s: float = 0.0, end_s
         return [], stats
     total = end_s if end_s is not None else max(w.end for w in words) + 30.0
     pieces = []
-    for piece in read_pieces(path):  # only the lines of the audio at hand (a test piece: --start/--duration)
+    # only the lines of the audio at hand (a test piece: --start/--duration)
+    for piece in read_pieces(path, spoken_only=True):
         piece.cue_start -= start_s
         piece.cue_end -= start_s
         if piece.tokens and piece.cue_end > 0.0 and piece.cue_start < total:

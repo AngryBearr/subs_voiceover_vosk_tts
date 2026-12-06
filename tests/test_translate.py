@@ -700,3 +700,33 @@ def test_a_run_that_did_something_writes_its_summary(tmp_path: Path) -> None:
             mock.patch.object(gpu_budget, "build_run_summary", side_effect=OSError("disk full")) as build:
         _episode(tmp_path, force="translate").run()  # the summary is a bonus: the run still ends well
     assert build.call_args[0] == (tmp_path / "ep" / "logs" / "timings.json", tmp_path / "ep" / "logs" / "vram_peaks.json")
+
+
+def test_non_speech_lines_never_reach_the_model_and_stay_out_of_the_srt(tmp_path: Path) -> None:
+    records = _records()
+    records.insert(2, {"index": 3, "start": 8000, "end": 8500, "duration": 500, "text": ["[ENGLISH SDH]"],
+                       "speaker": "S01", "speaker_name": "Ana", "gender": "female", "non_speech": True})
+    for n, record in enumerate(records, start=1):
+        record["index"] = n
+    ru = {1: RU[1], 2: RU[2], 4: RU[3], 5: RU[4]}  # line 3 has no translation: asking for it fails the test
+    (tmp_path / "subs.en.json").write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+    (tmp_path / "speakers.json").write_text(json.dumps(_speakers(), ensure_ascii=False), encoding="utf-8")
+    Client.calls = []
+    with mock.patch.object(translate, "OpenRouterClient", Client), mock.patch.dict(RU, ru, clear=True):
+        translate.main([str(tmp_path), "--parallel", "1"])
+    asked = [json.loads(x)["i"] for call in Client.calls for x in call.split("Lines:\n", 1)[1].splitlines()
+             if not json.loads(x).get("ctx")]
+    assert 3 not in asked and {1, 2, 4, 5} <= set(asked)
+    out = _read(tmp_path / "subs.ru.json")
+    assert [r["index"] for r in out] == [1, 2, 3, 4, 5]  # nothing renumbered
+    assert out[2]["text"] == [""] and out[2]["non_speech"] is True and out[2]["text_en"] == ["[ENGLISH SDH]"]
+    srt = (tmp_path / "subs.ru.srt").read_text(encoding="utf-8")
+    assert "SDH" not in srt and "\n3\n" not in f"\n{srt}" and RU_LINE_4 in srt
+    Client.calls = []
+    # the incremental update keeps the line empty and asks nothing
+    with mock.patch.object(translate, "OpenRouterClient", Client):
+        translate.main([str(tmp_path), "--parallel", "1", "--incremental"])
+    assert Client.calls == [] and _read(tmp_path / "subs.ru.json")[2]["text"] == [""]
+
+
+RU_LINE_4 = "Мы идём домой."

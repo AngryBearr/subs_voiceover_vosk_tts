@@ -60,6 +60,7 @@ class Line:
     skip: bool
     text_en: str
     window_ms: int
+    non_speech: bool = False  # a sound description left without text: not voiced unless a person writes its text
 
 
 @dataclass
@@ -118,10 +119,15 @@ def current_lines(folder: Path) -> list[Line]:
     skip: set[int] = set()
     if path.exists():
         records, skip = apply_corrections(copy.deepcopy(records), load_json(path), load_json(folder / "speakers.json"))
-    return [Line(r["index"], r["start"], r["end"], r.get("speaker"), str(r.get("speaker_name") or r.get("speaker") or ""),
-                 str(r.get("gender") or "unknown"), _text(r.get("text")), r["index"] in skip,
-                 _text(r.get("text_en")), int(r.get("window_ms") or (r["end"] - r["start"])))
-            for r in records]
+    out = []
+    for r in records:
+        text = _text(r.get("text"))
+        silent = bool(r.get("non_speech")) and not text.strip()  # a sound description: skipped by itself
+        out.append(Line(r["index"], r["start"], r["end"], r.get("speaker"),
+                        str(r.get("speaker_name") or r.get("speaker") or ""), str(r.get("gender") or "unknown"), text,
+                        r["index"] in skip or silent, _text(r.get("text_en")),
+                        int(r.get("window_ms") or (r["end"] - r["start"])), silent))
+    return out
 
 
 def _policy() -> dict[str, float]:
@@ -340,12 +346,15 @@ def changes(folder: Path, edited: list[Edited]) -> tuple[list[Change], list[str]
         base = original[line.index]
         fix = dict(fixes.get(line.index, {}))
         what: list[str] = []
-        skip = item.skip or not item.text or (line.skip and not item.marks_skip)
+        if line.non_speech:  # a sound description stays unvoiced by itself; a text written for it voices it
+            skip = not item.text
+        else:
+            skip = item.skip or not item.text or (line.skip and not item.marks_skip)
         if skip != line.skip:
             what.append("не озвучивать" if skip else "снова озвучивать")
-        if skip:
+        if skip and not (line.non_speech and "skip" not in fix):
             fix["skip"] = True
-        else:
+        elif not skip:
             fix.pop("skip", None)
         text_fit = None
         if item.text and not _same(item.text, line.text):

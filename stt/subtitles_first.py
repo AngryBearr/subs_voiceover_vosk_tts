@@ -37,7 +37,26 @@ MIN_PART_S = 0.1  # shortest line of a split two-speaker cue, when the cue is lo
 SIGNIFICANT_OVERLAP = 0.5  # share of the cue or of the ASR record: enough to carry ``gender_by_voice`` over
 ASR_COPY = "subs.en.asr.json"
 REPORT = "subtitles_first.json"
-_LABEL = re.compile(r"^\s*(?:[-–—]\s*)?(?:[A-Z][A-Z .'\-]{1,30}:\s+)?")
+# a speaker label: "JEFF: ", "- WOMAN 2: ", ">> JEFF: ", "LUTHOR [IN VOICEOVER]: ", "NEWSCASTER (ON TV): ", also after a
+# sound tag ("[WHISPERING] LUTHOR: "); headings like "USA:", "WAIT:", "DAY 39:" are guarded by _NOT_LABEL / _NUMBERED
+_LINE_LEAD = re.compile(r"^\s*(?:[-–—]\s*|>>+\s*)?")
+_LABEL = re.compile(r"^(?P<tag>(?:\[[^\]]{1,40}\]\s*)?)(?P<name>[A-Z][A-Z .'\-]{0,30}?)(?P<num>\s*#?\d{1,2})?"
+                    r"(?:\s*[\[(][^\])]{1,40}[\])])?:\s+")
+# first words of a heading or of capitalised speech, never a speaker: "DAY 39: FINAL TRIBAL", "I THINK: WE SHOULD GO."
+_NOT_LABEL = frozenset({
+    "I", "WE", "YOU", "HE", "SHE", "THEY", "IT", "IT'S", "THE", "A", "AN", "THIS", "THAT", "MY", "OUR", "YOUR",
+    "WAIT", "LOOK", "LISTEN", "REMEMBER", "OK", "OKAY", "YES", "NO", "NOW", "WELL", "SO", "AND", "BUT", "OR", "THEN",
+    "DAY", "NIGHT", "RULE", "RULES", "ROUND", "CHAPTER", "STEP", "PART", "EPISODE", "SEASON", "LEVEL", "ACT", "SCENE",
+    "STAGE", "PHASE", "LEG", "NOTE", "WARNING", "TIP", "HINT", "CLUE", "LESSON", "QUESTION", "ANSWER", "TODAY",
+    "TONIGHT", "PREVIOUSLY", "NEXT", "UPDATE", "BREAKING", "FINAL", "LOCATION", "TIME", "SCORE", "TASK", "MISSION",
+    "PS", "USA", "US", "UK", "EU", "USSR", "FBI", "CIA", "NASA",
+})
+# a numbered speaker is a generic person: "WOMAN 2", "MAN #3"; "ROUND 2" is a heading
+_NUMBERED = frozenset({
+    "MAN", "WOMAN", "GUY", "GIRL", "BOY", "KID", "CHILD", "LADY", "PERSON", "VOICE", "ANNOUNCER", "REPORTER",
+    "NEWSCASTER", "OFFICER", "SOLDIER", "GUARD", "COP", "AGENT", "DRIVER", "PILOT", "DOCTOR", "NURSE", "STUDENT",
+    "WORKER", "FAN", "PLAYER", "CONTESTANT", "RACER", "MEMBER", "SPEAKER", "HOST", "CREWMAN", "PRODUCER",
+})
 _TAGS = re.compile(r"<[^>]+>|\{\\[^}]*\}")
 # a dialogue dash at the start of a line: "- Hi", "– Hi", "— Hi", "-Hi"; not "--", not "-5"
 _DASH = re.compile(r"^\s*[-–—](?:\s+|(?=[^\s\d\-–—]))")
@@ -107,8 +126,22 @@ def _spread(start: float, end: float, texts: Sequence[str]) -> list[tuple[float,
     return [(bounds[i], bounds[i + 1], text) for i, text in enumerate(texts)]
 
 
+def _without_label(line: str) -> str:
+    """A subtitle line without its dialogue dash / ">>" and its speaker label (``_LABEL``); a leading sound tag stays
+    ("[WHISPERING] LUTHOR: Are you suicidal?" -> "[WHISPERING] Are you suicidal?"). Headings and capitalised speech
+    keep their colon ("DAY 39: FINAL TRIBAL", "RULE 1: NEVER LOOK BACK.", "WAIT: don't go!")."""
+    line = _LINE_LEAD.sub("", line)
+    match = _LABEL.match(line)
+    if match is None:
+        return line
+    words = match["name"].split()
+    if not words or words[0] in _NOT_LABEL or (match["num"] and words[-1] not in _NUMBERED):
+        return line
+    return match["tag"] + line[match.end():]
+
+
 def _said(lines: Sequence[str]) -> str:
-    return " ".join(" ".join(_LABEL.sub("", line).strip() for line in lines).split())
+    return " ".join(" ".join(_without_label(line).strip() for line in lines).split())
 
 
 def _dialogue_parts(lines: Sequence[str]) -> list[list[str]] | None:
@@ -340,8 +373,10 @@ def build_records(cues: Sequence[CueLike], asr: list[dict[str, Any]], preserve_n
     such words, the speaker of the most overlapping ASR record. Gender, ``speaker_name`` and ``person_id`` come from
     that speaker's most overlapping ASR record, then from the speaker's card (``speakers``, ``speakers.json``).
     ``gender_by_voice`` of that record is carried over when the record and the cue largely cover each other.
+    With ``preserve_non_speech`` a cue that only describes a sound ("[DINGS]", "(camera whirs)") is marked
+    ``non_speech``, and inline sound cues are taken out of the others ("[WHISPERING] Are you suicidal?").
     """
-    from stt.show_events import is_non_speech
+    from stt.show_events import is_non_speech, strip_non_speech_annotations
 
     word_speakers = _WordSpeakers(words) if words else None
     cards = _cards(speakers)
@@ -392,8 +427,12 @@ def build_records(cues: Sequence[CueLike], asr: list[dict[str, Any]], preserve_n
                 record["gender_by_voice"] = dict(by_voice) if isinstance(by_voice, Mapping) else by_voice
         if entry.actor:
             record["subtitle_actor"] = entry.actor
-        if preserve_non_speech and is_non_speech(said):
-            record["non_speech"] = True
+        if preserve_non_speech:
+            spoken = "" if is_non_speech(said) else strip_non_speech_annotations(said)
+            if not spoken:  # the original text stays, so the skipped lines show what was left unvoiced
+                record["non_speech"] = True
+            elif spoken != said:
+                record["text"] = [spoken]
         records.append(record)
     return records
 
@@ -408,6 +447,26 @@ def _load_list(path: Path) -> list[dict[str, Any]] | None:
         log.warning("subtitles first: %s is unreadable (%s), ignored", path.name, error)
         return None
     return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else None
+
+
+def mark_asr_non_speech(records: list[dict[str, Any]]) -> bool:
+    """The ASR transcript under ``preserve_non_speech`` (the subtitles-first fallback), as ``build_records`` treats a
+    cue: a line that only describes a sound is marked ``non_speech`` (its text stays), inline cues are taken out of the
+    others ("[WHISPERING] Are you suicidal?" -> "Are you suicidal?"). True when a record changed."""
+    from stt.show_events import strip_non_speech_annotations
+
+    changed = False
+    for record in records:
+        if record.get("non_speech"):
+            continue
+        value = record.get("text")
+        said = " ".join(value) if isinstance(value, list) else str(value or "")
+        spoken = strip_non_speech_annotations(said)
+        if not spoken and said.strip():
+            record["non_speech"] = changed = True
+        elif spoken and spoken != said:
+            record["text"], changed = [spoken], True
+    return changed
 
 
 def apply_subtitles_first(folder: Path, srt: Path | None, *, preserve_non_speech: bool = False,
@@ -441,10 +500,9 @@ def apply_subtitles_first(folder: Path, srt: Path | None, *, preserve_non_speech
         report["fallback"] = f"ASR transcript kept: {reason}"
         log.info("[%s] subtitles first: %s", folder.name, report["fallback"])
         if preserve_non_speech and asr:
-            from stt.show_events import mark_non_speech
-
-            if mark_non_speech(asr, key="text"):
+            if mark_asr_non_speech(asr):
                 write_text_atomic(subs_path, json.dumps(asr, ensure_ascii=False, indent=1) + "\n")
+            report["non_speech"] = sum(1 for r in asr if r.get("non_speech"))
     else:
         write_text_atomic(folder / ASR_COPY, json.dumps(asr, ensure_ascii=False, indent=1) + "\n")
         records = build_records(entries, asr, preserve_non_speech, words=_load_list(folder / "words.json"),

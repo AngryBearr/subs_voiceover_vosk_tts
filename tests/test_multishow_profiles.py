@@ -52,8 +52,8 @@ def test_base_config_and_show_none_keep_every_default() -> None:
     profile = ShowProfile()
     assert (profile.subtitles_first, profile.source_lang, profile.cast_scope, profile.merge_identities,
             profile.preserve_non_speech, profile.skip_op_ed.enabled, profile.cast_kind, profile.card_kind,
-            profile.core_roles) == (False, "en", "season", True, False, False, "survivor", "single", DEFAULT_CORE_ROLES)
-    assert profile.transcribe_key() == "" and profile.dub_key() == ""
+            profile.core_roles) == (False, "en", "season", True, True, False, "survivor", "single", DEFAULT_CORE_ROLES)
+    assert profile.transcribe_key() == "" and profile.dub_key() == ""  # non-speech kept is the default now
 
 
 def test_show_cli_overrides_the_path_and_never_mutates_the_shared_config() -> None:
@@ -99,7 +99,7 @@ def test_movie_profile_validates_and_turns_the_season_features_off(tmp_path: Pat
     assert merged["voice_bank"] == {"enabled": False, "identities": False, "stitch": False}
     assert merged["nonpersons"]["tribes"] is False and merged["mix"]["block_minutes"] == 15.0
     assert language_problems(merged, "accurate") == [] and language_problems(merged, "fast") == []
-    assert profile.transcribe_key() != "" and profile.dub_key() != ""  # subtitles first, non-speech kept
+    assert profile.transcribe_key() != "" and profile.dub_key() == ""  # subtitles first; non-speech kept (default)
     check_show_profiles(CONFIG, [Path("/v/films/Heat.1995.mkv")], "movie", "accurate")
     # only by --show ("auto_match": false): the word "movie" in a path never selects the profile
     assert CONFIG["shows"]["movie"]["auto_match"] is False
@@ -539,8 +539,8 @@ def test_non_speech_stays_original_sound_and_never_becomes_a_shout() -> None:
     from stt.show_events import is_non_speech
 
     assert all(is_non_speech(t) for t in ["[laughter]", "(applause)", "(LAUGHS)", "[cheering]", "[music]", "♪ la la ♪",
-                                          "♪", "[laughs] [applause]"])
-    assert not any(is_non_speech(t) for t in ["(laughs) That was close", "[JEFF]", "Ha ha!", "Wow!"])
+                                          "♪", "[laughs] [applause]", "[JEFF]"])  # a bare label is never said
+    assert not any(is_non_speech(t) for t in ["(laughs) That was close", "Ha ha!", "Wow!"])
     records = [_rec(1, 0, 1000, "[laughter]"), _rec(2, 2000, 3000, "(applause)", overlap=True),
                _rec(3, 4000, 5000, "Let's go."), _rec(4, 6000, 7000, "Hmm", non_speech=True)]
     voiced, skipped = dub.plan(records, VOICES, non_speech=True)
@@ -589,7 +589,7 @@ def test_episode_dub_flags_follow_the_profile(tmp_path: Path) -> None:
     anime.dub_policy_stamp.write_text(anime.dub_policy_key() + "\n", encoding="utf-8")
     assert not anime.dub_policy_changed()
     survivor = _episode(tmp_path, tmp_path / "Survivor.S50E01.mkv")
-    assert survivor._show_dub_argv() == [] and survivor.profile.dub_key() == ""
+    assert survivor._show_dub_argv() == ["--preserve-non-speech"] and survivor.profile.dub_key() == ""
     assert survivor.dub_policy_changed()  # f5 defaults use donor mode + split_mixed + gbv
     survivor.dub_policy_stamp.parent.mkdir(parents=True)
     survivor.dub_policy_stamp.write_text(survivor.dub_policy_key() + "\n", encoding="utf-8")

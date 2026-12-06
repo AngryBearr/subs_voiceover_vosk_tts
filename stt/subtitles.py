@@ -50,6 +50,8 @@ _DASH = re.compile(r"^\s*[-–—]\s*(.*)$")
 _TURN = re.compile(r"^\s*>>+\s*(.*)$")
 _NOISE = re.compile(r"\[[^\]]*\]|\([^)]*\)|[♪♫]|<[^>]+>|\{[^}]*\}")
 _TOKEN = re.compile(r"[a-z0-9']+")
+_LINE_TAGS = re.compile(r"<[^>]+>|\{[^}]*\}")
+_LEAD_DASH = re.compile(r"^\s*(?:[-–—]|>>+)\s*")
 _TIME = re.compile(r"(\d+):(\d\d):(\d\d)[,.](\d{1,3})")
 _NOT_PERSON = re.compile(r"\b(MAN|WOMAN|VOICE|ANNOUNCER)\b|\d")
 
@@ -168,12 +170,73 @@ def soft_label_names(cues: Sequence[tuple[float, float, list[str]]], min_uses: i
     return {name for name, n in counts.items() if n >= min_uses}
 
 
-def pieces_of(cue: tuple[float, float, list[str]], soft_names: set[str] | None = None) -> list[Piece]:
+def spoken_lines(lines: Sequence[str]) -> list[str]:
+    """The lines of a cue with what nobody says blanked (a blank line stays, so the cue keeps its shape): what is
+    sung (``stt.show_events.unsung``: "Hello! ♪ la la ♪" keeps "Hello!"), a song over several lines ("♪ Line one" /
+    "Line two" / "Line three ♪", "# Happy birthday to you" / "Happy birthday dear Jeff #") and a sound description
+    whose bracket opens on one line and closes on a later one ("[ENGINES STARTING THEN" / "SIRENS WAILING]"). A span
+    over lines needs its closer later in the cue: an opener left unclosed ("[SIGHS", ":(") never blanks the lines after
+    it. Brackets closed on their own line are ``_NOISE``."""
+    from stt.show_events import unsung
+
+    plain = [_LINE_TAGS.sub("", line).strip() for line in lines]
+    out: list[str] = []
+    closer = ""  # the bracket or song mark still open from an earlier line
+    for pos, line in enumerate(lines):
+        if closer in ("♪", "#"):
+            if _closes_song(plain[pos], closer):
+                closer = ""
+            out.append("")
+            continue
+        if closer:
+            at = line.find(closer)
+            if at < 0:
+                out.append("")
+                continue
+            line, closer = line[at + 1:], ""
+        head = _LEAD_DASH.sub("", plain[pos])
+        mark = "♪" if head[:1] in ("♪", "♫") else "#" if head[:1] == "#" else ""
+        if mark and not _closes_song(head[1:], mark) and any(_closes_song(p, mark) for p in plain[pos + 1:]):
+            closer = mark  # a song that ends on a later line of the cue
+            out.append("")
+            continue
+        line = unsung(line)
+        for opener, close in (("[", "]"), ("(", ")")):
+            at = line.rfind(opener)
+            if at >= 0 and close not in line[at:] and _closed_later(lines[pos + 1:], opener, close):
+                line, closer = line[:at], close
+                break
+        out.append(line)
+    return out
+
+
+def _closes_song(line: str, mark: str) -> bool:
+    """Whether a line ends a song opened with ``mark`` ("... ♪", "... #")."""
+    tail = line.rstrip()
+    return bool(tail) and (tail[-1] in ("♪", "♫") if mark == "♪" else tail[-1] == "#")
+
+
+def _closed_later(rest: Sequence[str], opener: str, close: str) -> bool:
+    """Whether a later line closes a bracket left open ("[ENGINES STARTING THEN" / "SIRENS WAILING]") before it opens
+    a new one."""
+    for line in rest:
+        at_close, at_open = line.find(close), line.find(opener)
+        if at_close >= 0 and (at_open < 0 or at_close < at_open):
+            return True
+        if at_open >= 0:
+            return False
+    return False
+
+
+def pieces_of(cue: tuple[float, float, list[str]], soft_names: set[str] | None = None, *,
+              spoken_only: bool = False) -> list[Piece]:
     """Split one cue by voices: a label, a dash or ">>" opens a piece, other lines continue the current one.
-    ``soft_names`` (``soft_label_names`` of the file): the mixed/lower case names that count as labels; None: all."""
+    ``soft_names`` (``soft_label_names`` of the file): the mixed/lower case names that count as labels; None: all.
+    ``spoken_only``: sung lines and sound descriptions split over lines give no words (``spoken_lines``; the fill
+    pass, which turns lines into words); off, a labelled chant ("KALO: ♪ ... ♪") still names who sings."""
     start, end, lines = cue
     out: list[Piece] = []
-    for line in lines:
+    for line in (spoken_lines(lines) if spoken_only else lines):
         text = _NOISE.sub(" ", line).strip()
         label = label_of(text)
         if label and label[2] and soft_names is not None and clean_person(label[0]) not in soft_names:
@@ -193,10 +256,10 @@ def pieces_of(cue: tuple[float, float, list[str]], soft_names: set[str] | None =
     return out
 
 
-def file_pieces(cues: Sequence[tuple[float, float, list[str]]]) -> list[Piece]:
+def file_pieces(cues: Sequence[tuple[float, float, list[str]]], *, spoken_only: bool = False) -> list[Piece]:
     """Pieces of a whole file: soft (mixed/lower case) labels only where the file uses the name often enough."""
     accepted = soft_label_names(cues)
-    return join_continued([p for cue in cues for p in pieces_of(cue, accepted)])
+    return join_continued([p for cue in cues for p in pieces_of(cue, accepted, spoken_only=spoken_only)])
 
 
 def join_continued(pieces: list[Piece], max_gap: float = 1.0) -> list[Piece]:
@@ -214,8 +277,8 @@ def join_continued(pieces: list[Piece], max_gap: float = 1.0) -> list[Piece]:
     return out
 
 
-def read_pieces(path: Path) -> list[Piece]:
-    return file_pieces(parse_cues(path))
+def read_pieces(path: Path, *, spoken_only: bool = False) -> list[Piece]:
+    return file_pieces(parse_cues(path), spoken_only=spoken_only)
 
 
 def subtitle_kind(pieces: Sequence[Piece]) -> str:

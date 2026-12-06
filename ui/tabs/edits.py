@@ -165,6 +165,7 @@ def edit_rows(out_root: str, episode: str | None, show: str = SHOW[0], query: st
             continue
         if query and query.lower() not in f"{line.text} {line.text_en} {line.speaker_name}".lower():
             continue
+        # a sound description without text ("non_speech") is "не озвучивать" too, as in the Subtitle Edit file
         gender = "не озвучивать" if line.skip else {"female": "жен", "male": "муж"}.get(line.gender, "?")
         rows.append([line.index, _clock(line.start), line.speaker_name, gender, line.text, FIT_MARK[verdict],
                      json.dumps(fix, ensure_ascii=False) if fix else "", review_note(review.get(line.index))])
@@ -242,6 +243,9 @@ def line_form(out_root: str, episode: str, line: int) -> tuple[str, str, str | N
     choice = next((c for c in speaker_choices(out_root, episode) if c.split(":")[0] == current.speaker), None)
     note = review_note(_review(folder).get(current.index))
     hint = f"Подозрение: {note}." if note else ""
+    if current.non_speech:
+        hint += (" Это описание звука без слов: реплика не озвучивается, остаётся оригинальный звук."
+                 " Чтобы озвучить её, напишите текст.")
     fix = _fixes(folder).get(current.index)
     if fix:
         hint += f" Уже исправлено: `{json.dumps(fix, ensure_ascii=False)}`."

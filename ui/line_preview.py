@@ -654,6 +654,46 @@ def _remember(root: Path, key: str, entry: dict[str, Any]) -> None:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
+def _preserves_non_speech(folder: Path, engine: str) -> bool:
+    """Whether the episode's dubbing script takes sound cues out (``stt.dub --preserve-non-speech``): what its report
+    says (``dub.report.<engine>.json``, else ``dub.report.json``), before any script the show profile in effect."""
+    for name in (f"dub.report.{engine}.json", "dub.report.json"):
+        path = folder / name
+        if path.is_file():
+            try:
+                return bool(_load(path).get("preserve_non_speech"))
+            except (OSError, ValueError, AttributeError):
+                break
+    from stt.shows import ShowProfile
+
+    try:
+        return ShowProfile.from_config(_layered_config(folder)).preserve_non_speech
+    except (OSError, ValueError, TypeError) as error:
+        log.warning("show profile of %s not read for the preview (%s)", folder, error)
+        return True
+
+
+def spoken_text(folder: Path, engine: str, index: int, text: str) -> str:
+    """``text`` as ``stt.dub`` voices line ``index``: under ``preserve_non_speech`` an unedited line loses its inline
+    sound cues ("[ШЁПОТОМ] Жить надоело?" -> "Жить надоело?"), so the preview finds the episode's own take and sounds
+    as the dub. A text a person wrote (``corrections.json``) or typed in the form is voiced as written."""
+    if not any(ch in text for ch in "[【(（♪♫#") or not _preserves_non_speech(folder, engine):
+        return text
+    try:
+        from stt.dub import load_corrected_records
+
+        records, _, _, text_corrected = load_corrected_records(folder)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        log.warning("corrections of %s not read for the preview (%s)", folder, error)
+        return text
+    current = next((r for r in records if int(r["index"]) == int(index)), None)
+    if int(index) in text_corrected or current is None or " ".join(" ".join(current.get("text") or []).split()) != text:
+        return text
+    from stt.show_events import strip_non_speech_annotations
+
+    return strip_non_speech_annotations(text) or text
+
+
 def _current_take(folder: Path, engine: str, index: int, text: str, voice: Any) -> Path | None:
     """The voice-over's own take when the text and voice are exactly those it was voiced with."""
     from voiceover.text import join_lines
@@ -705,6 +745,7 @@ def preview_line(folder: Path, index: int, text: str, speaker_id: str | None, ge
         return None, f"Неизвестный движок: {engine}."
     if not text:
         return None, "Пустой текст: озвучивать нечего."
+    text = spoken_text(folder, engine, index, text)
     gender = gender if gender in GENDERS else "male"
     window = int(window_ms or 0)
     try:

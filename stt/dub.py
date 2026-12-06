@@ -40,8 +40,10 @@ decide instead of the text: a line under a caption that they have is voiced, a l
 they were used (`subtitles`).
 
 Show profiles (`stt.shows`) add two policies. `--preserve-non-speech`: a line that only describes a sound
-("[laughter]", "(applause)", "♪ ... ♪", or marked `non_speech`) is not voiced and keeps the original sound
-(`skip_reason: "non_speech"`; `stt.crowd` never makes a shout of it). `--op-ed S-E,...` (seconds) / `--op-ed-file`:
+("[laughter]", "(applause)", "[DOOMSDAY ROARS]", "♪ ... ♪", or marked `non_speech`) is not voiced and keeps the original
+sound (`skip_reason: "non_speech"`; `stt.crowd` never makes a shout of it); inline cues are taken out of the other lines
+("[ШЁПОТОМ] Жить надоело?" says "Жить надоело?"). A text a person wrote in `corrections.json` is voiced as written,
+also on a line taken for a sound. `--op-ed S-E,...` (seconds) / `--op-ed-file`:
 lines mostly inside the opening / ending are not voiced (`skip_reason: "op_ed"`); no time is moved.
 
 Writes `dub.ru.json` (or `--output`; voiced lines only, `voiceover` input format plus `speaker`,
@@ -319,6 +321,7 @@ def plan(
     speaker_voice_meta: dict[str, dict[str, Any]] | None = None,
     cue_voices: Mapping[tuple[int, int], Mapping[str, Any]] | None = None,
     donors_dir: Path | None = None,
+    text_corrected: set[int] | frozenset[int] = frozenset(),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return (voiced lines, skipped lines with reasons).
 
@@ -332,7 +335,10 @@ def plan(
     `subtitle_share` (``folder_subtitle_shares``): per line, the share of its words the official subtitles have; when
     given, they decide which line under a caption is its copy (see `caption_copy`).
     `fill_voice`: lines of the second recognition pass (`fill`) get the neutral voice ("neutral") or their own ("speaker").
-    `non_speech`: sound descriptions (`stt.show_events.is_non_speech`, or `non_speech` set) are not voiced.
+    `non_speech`: sound descriptions (`stt.show_events.is_non_speech`, or `non_speech` set) are not voiced, and the
+    inline ones are taken out of the voiced text ("[ШЁПОТОМ] Жить надоело?" -> "Жить надоело?",
+    `stt.show_events.strip_non_speech_annotations`); a line with nothing else is skipped as non-speech. Lines of
+    `text_corrected` (a person wrote their text in `corrections.json`) are voiced as written.
     `op_ed`: (start, end) seconds of the opening / ending; the lines mostly inside are not voiced. Skipped lines keep
     their times (`start`, `end`), so nothing after them moves.
     `speaker_voice_meta` (``speaker_voices.<engine>.meta.json``): per speaker, where their voice came from; it only
@@ -352,7 +358,7 @@ def plan(
     The voice of every voiced line is ``resolve_line_voice`` (the line preview uses the same function).
     `donors_dir`: the donor library whose manifest tells a donor voice's gender (None: the default library).
     """
-    from stt.show_events import in_intervals, is_non_speech
+    from stt.show_events import in_intervals, is_non_speech, strip_non_speech_annotations
 
     voiced: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -366,11 +372,22 @@ def plan(
         text_en = " ".join(rec.get("text_en") or [])
         reason = None
         skip_reason = None
+        cue_only = False  # the line is nothing but inline sound cues ("[ШЁПОТОМ]")
+        if non_speech and rec["index"] not in text_corrected and not rec.get("non_speech"):
+            text_ru = " ".join(rec["text"])
+            spoken = strip_non_speech_annotations(text_ru)
+            if spoken != text_ru:
+                if spoken:
+                    rec = {**rec, "text": [spoken]}
+                else:
+                    cue_only = bool(text_ru.strip())
         if rec["index"] in skip:
             reason = "skipped in corrections.json"
         elif op_ed and in_intervals(rec["start"], rec["end"], op_ed):
             reason, skip_reason = "opening / ending: original sound kept", "op_ed"
-        elif non_speech and (rec.get("non_speech") or is_non_speech(text_en) or is_non_speech(" ".join(rec["text"]))):
+        elif non_speech and rec["index"] not in text_corrected and (
+                cue_only or rec.get("non_speech") or is_non_speech(text_en) or is_non_speech(" ".join(rec["text"]))):
+            # a text a person wrote (corrections.json, the UI) always wins: it rescues a line taken for a sound
             reason, skip_reason = "non-speech event: original sound kept", "non_speech"
         elif rec.get("on_screen") and on_screen_voice == "text" and rec["index"] not in corrected:
             reason = "on-screen caption: shown as Russian text"
@@ -394,7 +411,8 @@ def plan(
                 said.add(id(cap))
         elif not " ".join(rec["text"]).strip():
             reason = "empty"
-        elif interjections != "keep" and is_interjection(text_en):
+        elif interjections != "keep" and is_interjection(strip_non_speech_annotations(text_en) if non_speech
+                                                         else text_en):
             prev_gap = rec["start"] - records[pos - 1]["end"] if pos > 0 else None
             next_gap = records[pos + 1]["start"] - rec["end"] if pos + 1 < len(records) else None
             dense = any(g is not None and g < dense_gap_ms for g in (prev_gap, next_gap))
@@ -829,20 +847,30 @@ def parse_intervals(spec: str) -> list[tuple[float, float]]:
 def load_records(folder: Path, input_name: str = "subs.ru.json") -> tuple[list[dict[str, Any]], set[int], set[int]]:
     """The translated lines of ``folder`` with ``corrections.json`` applied: ``(records, skipped line numbers,
     line numbers a person gave a speaker or gender)``, as the dubbing script sees them."""
+    records, skip, corrected, _ = load_corrected_records(folder, input_name)
+    return records, skip, corrected
+
+
+def load_corrected_records(folder: Path, input_name: str = "subs.ru.json",
+                           ) -> tuple[list[dict[str, Any]], set[int], set[int], set[int]]:
+    """``load_records`` plus the line numbers whose text a person wrote in ``corrections.json``."""
     records = load_json(Path(folder) / input_name)
     skip: set[int] = set()
     corrected: set[int] = set()
+    text_corrected: set[int] = set()
     if (Path(folder) / "corrections.json").exists():
         from stt.review import apply_corrections, resolve_corrections
 
         corrections = load_json(Path(folder) / "corrections.json")
         # the lines a person gave a speaker or gender, by their current number (a "t:<start>-<end>" key or a fix
         # whose "_anchor" moved to another line included); found before the fixes retime anything
-        corrected = {int(r["index"]) for _, fix, r in resolve_corrections(records, corrections)
+        resolved = resolve_corrections(records, corrections)
+        corrected = {int(r["index"]) for _, fix, r in resolved
                      if r is not None and ("speaker" in fix or "gender" in fix)}
+        text_corrected = {int(r["index"]) for _, fix, r in resolved if r is not None and "text" in fix}
         records, skip = apply_corrections(records, corrections, load_json(Path(folder) / "speakers.json"))
         log.info("corrections.json: %d lines corrected", len(corrections))
-    return records, skip, corrected
+    return records, skip, corrected, text_corrected
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -873,8 +901,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--fill-voice", default="neutral", choices=["neutral", "speaker"],
                         help="Lines of the second recognition pass (stt.fill): the generic voice of --neutral-gender "
                              "(neutral) or the speaker's own voice (speaker)")
-    parser.add_argument("--preserve-non-speech", action="store_true",
-                        help="Do not voice sound descriptions ([laughter], (applause), ♪ ... ♪): the original sound stays")
+    parser.add_argument("--preserve-non-speech", action=argparse.BooleanOptionalAction, default=False,
+                        help="Do not voice sound descriptions ([laughter], (applause), ♪ ... ♪): the original sound "
+                             "stays; inline cues ([WHISPERING] ...) are taken out of the voiced text")
     parser.add_argument("--op-ed", default="",
                         help="Opening / ending intervals in seconds on the video, 'start-end,start-end': not voiced")
     parser.add_argument("--cue-voices", default=None,
@@ -888,7 +917,7 @@ def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
 
     folder = Path(args.folder)
-    records, skip, corrected = load_records(folder, args.input)
+    records, skip, corrected, text_corrected = load_corrected_records(folder, args.input)
     if args.single_voice is not None:
         voices = {"female": args.single_voice, "male": args.single_voice, "unknown": args.single_voice}
     else:
@@ -911,7 +940,7 @@ def main(argv: list[str] | None = None) -> None:
                            on_screen_voice=args.on_screen_voice, neutral_gender=args.neutral_gender,
                            corrected=corrected, caption_texts=captions, fill_voice=args.fill_voice,
                            subtitle_share=shares, non_speech=args.preserve_non_speech, op_ed=op_ed,
-                           speaker_voice_meta=speaker_voice_meta,
+                           speaker_voice_meta=speaker_voice_meta, text_corrected=text_corrected,
                            cue_voices=load_cue_voices(Path(args.cue_voices), cues=load_json(folder / args.input))
                            if args.cue_voices else None)
     save_json(folder / args.output, voiced)

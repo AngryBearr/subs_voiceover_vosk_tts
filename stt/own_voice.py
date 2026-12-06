@@ -142,8 +142,9 @@ def other_word_spans(words: list[dict[str, Any]], speaker: str) -> list[Span]:
 
 
 def is_plain_cue(cue: dict[str, Any]) -> bool:
-    """A cue whose audio may stand for its speaker: not overlapping, filled or on-screen."""
-    return not (cue.get("overlap") or cue.get("fill") or cue.get("ocr"))
+    """A cue whose audio may stand for its speaker: not overlapping, filled, on-screen or a sound description
+    (``non_speech``: "[SCREAMS]", "(laughs)" is no speech to clone)."""
+    return not (cue.get("overlap") or cue.get("fill") or cue.get("ocr") or cue.get("non_speech"))
 
 
 def clean_cue_spans(words: list[dict[str, Any]], cue: dict[str, Any], speaker: str, others: list[Span]) -> list[Span]:

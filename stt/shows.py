@@ -2,7 +2,7 @@
 
 The profile lives in the existing ``shows`` overlay (``stt.config.apply_show``): a show's ``settings.show`` block
 becomes ``config["show"]`` after the overlay, and ``ShowProfile.from_config`` reads it. Every key is optional; a
-config without ``show`` (Survivor, the implicit base, or ``--show none``) gets exactly today's behaviour:
+config without ``show`` (Survivor, the implicit base, or ``--show none``) gets the defaults below:
 
 - ``subtitles_first`` (false): verified existing subtitles give the text and timing of the transcript; the ASR stays
   the fallback when they are missing or do not fit (``stt.subtitles_first``).
@@ -12,8 +12,10 @@ config without ``show`` (Survivor, the implicit base, or ``--show none``) gets e
   every season of the show.
 - ``merge_identities``: the ``voice_bank.merge_identities`` switch (true; anime: false, one voice actor never merges
   two characters). Either key may be set; they must agree.
-- ``preserve_non_speech`` (false): "[laughter]", "(applause)", "♪ ... ♪" lines are marked ``non_speech``: not voiced,
-  not turned into crowd shouts; the original sound stays (``stt.dub``, ``stt.crowd``).
+- ``preserve_non_speech`` (true, every show): "[laughter]", "(applause)", "[DOOMSDAY ROARS]", "♪ ... ♪" lines are
+  marked ``non_speech``: not voiced, not turned into crowd shouts; the original sound stays (``stt.dub``,
+  ``stt.crowd``); inline cues ("[WHISPERING] Are you suicidal?") are taken out of the voiced text. ``false`` voices
+  every line as written.
 - ``skip_op_ed`` (false | true | {"intervals": [[s, e], ...], "chapters": true, "markers": true}): lines inside the
   opening / ending are not voiced; times are never shifted.
 - ``cast_kind`` ("survivor" | "teams" | "anime" | "generic"), ``card_kind`` ("single" | "team"), ``core_roles``
@@ -69,7 +71,7 @@ class ShowProfile:
     source_lang: str = "en"
     cast_scope: str = "season"
     merge_identities: bool = True
-    preserve_non_speech: bool = False
+    preserve_non_speech: bool = True
     skip_op_ed: OpEdPolicy = OpEdPolicy()
     cast_kind: str = "survivor"
     card_kind: str = "single"
@@ -106,7 +108,7 @@ class ShowProfile:
             source_lang=lang,
             cast_scope=_choice(block, "cast_scope", CAST_SCOPES),
             merge_identities=merge,
-            preserve_non_speech=_flag(block, "preserve_non_speech", False),
+            preserve_non_speech=_flag(block, "preserve_non_speech", True),
             skip_op_ed=_op_ed(block.get("skip_op_ed", False)),
             cast_kind=_choice(block, "cast_kind", CAST_KINDS),
             card_kind=_choice(block, "card_kind", CARD_KINDS),
@@ -118,16 +120,21 @@ class ShowProfile:
         return self.source_lang == "en"
 
     def transcribe_key(self) -> str:
-        """Part of the transcript's stamp (``Episode.subtitle_key``): empty for the defaults, so old stamps stay valid."""
-        return _digest("tr", {"subtitles_first": self.subtitles_first, "source_lang": self.source_lang},
-                       {"subtitles_first": False, "source_lang": "en"})
+        """Part of the transcript's stamp (``Episode.subtitle_key``): empty for the defaults, so old stamps stay valid.
+        ``preserve_non_speech`` changes the transcript only through ``subtitles_first`` (sound descriptions marked,
+        inline cues taken out), so it counts there: turning it off makes a stripped transcript again."""
+        values: dict[str, Any] = {"subtitles_first": self.subtitles_first, "source_lang": self.source_lang}
+        defaults: dict[str, Any] = {"subtitles_first": False, "source_lang": "en"}
+        if self.subtitles_first:
+            values["preserve_non_speech"], defaults["preserve_non_speech"] = self.preserve_non_speech, True
+        return _digest("tr", values, defaults)
 
     def dub_key(self) -> str:
         """Part of the dubbing script's stamp: empty for the defaults."""
         op_ed = self.skip_op_ed
         return _digest("dub", {"preserve_non_speech": self.preserve_non_speech, "skip_op_ed": [
             op_ed.enabled, [list(i) for i in op_ed.intervals], op_ed.chapters, op_ed.markers]},
-            {"preserve_non_speech": False, "skip_op_ed": [False, [], True, True]})
+            {"preserve_non_speech": True, "skip_op_ed": [False, [], True, True]})
 
 
 def _flag(block: dict[str, Any], key: str, default: bool) -> bool:
