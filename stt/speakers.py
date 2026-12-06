@@ -448,7 +448,8 @@ def name_speakers(
     if bank is not None:
         added = bank.add_episode(folder.name, speakers, records, nonpersons=nonpersons, cast=cast, keep=protected)
         bank.save()
-        log.info("voice bank: %d prints from this episode, %d in %s", added, len(bank.prints), bank.path)
+        log.info("voice bank: %d prints from this episode, %d prints and %d pool entries in %s", added,
+                 len(bank.prints), len(bank.ref_pool), bank.path)
     update_records(records, speakers)
     save_json(speakers_path, speakers)
     save_json(subs_path, records)

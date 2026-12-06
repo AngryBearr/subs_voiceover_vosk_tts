@@ -302,7 +302,10 @@ def test_identities_are_issued_matched_and_skipped(tmp_path: Path) -> None:
     ep1 = [_unnamed("S01", _vec(1)), _unnamed("S02", _vec(2)),
            _speaker("S03", "Val Collins", _vec(3)),  # named by the LLM: no identity
            _unnamed("S04", _vec(4), role="mixed voices"),  # a mix of voices
-           _unnamed("S05", _vec(5), speech_s=10.0)]  # too little speech
+           _unnamed("S05", _vec(5), speech_s=3.0)]  # too little speech, even for the reference pool
+    short = [_unnamed("S01", _vec(1)), _unnamed("S05", _vec(5), speech_s=10.0)]
+    voice_bank.resolve_identities(short, VoiceBank(tmp_path / "other.voices.json"), "ep1", [], pool_short=False)
+    assert [s.get("identity") for s in short] == ["V01", None]  # pool_short off: 10 s is too little, as before
     notes = voice_bank.resolve_identities(ep1, bank, "ep1", [])
     assert [s.get("identity") for s in ep1] == ["V01", "V02", None, None, None] and len(notes) == 2
     assert ep1[0]["identity_evidence"] == "a new voice of the season"
@@ -346,6 +349,222 @@ def test_identity_prints_stay_out_of_names_and_rechecks(tmp_path: Path) -> None:
     for i, ep in enumerate(("ep2", "ep3", "ep4")):  # the voice of V01 under a name elsewhere must not rename it
         bank.add_episode(ep, [_speaker("S02", "Baylor Wilson", _vec(30 + i, 0.2, base=1))], [])
     assert voice_bank.recheck(bank) == []
+
+
+# --- Wave 4B: unnamed recurring voices add up in the reference pool -------------------------------------------------
+
+def _near(base: int, cos: float, seed: int = 99) -> list[float]:
+    """A vector with exactly ``cos`` similarity to ``_vec(base)``."""
+    u = np.asarray(_vec(base))
+    u = u / np.linalg.norm(u)
+    w = np.random.default_rng(seed).standard_normal(256)
+    w = w - (w @ u) * u
+    w = w / np.linalg.norm(w)
+    return list(cos * u + float(np.sqrt(1 - cos * cos)) * w)
+
+
+def _resolve_add(bank: VoiceBank, episode: str, cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    voice_bank.resolve_identities(cards, bank, episode, [])
+    bank.add_episode(episode, cards, [])
+    return cards
+
+
+def test_a_short_unnamed_voice_adds_up_over_episodes_in_the_pool(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "s.voices.json")
+    ep1 = _resolve_add(bank, "ep1", [_unnamed("S01", _vec(1), speech_s=7.0)])
+    assert ep1[0]["identity"] == "V01" and ep1[0]["identity_evidence"] == "a new voice of the season"
+    assert bank.reference_people() == []  # 7 s in one episode: no clip yet
+    ep2 = _resolve_add(bank, "ep2", [_unnamed("S03", _vec(11, 0.2, base=1), speech_s=8.0)])
+    assert ep2[0]["identity"] == "V01" and "S01 of ep1" in ep2[0]["identity_evidence"]
+    pid = ep1[0]["person_id"]
+    assert pid and ep2[0]["person_id"] == pid
+    assert bank.prints == [] and [(p["episode"], p["identity"], p["person_id"]) for p in bank.ref_pool] == [
+        ("ep1", "V01", pid), ("ep2", "V01", pid)]
+    # recognition stays prints only
+    assert bank.people() == [] and bank.match(_vec(1), "ep3") == [] and bank.match_identities(_vec(1), "ep3") == []
+    assert voice_bank.recheck(bank) == []
+    assert [(m["identity"], m["pool"]) for m in bank.match_identities(_vec(1), "ep3", include_pool=True)] == [
+        ("V01", True)]
+    people = bank.reference_people()
+    assert [(p["identity"], p["name"], p["speech_s"], p["episodes"], p["person_id"]) for p in people] == [
+        ("V01", None, 15.0, ["ep1", "ep2"], pid)]
+
+    # a rerun of ep1 keeps V01 (its own earlier pool entry and ep2's), no new identity is issued
+    again = _resolve_add(bank, "ep1", [_unnamed("S01", _vec(1), speech_s=7.0)])
+    assert again[0]["identity"] == "V01" and again[0]["person_id"] == pid
+    assert bank.data["next_identity"] == 2 and len(bank.ref_pool) == 2
+
+    # 25 s in ep3: a print now, the same identity and the same person
+    ep3 = _resolve_add(bank, "ep3", [_unnamed("S02", _vec(12, 0.2, base=1), speech_s=25.0)])
+    assert ep3[0]["identity"] == "V01" and ep3[0]["person_id"] == pid
+    assert "identity_pool" not in ep3[0]
+    assert [(p["episode"], p["identity"], p["person_id"]) for p in bank.prints] == [("ep3", "V01", pid)]
+    # Winning score's own provenance: print vector hits print (pool=False); pool vector hits ep1 pool (pool=True)
+    assert [(m["identity"], m["pool"]) for m in bank.match_identities(_vec(12, 0.2, base=1), "ep4", include_pool=True)] == [
+        ("V01", False)]
+    assert [(m["identity"], m["pool"]) for m in bank.match_identities(_vec(1), "ep4", include_pool=True)] == [
+        ("V01", True)]
+    assert [p["speech_s"] for p in bank.reference_people()] == [40.0]
+    assert bank.data["next_identity"] == 2
+
+
+def test_a_rerun_of_the_only_episode_keeps_the_pool_identity(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "s.voices.json")
+    first = _resolve_add(bank, "ep1", [_unnamed("S01", _vec(1), speech_s=7.0)])
+    again = _resolve_add(bank, "ep1", [_unnamed("S01", _vec(11, 0.2, base=1), speech_s=7.0)])
+    assert again[0]["identity"] == "V01" and again[0]["person_id"] == first[0]["person_id"]
+    assert bank.data["next_identity"] == 2 and len(bank.ref_pool) == 1
+    grown = _resolve_add(bank, "ep1", [_unnamed("S01", _vec(1), speech_s=30.0)])  # crosses MIN_SPEECH_S on a rerun
+    assert grown[0]["identity"] == "V01" and grown[0]["person_id"] == first[0]["person_id"]
+    assert bank.ref_pool == [] and len(bank.prints) == 1
+    off = [_unnamed("S01", _vec(1), speech_s=30.0)]  # pool_short off still finds the earlier run
+    voice_bank.resolve_identities(off, bank, "ep1", [], pool_short=False)
+    assert off[0]["identity"] == "V01"
+    # Pool-tier rerun with opposite gender must not merge into the earlier female entry
+    other_short = [{**_unnamed("S01", _vec(1), speech_s=8.0), "gender": "male"}]
+    voice_bank.resolve_identities(other_short, bank, "ep1", [])
+    assert other_short[0]["identity"] == "V02" and other_short[0].get("identity_pool") is True
+
+
+def test_pool_matches_need_a_higher_score(tmp_path: Path) -> None:
+    assert voice_bank.STRONG < 0.76 < voice_bank.POOL_IDENTITY_STRONG == 0.78
+    printed = VoiceBank(tmp_path / "prints.voices.json")
+    _resolve_add(printed, "ep1", [_unnamed("S01", _vec(1))])  # 60 s: a print
+    long_card = [_unnamed("S01", _near(1, 0.76))]
+    voice_bank.resolve_identities(long_card, printed, "ep2", [])
+    assert long_card[0]["identity"] == "V01"  # print against print: STRONG is enough
+    short_card = [_unnamed("S01", _near(1, 0.76), speech_s=8.0)]
+    voice_bank.resolve_identities(short_card, printed, "ep2", [])
+    assert short_card[0]["identity"] == "V02"  # a short cluster needs POOL_IDENTITY_STRONG, also against a print
+    short_card = [_unnamed("S01", _near(1, 0.8), speech_s=8.0)]
+    voice_bank.resolve_identities(short_card, printed, "ep2", [])
+    assert short_card[0]["identity"] == "V01"
+
+    pooled = VoiceBank(tmp_path / "pool.voices.json")
+    _resolve_add(pooled, "ep1", [_unnamed("S01", _vec(1), speech_s=7.0)])
+    for speech_s in (60.0, 8.0):
+        card = [_unnamed("S01", _near(1, 0.76), speech_s=speech_s)]
+        voice_bank.resolve_identities(card, pooled, "ep2", [])
+        assert card[0]["identity"] != "V01"  # known from a pool entry only: 0.76 is not enough
+        card = [_unnamed("S01", _near(1, 0.8), speech_s=speech_s)]
+        voice_bank.resolve_identities(card, pooled, "ep2", [])
+        assert card[0]["identity"] == "V01"
+    card = [_unnamed("S01", _vec(1))]
+    voice_bank.resolve_identities(card, pooled, "ep2", [], pool_short=False)
+    assert card[0]["identity"] != "V01"  # pool_short off: pool entries are not read
+
+
+def test_an_unclear_pool_match_merges_nobody(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "s.voices.json")
+    bank.add_episode("ep1", [_anon("S01", "V01", _vec(1), 7.0), _anon("S02", "V02", _near(1, 0.97), 7.0)], [])
+    card = [{**_unnamed("S01", _near(1, 0.95, seed=7), speech_s=8.0), "gender": "male"}]
+    voice_bank.resolve_identities(card, bank, "ep2", [])
+    assert card[0]["identity"] == "V03" and card[0]["identity_evidence"] == "a new voice of the season"
+    # A short probe cannot merge when a print (V04) and a pool entry (V01) are within MARGIN
+    bank.add_episode("ep3", [_anon("S01", "V04", _vec(1), 60.0)], [])
+    short_probe = [{**_unnamed("S01", _near(1, 0.95, seed=7), speech_s=8.0), "gender": "male"}]
+    voice_bank.resolve_identities(short_probe, bank, "ep2", [])
+    assert short_probe[0]["identity"] not in ("V01", "V02", "V04")
+    # A long print-tier probe checks prints first, so short pool entries never break MARGIN for established prints
+    long_probe = [{**_unnamed("S01", _near(1, 0.95, seed=7), speech_s=60.0), "gender": "male"}]
+    voice_bank.resolve_identities(long_probe, bank, "ep2", [])
+    assert long_probe[0]["identity"] == "V04"
+
+
+def test_short_pool_duplicate_does_not_fragment_main_print_voice(tmp_path: Path) -> None:
+    """Regression (Opus Must-Fix #1): a short cameo below 0.78 minted as V02 must not block V01 in ep3."""
+    bank = VoiceBank(tmp_path / "s.voices.json")
+    _resolve_add(bank, "ep1", [_unnamed("S01", _vec(1), speech_s=60.0)])  # V01 print
+    ep2 = _resolve_add(bank, "ep2", [_unnamed("S01", _near(1, 0.76, seed=9), speech_s=8.0)])  # < 0.78 -> V02 pool
+    assert ep2[0]["identity"] == "V02" and ep2[0].get("identity_pool") is True
+    ep3 = _resolve_add(bank, "ep3", [_unnamed("S01", _near(1, 0.97, seed=11), speech_s=60.0)])
+    assert ep3[0]["identity"] == "V01" and "identity_pool" not in ep3[0]
+
+
+def test_weak_pool_entry_cannot_bypass_pool_threshold_via_weak_print(tmp_path: Path) -> None:
+    """Regression (Sol & Neon Must-Fix #1): V01 with weak print + 0.76 pool stays rejected; 0.76 print still passes."""
+    bank = VoiceBank(tmp_path / "s.voices.json")
+    bank.add_episode("ep1", [_anon("S01", "V01", _vec(2), 60.0)], [])  # unrelated print
+    bank.add_episode("ep2", [_anon("S01", "V01", _near(1, 0.76, seed=3), 7.0)], [])  # pool at 0.76 to _vec(1)
+    long_card = [{**_unnamed("S01", _vec(1), speech_s=60.0), "gender": "male"}]
+    voice_bank.resolve_identities(long_card, bank, "ep3", [])
+    assert long_card[0]["identity"] != "V01"
+
+    # Inverse: valid print at 0.76 >= STRONG still matches even when pool is 0.77 < POOL_IDENTITY_STRONG
+    bank2 = VoiceBank(tmp_path / "s2.voices.json")
+    bank2.add_episode("ep1", [_anon("S01", "V01", _near(1, 0.76, seed=3), 60.0)], [])
+    bank2.add_episode("ep2", [_anon("S01", "V01", _near(1, 0.77, seed=5), 7.0)], [])
+    long_card2 = [{**_unnamed("S01", _vec(1), speech_s=60.0), "gender": "male"}]
+    voice_bank.resolve_identities(long_card2, bank2, "ep3", [])
+    assert long_card2[0]["identity"] == "V01"
+
+
+def test_short_probe_rejects_opposite_gender_print_and_pool_stays_out_of_season_voices(tmp_path: Path) -> None:
+    """Regression (Sol Should-Fix, Neon Must-Fix #2 & Should-Fix #3)."""
+    from stt.season_voices import EpisodeData, Word, _season_card_key
+
+    bank = VoiceBank(tmp_path / "s.voices.json")
+    bank.add_episode("ep1", [_anon("S01", "V01", _vec(1), 60.0)], [])  # male print
+    short_woman = [_unnamed("S01", _vec(1), speech_s=8.0)]  # female
+    voice_bank.resolve_identities(short_woman, bank, "ep2", [])
+    assert short_woman[0]["identity"] == "V02" and short_woman[0].get("identity_pool") is True
+    assert _season_card_key(short_woman[0]) is None
+    long_woman = [_unnamed("S02", _vec(3), speech_s=60.0)]
+    voice_bank.resolve_identities(long_woman, bank, "ep2", [])
+    assert _season_card_key(long_woman[0]) == long_woman[0]["identity"]
+    ep = EpisodeData(
+        folder=tmp_path,
+        words=[Word(0.0, 1.0, "hi"), Word(1.0, 2.0, "ok")],
+        raw_words=[{"speaker": "S01", "text": "hi"}, {"speaker": "S02", "text": "ok"}],
+        cards=[short_woman[0], long_woman[0]],
+        records=[],
+        offset=0.0,
+        emb=np.zeros((2, 8), dtype=np.float32),
+        original=False,
+        sources={},
+    )
+    assert ep.word_keys() == [None, long_woman[0]["identity"]]
+
+
+def test_a_pool_entry_of_the_other_gender_never_matches(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "s.voices.json")
+    bank.add_episode("ep1", [_anon("S01", "V01", _vec(1), 7.0)], [])  # male
+    assert bank.match_identities(_vec(1), "ep2", include_pool=True, gender="female") == []
+    assert len(bank.match_identities(_vec(1), "ep2", include_pool=True, gender="male")) == 1
+    assert len(bank.match_identities(_vec(1), "ep2", include_pool=True)) == 1
+    for speech_s in (8.0, 60.0):
+        woman = [_unnamed("S01", _vec(1), speech_s=speech_s)]  # ``_speaker``: female
+        voice_bank.resolve_identities(woman, bank, "ep2", [])
+        assert woman[0]["identity"] != "V01" and woman[0]["identity_evidence"] == "a new voice of the season"
+        unknown = [{**_unnamed("S01", _vec(1), speech_s=speech_s), "gender": None}]
+        voice_bank.resolve_identities(unknown, bank, "ep2", [])
+        assert unknown[0]["identity"] == "V01"
+
+
+def test_main_voices_are_numbered_before_short_ones(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "s.voices.json")
+    cards = [_unnamed("S01", _vec(1), speech_s=19.0), _unnamed("S02", _vec(2), speech_s=30.0),
+             _unnamed("S03", _vec(3), speech_s=6.0), _unnamed("S04", _vec(4), speech_s=90.0),
+             _unnamed("S05", _vec(5), speech_s=4.9)]
+    voice_bank.resolve_identities(cards, bank, "ep1", [])
+    assert [s.get("identity") for s in cards] == ["V03", "V02", "V04", "V01", None]
+    assert bank.add_episode("ep1", cards, []) == 2
+    assert [p["identity"] for p in bank.ref_pool] == ["V03", "V04"]
+
+
+def test_without_merging_short_unnamed_voices_get_no_identity(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "s.voices.json", merge_identities=False)  # anime
+    for episode in ("ep1", "ep2"):
+        cards = _resolve_add(bank, episode, [_unnamed("S01", _vec(1), speech_s=7.0), _unnamed("S02", _vec(2))])
+        assert "identity" not in cards[0] and "person_id" not in cards[0]
+    assert bank.ref_pool == [] and [p["identity"] for p in bank.prints] == ["V01", "V02"]
+
+
+def test_one_short_unnamed_episode_gives_no_clip(tmp_path: Path) -> None:
+    bank = VoiceBank(tmp_path / "s.voices.json")
+    _resolve_add(bank, "ep1", [_unnamed("S01", _vec(1), speech_s=7.0)])
+    assert [p["identity"] for p in bank.ref_pool] == ["V01"] and bank.prints == []
+    assert bank.reference_people() == [] and bank.people() == []
 
 
 def test_bank_without_next_identity_issues_after_the_largest(tmp_path: Path) -> None:

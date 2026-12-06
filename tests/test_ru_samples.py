@@ -486,7 +486,7 @@ def test_make_samples_marks_a_fallback_take_as_degraded(tmp_path: Path) -> None:
 
     clean, options = made({"cer": 0.01, "speech_s": 5.0, "audio_flags": []})
     assert "degraded" not in clean and "source_lang" not in clean["clip"] and options == {}
-    errors, _ = made({"cer": 0.4, "speech_s": 5.0})
+    errors, _ = made({"cer": 0.08, "speech_s": 5.0})  # borderline: inside the hard floor, kept as degraded
     assert errors["degraded"] is True and errors["degraded_reasons"] == ["high_cer"]
     noisy, options = made({"cer": 0.01, "speech_s": 5.0, "audio_flags": ["tail_noise"]}, source_lang="ja")
     assert noisy["degraded"] is True and noisy["degraded_reasons"] == ["audio:tail_noise"]
@@ -736,3 +736,167 @@ def test_score_take_takes_the_language_in_any_case(tmp_path: Path) -> None:
             assert ru_samples.score_take(tmp_path / "take.wav", "Привет", recognizer, embed, np.ones(4) / 2,
                                          {"f0_median_hz": 130.0}, source_lang=lang) is not None
     assert ratios == [ru_samples.RU_TEMPO_RATIO, ru_samples.RU_TEMPO_RATIO, None, None]
+
+
+# --- wave 4: the hard quality floor ---
+
+def test_select_take_never_picks_a_take_under_the_hard_floor() -> None:
+    good = _take(0.02, 5.0, 0.6, 9)
+    for bad in (_take(0.0, 5.0, 0.34, 0),  # another voice (S20E02 S15 had 0.298)
+                _take(0.16, 5.0, 0.9, 1),  # garbled / hallucinated
+                _take(0.0, 0.9, 0.9, 2),  # collapsed
+                _take(0.0, 12.5, 0.9, 3),  # looping
+                _take(float("nan"), 5.0, 0.9, 4), _take(0.0, 5.0, float("inf"), 5), _take(0.0, float("nan"), 0.9, 6)):
+        assert ru_samples.select_take([bad]) is None, bad
+        assert ru_samples.select_take([bad, good])["take"] == 9  # type: ignore[index]
+    assert ru_samples.select_take([_take(0.0, 5.0, 0.34, 0)], min_similarity=None)["take"] == 0  # type: ignore[index]
+    assert ru_samples.select_take([_take(0.16, 5.0, 0.9, 1)], max_cer=None)["take"] == 1  # type: ignore[index]
+    # the bounds themselves pass
+    edge = _take(ru_samples.HARD_MAX_CER, ru_samples.HARD_MIN_SPEECH_S, ru_samples.MIN_SIMILARITY, 7)
+    assert ru_samples.select_take([edge])["take"] == 7  # type: ignore[index]
+
+
+def test_take_floor_failures_name_every_breach_and_bad_values() -> None:
+    assert ru_samples.take_floor_failures(_take(0.01, 5.0, 0.6)) == []
+    assert ru_samples.take_floor_failures(_take(0.3, 0.5, 0.2)) == ["low_similarity", "high_cer", "too_short"]
+    assert ru_samples.take_floor_failures(_take(0.01, 15.0, 0.6)) == ["too_long"]
+    assert ru_samples.take_floor_failures({"cer": float("inf"), "speech_s": "x", "similarity": True}) == \
+        ["invalid_similarity", "invalid_cer", "invalid_speech_s"]
+    assert ru_samples.take_floor_failures({"cer": 0.0}) == ["missing_similarity", "missing_speech_s"]
+    # a cached entry of an older version: only the scores it has are checked
+    assert ru_samples.passes_floor({"text": "x"}, require_metrics=False)
+    assert ru_samples.passes_floor({"cer": 0.01}, require_metrics=False)
+    assert not ru_samples.passes_floor({"similarity": 0.298}, require_metrics=False)
+    assert not ru_samples.passes_floor({"similarity": float("nan")}, require_metrics=False)
+    assert ru_samples.passes_floor({"similarity": 0.298}, min_similarity=0.2, require_metrics=False)
+
+
+def test_degraded_reasons_add_low_similarity_only_under_the_given_floor() -> None:
+    assert ru_samples.degraded_reasons(_take(0.01, 5.0, 0.3)) == ["low_similarity"]
+    assert ru_samples.degraded_reasons(_take(0.01, 5.0, 0.3), min_similarity=0.2) == []
+    assert ru_samples.degraded_reasons(_take(0.01, 5.0, 0.3), min_similarity=None) == []
+
+
+def test_short_clean_takes_inside_the_floor_are_ranked_like_clean_ones() -> None:
+    """A short prompt gives 1.7-3.4 s takes: outside the clean gates but inside the floor, ranked as usual."""
+    flagged = {**_take(0.0, 2.0, 0.9, 0), "audio_flags": ["tail_noise"], "manner_similarity": 1.0}
+    plain = {**_take(0.0, 2.0, 0.66, 1), "audio_flags": [], "manner_similarity": 0.2}
+    spoken = {**_take(0.03, 2.0, 0.65, 2), "audio_flags": [], "manner_similarity": 0.9}
+    garbled = {**_take(0.1, 6.0, 0.95, 3), "audio_flags": []}  # inside the floor but over MAX_CER
+    assert ru_samples.select_take([flagged, plain, spoken, garbled])["take"] == 2  # type: ignore[index]
+    assert ru_samples.select_take([flagged, garbled])["take"] == 0  # type: ignore[index]
+    # all over MAX_CER: the fewest errors, then a take without defects, then the most similar
+    worse = [{**_take(0.1, 5.0, 0.9, 0), "audio_flags": ["click"]}, {**_take(0.1, 5.0, 0.5, 1), "audio_flags": []},
+             _take(0.12, 5.0, 0.99, 2)]
+    assert ru_samples.select_take(worse)["take"] == 1  # type: ignore[index]
+
+
+def test_floor_failure_reason_names_the_best_rejected_take() -> None:
+    assert ru_samples.floor_failure_reason([]) == "no usable take"
+    reason = ru_samples.floor_failure_reason([_take(0.3, 4.1, 0.1), _take(0.02, 4.1, 0.28)])
+    assert reason == "no take met quality floor (best similarity=0.28, cer=0.02, speech_s=4.1: low_similarity)"
+    assert ru_samples.rejected_stats(None) == {}
+    assert ru_samples.rejected_stats(_take(0.02, 4.1, 0.28)) == {
+        "best_similarity": 0.28, "best_cer": 0.02, "best_speech_s": 4.1, "floor_failures": ["low_similarity"]}
+
+
+def test_a_stale_sample_under_the_floor_is_made_again_and_a_rejection_is_remembered(tmp_path: Path) -> None:
+    """A kept sample with similarity 0.298 is not reused; when no take passes the floor the old files go away,
+    the failure is remembered with its scores and a rerun does not run X-Voice again."""
+    from unittest import mock
+
+    import soundfile as sf
+
+    refs, season = _season(tmp_path)
+    ref = json.loads((refs / "references.json").read_text(encoding="utf-8"))[0]
+    clip = ru_samples.clip_id(refs / "Amy.wav", ref, "en", season)
+    (refs / "Amy.ru.wav").write_bytes(b"ru")
+    (refs / "Amy.ru.txt").write_text("старый текст\n", encoding="utf-8")
+    (refs / "ru_samples.json").write_text(json.dumps(
+        {"Amy": {"text": "x", "clip": clip, "similarity": 0.298, "cer": 0.02, "speech_s": 4.0}}), encoding="utf-8")
+    runs: list[int] = []
+
+    def worker(items: list[dict[str, Any]], tmp: Path) -> list[dict[str, Any]]:
+        runs.append(len(items))
+        for item in items:
+            sf.write(item["out_wav"], np.zeros(24000, dtype=np.float32), 24000)
+        return [{"out_wav": item["out_wav"]} for item in items]
+
+    def score(path: Path, text: str, recognizer: Any, embed: Any, reference_print: np.ndarray,
+              en_manner: dict[str, float] | None = None, **options: Any) -> dict[str, Any]:
+        return {"cer": 0.3, "speech_s": 5.0, "similarity": 0.25, "cut_s": 0.0, "audio_flags": [],
+                "audio": np.full(24000, 0.1, dtype=np.float32)}
+
+    embed = type("Embed", (), {"batch": staticmethod(lambda windows: np.ones((len(windows), 4)))})()
+    with mock.patch.object(ru_samples, "run_worker", side_effect=worker), \
+            mock.patch.object(ru_samples, "score_take", side_effect=score), \
+            mock.patch.object(ru_samples, "_read_mono", side_effect=lambda p, rate: np.full(rate, 0.1, np.float32)), \
+            mock.patch("voiceover.speech_check.Recognizer"), \
+            mock.patch("stt.refine_speakers.make_embedder", return_value=embed):
+        index = ru_samples.make_samples(refs, takes=2, season_dir=season)
+        assert runs == [2]  # the stale sample was not reused
+        entry = index["Amy"]
+        assert entry["failed"].startswith("no take met quality floor (best similarity=0.25, cer=0.30")
+        assert entry["floor_version"] == ru_samples.FLOOR_VERSION and entry["takes"] == 2
+        assert entry["best_similarity"] == 0.25 and entry["floor_failures"] == ["low_similarity", "high_cer"]
+        assert not (refs / "Amy.ru.wav").exists() and not (refs / "Amy.ru.txt").exists()
+        ru_samples.make_samples(refs, takes=2, season_dir=season)
+        assert runs == [2]  # remembered: not tried again
+        stored = json.loads((refs / "ru_samples.json").read_text(encoding="utf-8"))
+        stored["Amy"]["floor_version"] = ru_samples.FLOOR_VERSION - 1  # failed under another floor
+        (refs / "ru_samples.json").write_text(json.dumps(stored), encoding="utf-8")
+        ru_samples.make_samples(refs, takes=2, season_dir=season)
+        assert runs == [2, 2]
+
+
+def test_a_kept_sample_over_the_floor_or_without_scores_is_reused(tmp_path: Path) -> None:
+    from unittest import mock
+
+    refs, season = _season(tmp_path)
+    ref = json.loads((refs / "references.json").read_text(encoding="utf-8"))[0]
+    clip = ru_samples.clip_id(refs / "Amy.wav", ref, "en", season)
+    (refs / "Amy.ru.wav").write_bytes(b"ru")
+    with mock.patch.object(ru_samples, "run_worker", side_effect=AssertionError("must not run")):
+        for entry in ({"text": "x", "clip": clip, "similarity": 0.524, "cer": 0.013, "speech_s": 3.78},
+                      {"text": "x", "clip": clip}):
+            (refs / "ru_samples.json").write_text(json.dumps({"Amy": entry}), encoding="utf-8")
+            ru_samples.make_samples(refs, season_dir=season)
+
+
+def test_below_floor_and_failed_sample_files_are_unlinked_before_early_returns(tmp_path: Path) -> None:
+    """Regression (Sol Must-Fix #2 & Neon Must-Fix #3): invalid .ru.wav/.ru.txt are removed even when skipped early."""
+    from unittest import mock
+
+    refs, season = _season(tmp_path)
+    ref = json.loads((refs / "references.json").read_text(encoding="utf-8"))[0]
+    clip = ru_samples.clip_id(refs / "Amy.wav", ref, "en", season)
+    # Case 1: cached below-floor sample, but subs.ru.json is missing -> files must still be unlinked
+    (season / ref["episode"] / "subs.ru.json").unlink()
+    (refs / "Amy.ru.wav").write_bytes(b"bad")
+    (refs / "Amy.ru.txt").write_text("bad\n", encoding="utf-8")
+    (refs / "ru_samples.json").write_text(json.dumps(
+        {"Amy": {"text": "x", "clip": clip, "similarity": 0.25, "cer": 0.01, "speech_s": 4.0}}), encoding="utf-8")
+    with mock.patch.object(ru_samples, "run_worker", side_effect=AssertionError("must not run")):
+        ru_samples.make_samples(refs, season_dir=season)
+    assert not (refs / "Amy.ru.wav").exists() and not (refs / "Amy.ru.txt").exists()
+
+    # Case 2: cached failed entry with stray .ru.wav left on disk -> unlinked on skip
+    (refs / "Amy.ru.wav").write_bytes(b"stray")
+    (refs / "Amy.ru.txt").write_text("stray\n", encoding="utf-8")
+    (refs / "ru_samples.json").write_text(json.dumps(
+        {"Amy": {"failed": "below floor", "clip": clip, "floor_version": ru_samples.FLOOR_VERSION}}), encoding="utf-8")
+    with mock.patch.object(ru_samples, "run_worker", side_effect=AssertionError("must not run")):
+        ru_samples.make_samples(refs, season_dir=season)
+    assert not (refs / "Amy.ru.wav").exists() and not (refs / "Amy.ru.txt").exists()
+
+
+def test_best_rejected_nan_cer_and_string_metrics_handled_safely() -> None:
+    """Regression (Neon Should-Fix #4 & Minor): NaN cer loses to finite cer; numeric strings are rejected cleanly."""
+    nan_cer = {"take": 0, "similarity": 0.30, "cer": float("nan"), "speech_s": 5.0}
+    finite_cer = {"take": 1, "similarity": 0.30, "cer": 0.02, "speech_s": 5.0}
+    assert ru_samples.best_rejected([nan_cer, finite_cer])["take"] == 1  # type: ignore[index]
+    str_take = {"take": 0, "similarity": "0.8", "cer": "0.01", "speech_s": "5.0"}
+    assert ru_samples.take_floor_failures(str_take) == ["invalid_similarity", "invalid_cer", "invalid_speech_s"]
+    assert ru_samples.select_take([str_take]) is None
+    assert ru_samples.rejected_stats(_take(0.02, 4.1, 0.40), min_similarity=0.50)["floor_failures"] == [
+        "low_similarity"]

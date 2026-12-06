@@ -31,8 +31,16 @@ Files in ``<episode>/own_voice/``: ``<sid>.wav`` + ``<sid>.json`` (the prompt an
 A part of a mixed speaker (one voice of a cluster that holds several, ``stt.voice_split``) gets the same files under
 ``<sid>@<first start ms>`` (``build_subcluster_voices``): its spans are the real speaker's inside the part's cues.
 
+A whole speaker rejected on the raw audio only for too little agreeing speech (``only ... s`` / ``spans do not agree``,
+never ``mixed voices``) with at least ``RECOVERY_MIN_TOTAL_S`` of speech is tried once more on the episode's vocal stem
+(``stt.voice_profile.load_episode_vocals``: the cached separation or Demucs over his spans only), by the same
+``select_spans``; a prompt found that way has ``audio_source: "demucs_vocals"`` (``own_voice.demucs_recovery``, on by
+default). A Russian sample under the hard quality floor of ``stt.ru_samples`` (``own_voice.min_similarity``) is never
+kept: the failure is remembered in the ``sample`` block, so a rerun with the same prompt does not run X-Voice again.
+
     from stt.own_voice import build_voices
-    voices = build_voices(episode_dir, ["S09"], {"max_s": 10.0, "min_s": 1.5, "takes": 6})   # {sid: <ep>/own_voice/S09.ru.wav}
+    # returns {sid: <ep>/own_voice/S09.ru.wav}
+    voices = build_voices(episode_dir, ["S09"], {"max_s": 10.0, "min_s": 1.5, "takes": 6})
 """
 
 from __future__ import annotations
@@ -50,6 +58,7 @@ import numpy as np
 
 from stt.acoustic import cues_fingerprint
 from stt.ref_quality import acoustic_penalty, clean_cloning_centroid, measure_speech_manner, span_acoustic_penalty
+from stt.ru_samples import FLOOR_VERSION, MIN_SIMILARITY
 from utils.atomic_io import write_text_atomic
 
 log = logging.getLogger(__name__)
@@ -76,6 +85,10 @@ RADIO_DEGRADED = "band_limited_radio"  # ``degraded`` of a prompt cut from radio
 # tags trusted on a prompt after the vocal separation: the separator cuts the highs and lows of the background, so
 # ``band_limited_radio`` fires on clean separated voices (measured on Survivor) and is judged before the separation only
 PROMPT_TAGS = ("reverb_proxy", "scream_cry")
+# a speaker rejected for too little agreeing speech on the raw audio is tried again on the separated vocals (Demucs)
+# when he has at least this much speech: music or crowd under short lines hides the voice from the embedder
+RECOVERY_MIN_TOTAL_S = 3.0
+DEMUCS_SOURCE = "demucs_vocals"  # ``audio_source`` of a prompt whose spans were chosen on the separated vocals
 
 _WORD = re.compile(r"[^a-z']")
 Span = tuple[float, float]
@@ -513,7 +526,8 @@ def build_prompts(episode_dir: Path, speakers: list[str], config: dict[str, Any]
                   reasons: dict[str, str] | None = None, embedder: Any = None) -> dict[str, Path]:
     """``{speaker id: prompt WAV}`` for the speakers that have a clean prompt, in ``<episode>/own_voice/``.
 
-    ``config`` is ``voiceover.engines.f5.own_voice`` (``min_s``, ``max_s``). A speaker without a prompt gets its reason
+    ``config`` is ``voiceover.engines.f5.own_voice`` (``min_s``, ``max_s``, ``demucs_recovery``: a speaker rejected
+    for too little agreeing speech is tried again on the separated vocals). A speaker without a prompt gets its reason
     in ``reasons`` (when given) and is left out. ``<speaker>.json`` beside a prompt keeps what it was cut from; the
     same ranges later reuse the WAV. Models are loaded once, only when something has to be embedded or cut (an
     ``embedder`` given by the caller is used instead of loading one).
@@ -548,16 +562,75 @@ def build_subcluster_prompts(episode_dir: Path, targets: Sequence[tuple[str, Seq
     return _build_prompt_set(episode_dir, items, config, device, reasons, embedder, audio=audio)
 
 
+def _recoverable_rejection(reason: str | None) -> bool:
+    """Whether a speaker rejected on the raw audio for ``reason`` may be found on the separated vocals: too
+    little agreeing speech (``"only ... s ..."``, ``"spans do not agree with each other"``), never mixed voices or
+    no speech."""
+    if not reason:
+        return False
+    return reason.startswith("only ") or reason == "spans do not agree with each other"
+
+
+def _load_vocals(episode_dir: Path, spans: list[Span], device: str) -> tuple[np.ndarray | None, str]:
+    """The episode's vocal stem (16 kHz, aligned with ``audio.wav``) over ``spans`` (``stt.voice_profile
+    .load_episode_vocals``: the cached separation, else Demucs over the spans only) and the effective device used
+    (``"cpu"`` after a GPU out of memory error, so cutting does not immediately retry CUDA). ``(None, device)`` with a
+    warning when the separation fails."""
+    from stt import voice_profile
+
+    used_device = device
+    try:
+        try:
+            vocals, rate = voice_profile.load_episode_vocals(episode_dir, spans_s=spans, device=device)
+        except Exception as error:  # noqa: BLE001 - only an out of memory error is tried again (below)
+            if not voice_profile.is_cuda_oom(error) or str(device).lower().startswith("cpu"):
+                raise
+            log.warning("own-voice: Demucs ran out of GPU memory, tried again on the CPU")
+            voice_profile.release_separator()
+            used_device = "cpu"
+            vocals, rate = voice_profile.load_episode_vocals(episode_dir, spans_s=spans, device="cpu")
+    except Exception as error:  # noqa: BLE001 - a failed recovery keeps the speaker on the generic voice, as before
+        log.warning("own-voice: no separated vocals of %s (%s): the speaker stays without a prompt",
+                    episode_dir.name, error)
+        return None, used_device
+    if int(rate) != RATE:
+        log.warning("own-voice: separated vocals at %s Hz, expected %d: not used", rate, RATE)
+        return None, used_device
+    return np.asarray(vocals, dtype=np.float32), used_device
+
+
+def _release_vocals() -> None:
+    from stt import voice_profile
+
+    voice_profile.release_separator()
+    voice_profile.free_gpu_memory()
+
+
 def _build_prompt_set(episode_dir: Path, targets: list[PromptTarget], config: dict[str, Any], device: str,
                       reasons: dict[str, str] | None, embedder: Any, *,
                       audio: np.ndarray | None = None) -> dict[str, Path]:
-    """The prompts of ``targets`` (``build_prompts`` / ``build_subcluster_prompts``), keyed by ``PromptTarget.key``."""
+    """The prompts of ``targets`` (``build_prompts`` / ``build_subcluster_prompts``), keyed by ``PromptTarget.key``.
+    The separator of a Demucs recovery (``_load_vocals``) is released before prompt cutting and X-Voice / ESpeech."""
+    used_demucs: list[bool] = [False]
+    try:
+        return _build_prompt_set_inner(episode_dir, targets, config, device, reasons, embedder, audio=audio,
+                                       used_demucs=used_demucs)
+    finally:
+        if used_demucs[0]:
+            _release_vocals()
+
+
+def _build_prompt_set_inner(episode_dir: Path, targets: list[PromptTarget], config: dict[str, Any], device: str,
+                            reasons: dict[str, str] | None, embedder: Any, *, audio: np.ndarray | None,
+                            used_demucs: list[bool]) -> dict[str, Path]:
+    """``_build_prompt_set`` itself; ``used_demucs[0]`` is set once the vocal separation was asked for."""
     import soundfile as sf
 
     from stt.manual_clip import ClipModels, make_manual_clip
     from stt.refine_speakers import make_embedder
 
     min_s, max_s = float(config.get("min_s", 1.5)), float(config.get("max_s", 10.0))
+    demucs_recovery = bool(config.get("demucs_recovery", True))
     words = json.loads((episode_dir / "words.json").read_text(encoding="utf-8"))
     cues = json.loads((episode_dir / "subs.en.json").read_text(encoding="utf-8"))
     media, offset = _media_offset(episode_dir)
@@ -568,6 +641,15 @@ def _build_prompt_set(episode_dir: Path, targets: list[PromptTarget], config: di
     prompts: dict[str, Path] = {}
     why = reasons if reasons is not None else {}
     report: dict[str, dict[str, Any]] = {}  # own_voice/report.json: what happened to every speaker (stt.review)
+
+    def choose(found: list[Span], vecs: np.ndarray, found_marks: list[dict[str, Any]]) -> Selection:
+        return select_spans(found, vecs, min_s=min_s, max_s=max_s,
+                            penalties=[float(m.get("total") or 0.0) for m in found_marks] if found_marks else None,
+                            hard_radio=[bool(m.get("hard_radio")) for m in found_marks] if found_marks else None)
+
+    # Pass 1: embed spans on raw audio and select; gather all Demucs-recoverable speakers before loading ClipModels.
+    prepared: list[dict[str, Any]] = []
+    recoverable: list[dict[str, Any]] = []
     for target in targets:
         key, speaker = target.key, target.speaker
         spans = collect_spans(words, cues, speaker)
@@ -584,9 +666,60 @@ def _build_prompt_set(episode_dir: Path, targets: list[PromptTarget], config: di
         if spans and audio is not None:  # only the spans inside audio.wav (a partial run decodes a part of the media)
             spans, vectors = embed_spans(audio, spans, embedder, offset=offset)
         marks = span_penalties(acoustic_data, cues, spans, speaker)
-        selection = select_spans(spans, vectors, min_s=min_s, max_s=max_s,
-                                 penalties=[float(m.get("total") or 0.0) for m in marks] if marks else None,
-                                 hard_radio=[bool(m.get("hard_radio")) for m in marks] if marks else None)
+        selection = choose(spans, vectors, marks)
+        raw_total_s = float(sum(b - a for a, b in spans))
+        item: dict[str, Any] = {
+            "target": target, "spans": spans, "vectors": vectors, "marks": marks, "selection": selection,
+            "audio_source": None, "raw_reason": None, "raw_total_s": raw_total_s,
+        }
+        prepared.append(item)
+        if (demucs_recovery and target.sub_ranges is None and spans and embedder is not None
+                and raw_total_s >= RECOVERY_MIN_TOTAL_S and _recoverable_rejection(selection.reason)):
+            recoverable.append(item)
+
+    # Batched Demucs recovery (once over the union of recoverable spans, released before ClipModels).
+    cut_device = device
+    if recoverable:
+        union_spans = sorted({s for item in recoverable for s in item["spans"]})
+        used_demucs[0] = True
+        vocals, cut_device = _load_vocals(episode_dir, union_spans, device)
+        if vocals is not None:
+            for item in recoverable:
+                speaker = item["target"].speaker
+                key = item["target"].key
+                orig_reason = item["selection"].reason
+                vocal_spans, vocal_vectors = embed_spans(vocals, item["spans"], embedder, offset=offset)
+                vocal_marks = span_penalties(acoustic_data, cues, vocal_spans, speaker)
+                recovered = choose(vocal_spans, vocal_vectors, vocal_marks)
+                if recovered.reason is None:
+                    item["spans"] = vocal_spans
+                    item["vectors"] = vocal_vectors
+                    item["marks"] = vocal_marks
+                    item["selection"] = recovered
+                    item["audio_source"] = DEMUCS_SOURCE
+                    item["raw_reason"] = orig_reason
+                else:
+                    log.info("own-voice prompt %s: not recovered via Demucs vocals either (%s)", key, recovered.reason)
+                    # Propagate newly revealed mixed-voice diagnosis so voice_split and stt.review see it
+                    if recovered.reason and "mixed voices" in recovered.reason and (
+                            not orig_reason or "mixed voices" not in orig_reason):
+                        item["spans"] = vocal_spans
+                        item["vectors"] = vocal_vectors
+                        item["marks"] = vocal_marks
+                        item["selection"] = recovered
+                        item["raw_reason"] = orig_reason
+        _release_vocals()
+        used_demucs[0] = False
+
+    # Pass 2: cut prompts (ClipModels loads after Demucs is already off the GPU) and write metadata/report.
+    for item in prepared:
+        target = item["target"]
+        key, speaker = target.key, target.speaker
+        spans = item["spans"]
+        marks = item["marks"]
+        selection = item["selection"]
+        audio_source = item["audio_source"]
+        raw_reason = item["raw_reason"]
         wav, meta = out_dir / f"{key}.wav", out_dir / f"{key}.json"
         total_speech_s = round(float(sum(b - a for a, b in spans)), 2)
         dropped_voice_s = round(float(sum(b - a for a, b in selection.dropped_voice)), 2)
@@ -594,6 +727,10 @@ def _build_prompt_set(episode_dir: Path, targets: list[PromptTarget], config: di
         status: dict[str, Any] = {"status": "skipped", "reason": selection.reason, "dropped_voice_s": dropped_voice_s,
                                   "total_speech_s": total_speech_s, "degraded": selection.degraded,
                                   "acoustic_flags": list(selection.acoustic_flags), "person": person}
+        if audio_source:
+            status["audio_source"] = audio_source
+        if raw_reason:
+            status["raw_reason"] = raw_reason
         if target.sub_ranges is None:
             report[speaker] = status
         if selection.reason:
@@ -618,11 +755,15 @@ def _build_prompt_set(episode_dir: Path, targets: list[PromptTarget], config: di
                                 "dropped_voice_s": dropped_voice_s, "total_speech_s": total_speech_s}
         if target.sub_ranges is not None:
             info.update(subcluster=key, sub_ranges=[list(r) for r in target.sub_ranges])
+        if audio_source:
+            info["audio_source"] = audio_source
+        if raw_reason:
+            info["raw_reason"] = raw_reason
         fresh = not _reusable(meta, wav, media_ranges, person)
         if fresh:
-            models = models or ClipModels(device)
+            models = models or ClipModels(cut_device)
             try:
-                clip = make_manual_clip(media, media_ranges, wav, device=device, text="", models=models)
+                clip = make_manual_clip(media, media_ranges, wav, device=cut_device, text="", models=models)
             except (ValueError, FileNotFoundError) as error:
                 why[key] = status["reason"] = f"the cut failed: {error}"
                 continue
@@ -648,11 +789,20 @@ def _build_prompt_set(episode_dir: Path, targets: list[PromptTarget], config: di
                 info["acoustic_flags"] = [str(f) for f in cached["acoustic_flags"]]
             if "degraded" in cached:
                 info["degraded"] = cached["degraded"]
+            if audio_source and cached.get("audio_source") != audio_source:
+                cached["audio_source"] = audio_source
+                if raw_reason:
+                    cached["raw_reason"] = raw_reason
+                write_text_atomic(meta, json.dumps(cached, ensure_ascii=False, indent=1) + "\n")
+                info["audio_source"] = audio_source
+            elif audio_source:
+                info["audio_source"] = str(cached.get("audio_source") or audio_source)
         prompts[key] = wav
         status.update(status="built", reason=None, degraded=info.get("degraded"),
                       acoustic_flags=list(info.get("acoustic_flags") or []))
-        log.info("own-voice prompt %s%s: %.1f s from %d of %d spans (%d dropped as another voice, %d left out as "
-                 "radio), cosines %.2f-%.2f", key, "" if fresh else " (reused)", info["seconds"],
+        via = f" via {info['audio_source']}" if audio_source else ""
+        log.info("own-voice prompt %s%s%s: %.1f s from %d of %d spans (%d dropped as another voice, %d left out as "
+                 "radio), cosines %.2f-%.2f", key, "" if fresh else " (reused)", via, info["seconds"],
                  len(selection.kept), len(spans), len(selection.dropped_voice), len(selection.dropped_radio),
                  min(c for _, c in selection.kept), max(c for _, c in selection.kept))
     if report:
@@ -691,7 +841,7 @@ def _sha256(path: Path) -> str:
 def russian_sample(episode_dir: Path, speaker: str, prompt_wav: Path, *, takes: int, recognizer: Any, embedder: Any,
                    run_worker: Callable[[list[dict[str, Any]], Path], list[dict[str, Any]]] | None = None,
                    reasons: dict[str, str] | None = None, source_lang: str = "en",
-                   key: str | None = None) -> Path | None:
+                   key: str | None = None, min_similarity: float | None = MIN_SIMILARITY) -> Path | None:
     """The Russian sample of a speaker's prompt: ``<prompt>.ru.wav`` (+ ``.ru.txt``), None when it cannot be made.
 
     The text is the Russian translation (``subs.ru.json``) of the lines the prompt was cut from. X-Voice makes
@@ -705,7 +855,13 @@ def russian_sample(episode_dir: Path, speaker: str, prompt_wav: Path, *, takes: 
     (``ru_samples.degraded_reasons``) is still kept, marked ``degraded``. The prompt's ``ranges`` and the rows of
     ``subs.ru.json`` are both media times, so they are compared as they are. ``key``: the name of the prompt in
     ``reasons`` and the log when it is not the whole speaker's (a ``subcluster_id``); the text still comes from the
-    real ``speaker``'s lines inside the prompt's ranges."""
+    real ``speaker``'s lines inside the prompt's ranges.
+
+    Takes under the hard quality floor (``ru_samples.take_floor_failures`` with ``min_similarity``; None leaves the
+    similarity unchecked) are never kept. Without a take over it the old sample and its text are removed and the failure
+    goes to the ``sample`` block (``failed``, the best rejected take's scores, ``floor_version``, ``min_similarity``):
+    the same prompt, text, person, language and floor later fail at once, without running X-Voice. A cached sample
+    whose scores are under the floor is made again."""
     import librosa
     import soundfile as sf
 
@@ -732,11 +888,24 @@ def russian_sample(episode_dir: Path, speaker: str, prompt_wav: Path, *, takes: 
     sample, text_path = prompt_wav.with_suffix(".ru.wav"), prompt_wav.with_suffix(".ru.txt")
     prompt_hash = _sha256(prompt_wav)
     old = meta.get("sample") or {}
-    if (sample.is_file() and text_path.is_file() and old.get("prompt_sha256") == prompt_hash
-            and old.get("text") == text and same_person(old.get("person"), person)
-            and str(old.get("source_lang") or "en") == source_lang):
-        log.info("own-voice sample %s: reused", name)
-        return sample
+    same_input = (old.get("prompt_sha256") == prompt_hash and old.get("text") == text
+                  and same_person(old.get("person"), person) and str(old.get("source_lang") or "en") == source_lang)
+    if same_input and not old.get("failed") and sample.is_file() and text_path.is_file():
+        floor = ru_samples.take_floor_failures(old, min_similarity=min_similarity, require_metrics=False)
+        if not floor:
+            log.info("own-voice sample %s: reused", name)
+            return sample
+        sample.unlink(missing_ok=True)
+        text_path.unlink(missing_ok=True)
+        log.warning("own-voice sample %s: the cached sample is under the quality floor (%s), removed and made again",
+                    name, ", ".join(floor))
+    if (same_input and old.get("failed") and old.get("floor_version") == ru_samples.FLOOR_VERSION
+            and old.get("min_similarity") == min_similarity):
+        sample.unlink(missing_ok=True)
+        text_path.unlink(missing_ok=True)
+        log.info("own-voice sample %s: failed before (%s), X-Voice not run again", name, old["failed"])
+        fail(str(old["failed"]))
+        return None
     lang: dict[str, Any] = {} if source_lang == "en" else {"source_lang": source_lang}
     with tempfile.TemporaryDirectory(dir=prompt_wav.parent) as tmp_name:
         tmp = Path(tmp_name)
@@ -762,10 +931,25 @@ def russian_sample(episode_dir: Path, speaker: str, prompt_wav: Path, *, takes: 
                 scored.append({"take": seed, **one})
     log.debug("own-voice sample %s takes: %s", name,
               [(t["take"], t["cer"], t["similarity"], t["speech_s"]) for t in scored])
-    best = ru_samples.select_take(scored)
-    if best is None:
+    best = ru_samples.select_take(scored, min_similarity=min_similarity)
+    if best is None:  # no take, or none over the quality floor
         sample.unlink(missing_ok=True)  # a sample of another prompt would clone the wrong voice
-        fail("no usable X-Voice take")
+        text_path.unlink(missing_ok=True)
+        reason = ("no usable X-Voice take" if not scored
+                  else ru_samples.floor_failure_reason(scored, min_similarity=min_similarity))
+        if scored:
+            # Cache deterministic floor rejections only; transient worker/OOM errors (scored == []) must retry on rerun
+            rejected = ru_samples.best_rejected(scored)
+            stats = ru_samples.rejected_stats(rejected, min_similarity=min_similarity)
+            meta["sample"] = {"failed": reason, "takes": len(scored), "prompt_sha256": prompt_hash, "person": person,
+                              "source_lang": source_lang, "text": text, "floor_version": FLOOR_VERSION,
+                              "min_similarity": min_similarity, **stats}
+            write_text_atomic(meta_path, json.dumps(meta, ensure_ascii=False, indent=1) + "\n")
+        elif "sample" in meta:  # drop stale/below-floor cached sample metadata so next run retries cleanly
+            meta.pop("sample", None)
+            write_text_atomic(meta_path, json.dumps(meta, ensure_ascii=False, indent=1) + "\n")
+        log.warning("own-voice sample %s: %s", name, reason)
+        fail(reason)
         return None
     sf.write(str(sample), ru_samples.finish(best.pop("audio")), ru_samples.RATE, subtype="PCM_16")
     write_text_atomic(text_path, text + "\n")
@@ -774,7 +958,7 @@ def russian_sample(episode_dir: Path, speaker: str, prompt_wav: Path, *, takes: 
                       "person": person, "source_lang": source_lang,
                       **({"manner_similarity": best["manner_similarity"]}
                          if best.get("manner_similarity") is not None else {})}
-    if weak := ru_samples.degraded_reasons(best):
+    if weak := ru_samples.degraded_reasons(best, min_similarity=min_similarity):
         meta["sample"].update(degraded=True, degraded_reasons=weak)
         log.warning("own-voice sample %s: degraded take kept (%s)", name, ", ".join(weak))
     write_text_atomic(meta_path, json.dumps(meta, ensure_ascii=False, indent=1) + "\n")
@@ -783,27 +967,39 @@ def russian_sample(episode_dir: Path, speaker: str, prompt_wav: Path, *, takes: 
     return sample
 
 
+def config_min_similarity(config: dict[str, Any], given: float | None = None) -> float:
+    """The similarity floor of the Russian samples: ``given``, else ``own_voice.min_similarity`` of ``config``, else
+    ``stt.ru_samples.MIN_SIMILARITY``."""
+    if given is not None:
+        return float(given)
+    value = config.get("min_similarity")
+    return float(value) if value is not None else MIN_SIMILARITY
+
+
 def build_voices(episode_dir: Path, speakers: list[str], config: dict[str, Any], device: str = "cuda",
                  reasons: dict[str, str] | None = None, source_lang: str = "en",
-                 embedder: Any = None) -> dict[str, Path]:
+                 embedder: Any = None, min_similarity: float | None = None) -> dict[str, Path]:
     """``{speaker id: Russian sample WAV}`` for the speakers that got a clean prompt and a usable sample.
 
     ``config`` is ``voiceover.engines.f5.own_voice`` (``min_s``, ``max_s``, ``takes``). The speech recognizer and the
     voice embedder are loaded once, and only when a prompt is there (an ``embedder`` given by the caller is used
     instead). Speakers left out get their reason in ``reasons``. ``source_lang`` is the language of the original
-    speech (``show.source_lang``)."""
+    speech (``show.source_lang``). ``min_similarity``: the samples' similarity floor (default
+    ``config["min_similarity"]``, else ``stt.ru_samples.MIN_SIMILARITY``; ``config_min_similarity``)."""
     from stt.refine_speakers import make_embedder
     from voiceover.speech_check import Recognizer
 
     why = reasons if reasons is not None else {}
     embedder = embedder or make_embedder("resnet293-ft", device)
     prompts = build_prompts(episode_dir, speakers, config, device, why, embedder)
+    floor = config_min_similarity(config, min_similarity)
     recognizer: Any = None
     voices: dict[str, Path] = {}
     for speaker, prompt in prompts.items():
         recognizer = recognizer or Recognizer(device)
         sample = russian_sample(episode_dir, speaker, prompt, takes=int(config.get("takes", 6)),
-                                recognizer=recognizer, embedder=embedder, reasons=why, source_lang=source_lang)
+                                recognizer=recognizer, embedder=embedder, reasons=why, source_lang=source_lang,
+                                min_similarity=floor)
         if sample is not None:
             voices[speaker] = sample
     return voices
@@ -811,12 +1007,14 @@ def build_voices(episode_dir: Path, speakers: list[str], config: dict[str, Any],
 
 def build_subcluster_voices(episode_dir: Path, targets: Sequence[tuple[str, Sequence[Span]]], config: dict[str, Any],
                             device: str = "cuda", reasons: dict[str, str] | None = None, source_lang: str = "en",
-                            embedder: Any = None, audio: np.ndarray | None = None) -> dict[str, Path]:
+                            embedder: Any = None, audio: np.ndarray | None = None,
+                            min_similarity: float | None = None) -> dict[str, Path]:
     """``{subcluster id: Russian sample WAV}`` for parts of mixed speakers (``(real speaker id, cue ranges in media
     seconds)``, ``stt.voice_split``): the prompt of each part is cut like a speaker's (``build_subcluster_prompts``),
     then its Russian sample is made from the real speaker's lines inside the prompt's ranges (``russian_sample``).
     Files: ``own_voice/<sid>@<first start ms>.wav / .json / .ru.wav / .ru.txt``; a rerun with the same ranges reuses
-    them. Parts left out get their reason in ``reasons`` under their subcluster id. Models load once, when needed."""
+    them. Parts left out get their reason in ``reasons`` under their subcluster id. Models load once, when needed.
+    ``min_similarity`` as in ``build_voices``."""
     from voiceover.speech_check import Recognizer
 
     why = reasons if reasons is not None else {}
@@ -826,13 +1024,14 @@ def build_subcluster_voices(episode_dir: Path, targets: Sequence[tuple[str, Sequ
         embedder = make_embedder("resnet293-ft", device)
     prompts = build_subcluster_prompts(episode_dir, targets, config, device, why, embedder, audio=audio)
     speaker_of = {subcluster_id(speaker, ranges): speaker for speaker, ranges in targets if ranges}
+    floor = config_min_similarity(config, min_similarity)
     recognizer: Any = None
     voices: dict[str, Path] = {}
     for key, prompt in prompts.items():
         recognizer = recognizer or Recognizer(device)
         sample = russian_sample(episode_dir, speaker_of[key], prompt, takes=int(config.get("takes", 6)),
                                 recognizer=recognizer, embedder=embedder, reasons=why, source_lang=source_lang,
-                                key=key)
+                                key=key, min_similarity=floor)
         if sample is not None:
             voices[key] = sample
     return voices

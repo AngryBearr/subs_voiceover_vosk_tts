@@ -39,7 +39,10 @@ clip, why candidates fell out (``missing.json``).
 Reference pool (``ref_pool``): a named (or identified) speaker with ``MIN_REF_SPEECH_S`` .. ``MIN_SPEECH_S`` of speech
 gets no print (prints name and identify people, short clusters are unreliable for that) but a pool entry of the same
 shape. Pool entries only serve cloning references: a person with ``MIN_POOL_TOTAL_S`` of pooled speech over the season
-gets a clip (``reference_people``), stitched across episodes when no single episode has enough.
+gets a clip (``reference_people``), stitched across episodes when no single episode has enough. Unnamed voices get
+there too: ``resolve_identities`` gives a short unnamed cluster an identity ("V07") and takes the identity of another
+episode's pool entry when the voices match at ``POOL_IDENTITY_STRONG`` (stricter than ``STRONG``: short clusters are
+noisier), so a recurring unnamed voice adds up over the season under one person id.
 
 Clean cloning voice: clips are scored against one robust centroid of the person's prints and pool entries
 (``stt.ref_quality.clean_cloning_centroid``: medoid, outliers dropped, no episode above a share of the weight), not
@@ -87,6 +90,7 @@ MARGIN = 0.1  # ... when the next other name is at least this much lower
 MIN_SPEECH_S = 20.0  # clusters with less speech give unreliable prints
 MIN_REF_SPEECH_S = 5.0  # ... but from this much on they still go into the reference pool (``ref_pool``) ...
 MIN_POOL_TOTAL_S = 10.0  # ... and a person whose pool entries add up to this gets a cloning clip (no print needed)
+POOL_IDENTITY_STRONG = 0.78  # an identity match that involves a short cluster or a pool entry needs this much (> STRONG)
 MIN_CONFIDENCE = 0.6  # LLM naming confidence needed to add a print
 TRUSTED_SOURCES = {"subtitles", "voice_bank", "manual", "voice_bank_recheck", "cast_host"}  # names that need no LLM confidence
 MIN_PIECE_S = 1.5  # shortest stretch of a person's cue that goes into a print computed from the audio
@@ -650,9 +654,10 @@ class VoiceBank:
     def ref_pool(self) -> list[dict[str, Any]]:
         """Entries of speakers with ``MIN_REF_SPEECH_S`` .. ``MIN_SPEECH_S`` of speech (same fields as a print).
 
-        They never name, identify or recheck anybody (``match``, ``match_identities``, ``recheck`` read ``prints``
-        only); ``export_references`` pools them per person, so somebody heard briefly in several episodes still gets a
-        cloning clip (``reference_people``)."""
+        They never name or recheck anybody (``match``, ``recheck`` and ``match_identities`` by default read ``prints``
+        only; ``resolve_identities`` asks ``match_identities(include_pool=True)`` to carry an unnamed voice's identity
+        over episodes); ``export_references`` pools them per person, so somebody heard briefly in several episodes
+        still gets a cloning clip (``reference_people``)."""
         return self.data.setdefault("ref_pool", [])
 
     def match(self, embedding: list[float], episode: str, embedding_model: str | None = None) -> list[dict[str, Any]]:
@@ -676,20 +681,32 @@ class VoiceBank:
                 entry.update(score=score, episode=p["episode"], speaker=p["speaker"])
         return sorted(best, key=lambda m: -m["score"])
 
-    def match_identities(self, embedding: list[float], episode: str,
-                         embedding_model: str | None = None) -> list[dict[str, Any]]:
+    def match_identities(self, embedding: list[float], episode: str, embedding_model: str | None = None, *,
+                         include_pool: bool = False, gender: str | None = None,
+                         strict_gender: bool = False) -> list[dict[str, Any]]:
         """Identities of other episodes' prints, best similarity first (one entry per identity); only prints of the
-        probe's model, like ``match``."""
+        probe's model, like ``match``.
+
+        ``include_pool`` adds the unnamed ``ref_pool`` entries (short clusters, for ``resolve_identities`` only); a
+        pool entry of the opposite known ``gender`` is skipped (and with ``strict_gender`` prints of the opposite
+        gender are skipped too, e.g. for short probes). ``pool`` of a match is True when the winning score came from a
+        ``ref_pool`` entry rather than a print."""
         probe = _unit(embedding)
+        model = embedding_model or embedding_model_name()
+        known = gender if gender in ("male", "female") else None
         best: dict[str, dict[str, Any]] = {}
-        for p in _same_space(self.prints, embedding_model or embedding_model_name()):
-            if p["episode"] == episode or p.get("name") or not is_identity(p.get("identity")):
-                continue
-            score = round(float(probe @ _unit(p["embedding"])), 3)
-            entry = best.get(p["identity"])
-            if entry is None or score > entry["score"]:
-                best[p["identity"]] = {"identity": p["identity"], "score": score, "episode": p["episode"],
-                                       "speaker": p["speaker"], "gender": p.get("gender")}
+        kinds = ((False, self.prints), (True, self.ref_pool)) if include_pool else ((False, self.prints),)
+        for pool, items in kinds:
+            for p in _same_space(items, model):
+                if p["episode"] == episode or p.get("name") or not is_identity(p.get("identity")):
+                    continue
+                if (pool or strict_gender) and known and p.get("gender") in ("male", "female") and p["gender"] != known:
+                    continue
+                score = round(float(probe @ _unit(p["embedding"])), 3)
+                entry = best.get(p["identity"])
+                if entry is None or score > entry["score"]:
+                    best[p["identity"]] = {"identity": p["identity"], "score": score, "episode": p["episode"],
+                                           "speaker": p["speaker"], "gender": p.get("gender"), "pool": pool}
         return sorted(best.values(), key=lambda m: -m["score"])
 
     def new_identity(self) -> str:
@@ -874,44 +891,98 @@ def resolve(speakers: list[dict[str, Any]], merge: bool = True) -> list[str]:
 
 
 def resolve_identities(speakers: list[dict[str, Any]], bank: VoiceBank, episode: str,
-                       records: list[dict[str, Any]]) -> list[str]:
-    """Give every unnamed, well-heard, single-voice cluster a season identity ("V03"); returns notes for the log.
+                       records: list[dict[str, Any]], *, pool_short: bool = True) -> list[str]:
+    """Give every unnamed, single-voice cluster with enough speech a season identity ("V03"); returns log notes.
 
-    The identity of the closest print of another episode is taken when the match is strong and clear (like a name in
-    ``resolve``); else the cluster gets the identity this episode's earlier run issued for the same voice, else a new
-    one. Two clusters of one episode never share an identity. Earlier ``identity`` fields are dropped first, on every
-    card, so a rerun starts clean.
+    Well-heard clusters (``MIN_SPEECH_S``) go first, longest first, so the main voices keep their numbering; then,
+    with ``pool_short`` and ``merge_identities``, the short ones (``MIN_REF_SPEECH_S`` .. ``MIN_SPEECH_S``), whose
+    entries land in the ``ref_pool`` and add up over episodes into a cloning clip. With ``merge_identities`` off
+    (anime) a short cluster gets no identity: nothing would ever join it to another episode.
+
+    The identity of the closest entry of another episode is taken when the match is strong and clear (like a name in
+    ``resolve``); a short cluster, or a match known only from pool entries, needs ``POOL_IDENTITY_STRONG``, and a pool
+    entry of the opposite gender never matches. Else the cluster gets the identity this episode's earlier run issued
+    for the same voice, else a new one. Two clusters of one episode never share an identity. Earlier ``identity``
+    fields are dropped first, on every card, so a rerun starts clean.
     """
     from stt.speakers import _is_mixed
 
     for s in speakers:
         s.pop("identity", None)
         s.pop("identity_evidence", None)
-    eligible = [s for s in speakers
-                if s.get("cues") and not s.get("name") and s.get("embedding") and not _is_mixed(s)
-                and not (s.get("same_as") and s["same_as"] != s["id"])
-                and print_speech_s(s, records) >= MIN_SPEECH_S]
-    earlier = _same_space([p for p in bank.prints if p["episode"] == episode and not p.get("name")
-                           and is_identity(p.get("identity"))], embedding_model_name())
+        s.pop("identity_pool", None)
+
+    def speech(card: dict[str, Any]) -> float:
+        return print_speech_s(card, records)
+
+    def _clear_match(matches: list[dict[str, Any]], need: float) -> dict[str, Any] | None:
+        if not matches:
+            return None
+        top = matches[0]
+        if top["score"] >= need and (len(matches) < 2 or top["score"] - matches[1]["score"] >= MARGIN):
+            return top
+        return None
+
+    candidates = [s for s in speakers
+                  if s.get("cues") and not s.get("name") and s.get("embedding") and not _is_mixed(s)
+                  and not (s.get("same_as") and s["same_as"] != s["id"])]
+    with_pool = pool_short and bank.merge_identities
+    eligible = sorted((s for s in candidates if speech(s) >= MIN_SPEECH_S), key=lambda c: -speech(c))
+    if with_pool:
+        eligible += sorted((s for s in candidates if MIN_REF_SPEECH_S <= speech(s) < MIN_SPEECH_S),
+                           key=lambda c: -speech(c))
+    model = embedding_model_name()
+    # this episode's earlier run, prints and pool entries (a cluster may cross MIN_SPEECH_S between runs)
+    earlier = [(pool, p) for pool, items in ((False, bank.prints), (True, bank.ref_pool))
+               for p in _same_space([p for p in items if p["episode"] == episode and not p.get("name")
+                                     and is_identity(p.get("identity"))], model)]
     taken: set[str] = set()
     notes = []
-    for s in sorted(eligible, key=lambda c: -print_speech_s(c, records)):
-        matches = [m for m in bank.match_identities(s["embedding"], episode) if m["identity"] not in taken] \
-            if bank.merge_identities else []  # merge off: a voice is never another episode's identity by sound
-        if matches and matches[0]["score"] >= STRONG and (len(matches) < 2 or matches[0]["score"] - matches[1]["score"] >= MARGIN):
-            top = matches[0]
-            identity = top["identity"]
-            evidence = f"voice bank: {top['score']:.2f} with {top['speaker']} of {short(top['episode'])}"
+    for s in eligible:
+        short_cluster = speech(s) < MIN_SPEECH_S
+        gender = s.get("gender")
+        known_gender = gender if gender in ("male", "female") else None
+        matched: dict[str, Any] | None = None
+        if bank.merge_identities:  # merge off: a voice is never another episode's identity by sound
+            if not short_cluster:
+                # prints first: a short ref_pool entry never breaks MARGIN for an established print identity
+                print_matches = [m for m in bank.match_identities(s["embedding"], episode, include_pool=False)
+                                 if m["identity"] not in taken]
+                matched = _clear_match(print_matches, STRONG)
+                if matched is None and pool_short:
+                    pool_matches = [m for m in bank.match_identities(s["embedding"], episode, include_pool=True,
+                                                                     gender=gender, strict_gender=True)
+                                    if m["identity"] not in taken]
+                    matched = _clear_match(pool_matches, POOL_IDENTITY_STRONG)
+            else:
+                pool_matches = [m for m in bank.match_identities(s["embedding"], episode, include_pool=True,
+                                                                 gender=gender, strict_gender=True)
+                                if m["identity"] not in taken]
+                matched = _clear_match(pool_matches, POOL_IDENTITY_STRONG)
+        if matched is not None:
+            identity = matched["identity"]
+            evidence = f"voice bank: {matched['score']:.2f} with {matched['speaker']} of {short(matched['episode'])}"
         else:
             probe = _unit(s["embedding"])
-            own = [p for p in earlier if p["identity"] not in taken and float(probe @ _unit(p["embedding"])) >= STRONG]
+            own: list[tuple[float, str]] = []
+            for pool, p in earlier:
+                if p["identity"] in taken:
+                    continue
+                if (short_cluster or pool) and known_gender and p.get("gender") in ("male", "female") \
+                        and p["gender"] != known_gender:
+                    continue
+                score = float(probe @ _unit(p["embedding"]))
+                if score >= (POOL_IDENTITY_STRONG if short_cluster or pool else STRONG):
+                    own.append((score, p["identity"]))
             if own:  # the same voice as in the last run of this episode: keep its id
-                identity = max(own, key=lambda p: float(probe @ _unit(p["embedding"])))["identity"]
+                identity = max(own, key=lambda x: x[0])[1]
             else:
                 identity = bank.new_identity()
             evidence = "a new voice of the season"
         taken.add(identity)
         s.update(identity=identity, identity_evidence=evidence)
+        if short_cluster:
+            s["identity_pool"] = True  # pool-only card: kept out of SeasonVoices / core_people
         notes.append(f"{s['id']} is the voice {identity} ({evidence})")
     return notes
 

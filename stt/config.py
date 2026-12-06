@@ -58,9 +58,10 @@ F5_FALLBACKS = ("vosk", "teratts", "donor")  # voiceover.engines.f5.fallback: th
 
 def validate_config(config: dict[str, Any]) -> None:
     """Check the settings whose wrong value would silently change who speaks (``ValueError``): the ESpeech fallback
-    (``voiceover.engines.f5.fallback``), ``voiceover.engines.f5.own_voice.split_mixed``,
-    ``voiceover.engines.f5.resolve_gender_by_voice`` and ``crowd.f5_native``, here and in the settings of every preset
-    and show. Absent keys are fine: a minimal config stays valid; ``null`` for the flags counts as false."""
+    (``voiceover.engines.f5.fallback``), ``voiceover.engines.f5.own_voice.split_mixed`` / ``.demucs_recovery``
+    (true or false) / ``.min_similarity`` (0..1), ``voiceover.engines.f5.resolve_gender_by_voice`` and
+    ``crowd.f5_native``, here and in the settings of every preset and show. Absent keys are fine: a minimal config
+    stays valid; ``null`` for the flags counts as false."""
 
     def check(settings: Any, where: str) -> None:
         if not isinstance(settings, dict):
@@ -76,6 +77,15 @@ def validate_config(config: dict[str, Any]) -> None:
                 and not isinstance(own_voice["split_mixed"], bool):
             raise ValueError(f"{where}voiceover.engines.f5.own_voice.split_mixed must be true or false, "
                              f"got {own_voice['split_mixed']!r}")
+        if isinstance(own_voice, dict) and own_voice.get("demucs_recovery") is not None \
+                and not isinstance(own_voice["demucs_recovery"], bool):
+            raise ValueError(f"{where}voiceover.engines.f5.own_voice.demucs_recovery must be true or false, "
+                             f"got {own_voice['demucs_recovery']!r}")
+        if isinstance(own_voice, dict) and own_voice.get("min_similarity") is not None:
+            floor = own_voice["min_similarity"]
+            if isinstance(floor, bool) or not isinstance(floor, (int, float)) or not 0.0 <= float(floor) <= 1.0:
+                raise ValueError(f"{where}voiceover.engines.f5.own_voice.min_similarity must be a number from 0 to 1, "
+                                 f"got {floor!r}")
         if isinstance(f5, dict) and f5.get("resolve_gender_by_voice") is not None \
                 and not isinstance(f5["resolve_gender_by_voice"], bool):
             raise ValueError(f"{where}voiceover.engines.f5.resolve_gender_by_voice must be true or false, "

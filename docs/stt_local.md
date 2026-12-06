@@ -705,7 +705,24 @@ A Russian line must not run ahead of the English speech. What keeps it in sync:
   spans whose parts are less similar than 0.5, the smaller holding 25%+ of the speech) keep only the larger voice when
   it has twice the speech of the other. Under `min_s` of clean speech, or a mixed cluster (more than half of the speech
   far from the centroid, or two voices of similar size), means no prompt and the generic voice stays; the same when
-  there is no Russian text or no usable X-Voice take; the reasons are in the log. Files:
+  there is no Russian text or no usable X-Voice take; the reasons are in the log. `min_s` 1.0 is also the knee of the
+  wave 4 bench (12 speakers x 6 prompt lengths, 6.12): 0.5 s prompts gave 69% of samples under similarity 0.45, 1.0 s
+  matched 1.5 s (33%, p10 0.355, NISQA 4.77, CER 0). **Demucs recovery** (`"demucs_recovery": true` by default): a
+  whole speaker (never a part of a split one) with at least 3.0 s of speech who was rejected on the raw audio only for
+  too little agreeing speech (`only ... s` / `spans do not agree`, never `mixed voices`) is tried once more on the
+  episode's separated vocals (`separation/vocals.16k.wav` when the mix made it, else Demucs over his spans only, on the
+  CPU after a GPU out of memory error; the separator is released before X-Voice): the same span selection, and a
+  prompt found that way is marked `"audio_source": "demucs_vocals"` in `<sid>.json` and `own_voice/report.json`
+  (TAR S01E01 S14: 0.6 s of raw speech, 6.1 s on the vocals, sample similarity 0.63, CER 0). **Quality floor of the
+  Russian samples** (`stt.ru_samples`, own voices and season samples alike): a take with similarity under 0.35
+  (configurable for own voices via `own_voice.min_similarity`, 0..1), CER over 0.15, or under 1.0 s / over 12.0 s of
+  speech is never kept, not even as `degraded` (takes inside the floor but outside the clean gates are still kept and
+  marked `degraded`). Calibrated on the 80 m6 samples: all good ones have similarity 0.45+ and CER up to 0.06; the one
+  broken sample (S20E02 S15, another voice) had 0.30. Without a take over the floor the old `.ru.wav` / `.ru.txt` are
+  removed and the failure with the best rejected take's scores is kept (`sample.failed` in `<sid>.json`, `failed` in
+  `ru_samples.json`), so a rerun with the same prompt, text and floor does not run X-Voice again (transient worker
+  failures with zero scored takes are not cached as permanent failures); a cached sample whose scores are under the
+  floor is removed and made again. Files:
   `<episode>/own_voice/<sid>.wav` (prompt) + `.json` (ranges, cosines, the `sample` block with the text, scores and the
   prompt's hash) and `<sid>.ru.wav` + `<sid>.ru.txt` (the Russian sample); the same prompt and text reuse the sample
   without running X-Voice again. `stt.run` stops at the start without `xvoice_env` when the option is on (preflight).

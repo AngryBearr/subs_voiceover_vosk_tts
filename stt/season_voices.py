@@ -301,6 +301,16 @@ def first_pass_files(folder: Path) -> tuple[dict[str, Path], bool]:
     return current, False
 
 
+def _season_card_key(card: dict[str, Any]) -> str | None:
+    """Person key of a card for season voices: name, else a print-tier identity (pool-only ``identity_pool`` cards
+    serve ``ref_pool`` cloning clips only and never enter SeasonVoices or ``core_people``)."""
+    from stt.voice_bank import person_key
+
+    if not card.get("name") and card.get("identity_pool"):
+        return None
+    return person_key(card)
+
+
 @dataclass
 class EpisodeData:
     folder: Path
@@ -322,10 +332,9 @@ class EpisodeData:
         return [names.get(w.get("speaker")) for w in self.raw_words]
 
     def word_keys(self) -> list[str | None]:
-        """The person key (name, else identity) of the speaker of every word (None: no speaker, or neither)."""
-        from stt.voice_bank import person_key
-
-        keys = {c["id"]: person_key(c) for c in self.cards if person_key(c)}
+        """The person key (name, else print-tier identity) of the speaker of every word (None: no speaker, pool-only
+        identity, or neither)."""
+        keys = {c["id"]: k for c in self.cards if (k := _season_card_key(c))}
         return [keys.get(w.get("speaker")) for w in self.raw_words]
 
 
@@ -653,7 +662,7 @@ def build_voices(folders: list[Path], model: str = "resnet293", min_words: int =
             label_sums[key] = label_sums.get(key, 0.0) + episode.emb[idx].sum(axis=0)
             label_counts[key] += len(idx)
         for card in episode.cards:
-            key = key_of.get(person_key(card) or "")
+            key = key_of.get(_season_card_key(card) or "")
             if key and card.get("person_id"):
                 person_ids.setdefault(key, card["person_id"])
             weight = (card.get("words") or 0) - (10 ** 9 if card["id"] in mixed else 0)  # a clean card first
