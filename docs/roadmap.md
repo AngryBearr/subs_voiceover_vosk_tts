@@ -44,12 +44,15 @@ Branch `feat/zero-teratts-wave-1` (from `origin/develop @ b089120`); details and
   `ref_pool` for unnamed recurring identities (Wave 4; Wave 3 + 4 blind A/B `2.00/2.00`, `Чисто 12/12 vs 5/12`).
 - **Defaults since Wave 5:** `voiceover.engines.f5.fallback: "donor"`, `own_voice.split_mixed: true`,
   `resolve_gender_by_voice: true`, `crowd.f5_native: true`, `own_voice.demucs_recovery: true`,
-  `min_similarity: 0.35`; the pre-M7 behaviour is pinned in `presets.previous`. Per-show preflight donor-library
-  guard, `stt.selftest` donor check, movie `standins.json` isolation, `CaseAwareRUAccent` (40/42 capitalized-homograph
-  stress errors fixed, `prepare_version` `3 -> 4`).
+  `min_similarity: 0.35`, and universal SDH non-speech suppression (`preserve_non_speech: true` across all shows,
+  skipping sound descriptions from translation/TTS/crowd and stripping inline tags, `e903d09`); the pre-M7
+  behaviour is pinned in `presets.previous`. Per-show preflight donor-library guard, `stt.selftest` donor check,
+  movie `standins.json` isolation, `CaseAwareRUAccent` (40/42 capitalized-homograph stress errors fixed,
+  `prepare_version` `3 -> 4`).
 - **Live check on unseen media with the defaults (`$0`):** TAR `S01E02` seeded with the E01 season bank —
-  `0/869` TeraTTS, `93.7%` real voices, gender mismatch `0.5%`; `Superman: Doomsday` (77.7 min, `--show movie
-  --engine f5`) — `0/721` TeraTTS, `84.7%` real voices with `voice_bank.enabled: false`.
+  `0/869` TeraTTS, `93.7%` real voices, gender mismatch `0.5%` (approved by ear); `Superman: Doomsday` (77.7 min,
+  `--show movie --engine f5`, rebuilt after SDH fix) — `0/670` TeraTTS, `131` SDH cues skipped (`0` bracketed RU
+  lines left), `90.6%` real voices with `voice_bank.enabled: false`, cos median `0.647`, p10 `0.173`.
 - **Skipped on data:** the pre-translate structural `cluster_split` (0 first-person translation gender errors in
   all 2,988 lines; the remaining 162 donor lines are `<1 s` tails and cameos).
 

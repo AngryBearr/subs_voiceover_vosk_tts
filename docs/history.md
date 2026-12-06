@@ -1345,9 +1345,20 @@ Branch `feat/zero-teratts-wave-1` (from `origin/develop @ b089120`), completed 2
     `S12` Bill recovered by Demucs (`0.4 s → 3.86 s`), Brenda matched through the E01 `ref_pool` (`P019`), the false
     gender flip on Frank (`#109`, own cos `0.550`) retained in his own voice, 0 capitalized-homograph errors in
     `stress.json`.
-  - **Animated feature film `Superman: Doomsday`** (77.7 min, `--show movie --engine f5`): `0/721 (0.0%)` TeraTTS,
-    `84.7%` real voices with `voice_bank.enabled: false` (`603 own` across 17 characters, cos median `0.663`;
-    `7 subcluster`, cos median `0.765`, `0% < 0.45`; `1 reassign` to Lois Lane `#553`, `cos=0.713`; `6 own_retain`
-    false gender flips on Dr. Murphy; `110 donor_twin` cameos / tails), 0 `standins.json` files created.
+  - **Animated feature film `Superman: Doomsday`** (77.7 min, `--show movie --engine f5`):
+    - Initial run before the SDH fix: `0/721 (0.0%)` TeraTTS, `84.7%` real voices (`603 own`, `7 subcluster`,
+      `1 reassign`, `6 own_retain`, `110 donor_twin`), 0 `standins.json` files; user listening caught 52 voiced
+      bracketed SDH cues (`[DINGS]`, `[DOOMSDAY ROARS]`, `[ENGLISH SDH]`) and 2 inline stage directions (`#380`, `#744`).
+    - **Universal SDH non-speech suppression (`e903d09`):** `ShowProfile.preserve_non_speech = True` enabled by default
+      across all shows (`presets.previous` pins `false`); `stt/show_events.py` detects whole bracketed `[...]` /
+      `【...】` and explicit EN/RU/JP parenthetical SDH descriptions (without blind ALL-CAPS / `-ing` or Japanese
+      sentence false positives) and strips inline tags while keeping `text_corrected` rescue in `corrections.json`,
+      skipping LLM translation and TTS (`skip_reason="non_speech"`, excluded from `crowd.py`, `own_voice.py`, and
+      `cue_windows`), and preserving Subtitle Edit / UI preview parity (`tests/test_sdh_non_speech.py`, +216 tests).
+    - Rebuilt `Superman: Doomsday` (`--force dub`): **`0/670 (0.0%)` TeraTTS**, **131 non-speech cues skipped**
+      (`0` remaining bracketed RU lines, `#380` / `#744` inline tags cleanly stripped), **`90.6%` real voices
+      (`607/670`)** (`599 own`, `7 subcluster` cos med `0.765` / `0% < 0.45`, `1 reassign` Lois Lane, `6 own_retain`
+      Dr. Murphy, `donor_twin` cut `110 -> 63`), cos median `0.633 -> 0.647`, p10 `0.099 -> 0.173`, `<0.45: 26.8% -> 21.2%`,
+      gender mismatch `0.85: 3.2% -> 2.6%`, `0.90: 1.5% -> 1.4%`.
   - Noticed there: `Superman.Doomsday.2007.mkv` has a Russian dub as stream `0:a:0` and English as `0:a:1`; choosing
     the stream by `source_lang` is an open item in `docs/roadmap.md`.
