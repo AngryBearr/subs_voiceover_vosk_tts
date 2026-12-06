@@ -286,7 +286,7 @@ class VoskEngine:
                                 f"{importlib.metadata.version('ru-normalizr')}" if enabled else None,
                     "accent": f"ruaccent/{importlib.metadata.version('ruaccent')}" if enabled else None,
                     "punctuation_map": "vosk_text.normalize_vosk_text",
-                    "prepare_version": 3,  # bump when the preparation code changes engine texts
+                    "prepare_version": 4,  # bump when the preparation code changes engine texts
                     **({"accent_per_cue": True} if self.normalization.get("accent_per_cue", True) else {}),
                     **({"fill_stress": True} if self.normalization.get("fill_stress", True) else {}),
                     **({"keep_input_yo_homographs": True} if self.normalization.get("keep_input_yo_homographs")
@@ -336,6 +336,10 @@ class VoskEngine:
             self._accentizer = _load_ruaccent(str(self.normalization.get("accent_device", "cpu")))
             fixes = self._stress_dict()
             if fixes:
+                # A copy: ``custom_dict`` is the module-level ``cust_dict`` object, shared by every accentizer.
+                custom = dict(getattr(self._accentizer, "custom_dict", None) or {})
+                custom.update(fixes["dictionary"])
+                self._accentizer.custom_dict = custom  # approved fixes win over the homograph classifier
                 self._accentizer.accents.update(fixes["dictionary"])
                 log.info("stress dictionary: %d guessed words, homograph fixes in %d sentences",
                          len(fixes["dictionary"]), len(fixes["sentences"]))

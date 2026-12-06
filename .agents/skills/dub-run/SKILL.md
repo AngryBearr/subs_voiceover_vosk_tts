@@ -53,7 +53,11 @@ This one canonical skill lives in `.agents/skills/dub-run/`; `.claude/skills/`, 
 3. Run `show <TARGET> [--show NAME]`. Tell the user briefly, only what is relevant:
    - `running` not empty → see «One GPU job»;
    - `env.f5_env` false → ESpeech cannot run; `env.xvoice_env` false → no Russian voice samples for ESpeech
-     (English references are used); `env.diarizen_env` false → speakers are found by pyannote (less accurate);
+     (English references are used); `env.espeech_donors` false → no ESpeech donor library (`donors_manifest.json`
+     of `voiceover.engines.f5.donors_dir`): an ESpeech run with `fallback: "donor"` or `crowd.f5_native` stops at
+     the start; fix with `bash scripts/link_shared.sh` or `subs_env/bin/python -m stt.donor_build`, or switch
+     `voiceover.engines.f5.fallback` to `teratts` and `crowd.f5_native` off (Vosk / TeraTTS runs do not need it);
+     `env.diarizen_env` false → speakers are found by pyannote (less accurate);
      `env.gpu` null or a CPU-only PyTorch → no usable video card, everything will be very slow;
    - `env.disk_free_gb` below ~5 GB per episode to voice → warn (rough figure); if the results drive is an NTFS
      disk mounted read-only (save or launch reports a read-only / permission error, or `mount` shows `ro`) → stop

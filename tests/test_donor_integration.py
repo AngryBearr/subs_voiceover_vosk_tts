@@ -400,6 +400,30 @@ def test_donor_mode_gives_everybody_a_native_voice(tmp_path: Path, donors: Path)
     assert report.get("teratts_lines", 0) == 0
 
 
+@pytest.mark.parametrize("fallback", ["donor", "teratts"])
+def test_without_a_voice_bank_standins_json_is_neither_read_nor_written(tmp_path: Path, donors: Path,
+                                                                         fallback: str) -> None:
+    """A movie profile (``voice_bank.enabled: false``): unrelated films in one folder never share a stand-in."""
+    episode, refs, sample = _season(tmp_path, {"fallback": fallback, "donors_dir": str(donors)})
+    episode.config["voice_bank"] = {"enabled": False}
+    if fallback == "teratts":  # pick a non-first pool voice in the stale file so ignoring it on read is observable
+        stale = json.loads((refs / "standins.json").read_text(encoding="utf-8"))
+        stale["Bob Brown"]["voice"] = "teratts:ru_m1"
+        (refs / "standins.json").write_text(json.dumps(stale, ensure_ascii=False), encoding="utf-8")
+    before = (refs / "standins.json").read_text(encoding="utf-8")
+    stamp = (refs / "standins.json").stat().st_mtime_ns
+    voices, meta = _speaker_voices(episode, sample)
+    assert (refs / "standins.json").read_text(encoding="utf-8") == before  # untouched
+    assert (refs / "standins.json").stat().st_mtime_ns == stamp
+    if fallback == "donor":  # Bob Brown's old entry is not read: a fresh donor, not a migrated stand-in
+        assert meta["S2"]["match"]["kind"] != "standin_migrated"
+    else:  # ignores Bob's stale ru_m1 entry and picks the first pool voice (ru_m5)
+        assert voices["S2"] == "teratts:ru_m5" and meta["S2"]["reason"] == "standin_pool"
+    (refs / "standins.json").unlink()
+    _speaker_voices(episode, sample)
+    assert not (refs / "standins.json").exists()  # nothing is written either
+
+
 def test_teratts_mode_keeps_its_voices_and_files(tmp_path: Path) -> None:
     episode, refs, sample = _season(tmp_path, {"fallback": "teratts"})
     with mock.patch("stt.donor_cast.load_library", side_effect=AssertionError("no donor library in this mode")):
@@ -704,12 +728,12 @@ def test_validate_config() -> None:
         validate_config({"presets": {"fast": {"settings": {"crowd": {"f5_native": 1}}}}})
 
 
-def test_load_config_validates_and_the_repo_defaults_stay_legacy(tmp_path: Path) -> None:
+def test_load_config_validates_and_the_repo_defaults_use_donor_mode(tmp_path: Path) -> None:
     repo = load_config(Path(__file__).resolve().parents[1] / "stt_config.json")
     assert repo["crowd"]["f5_native"] is True  # enabled by default after Wave 1 v2 blind A/B win (7-2, 58% vs 17%)
     assert repo["voiceover"]["engines"]["f5"]["fallback"] in ("teratts", "vosk", "donor")
     base = json.loads((Path(__file__).resolve().parents[1] / "stt_config.json").read_text(encoding="utf-8"))
-    assert base["voiceover"]["engines"]["f5"]["fallback"] == "teratts" and base["crowd"]["f5_native"] is True
+    assert base["voiceover"]["engines"]["f5"]["fallback"] == "donor" and base["crowd"]["f5_native"] is True
     path = tmp_path / "cfg.json"
     path.write_text(json.dumps({"voiceover": {"engines": {"f5": {"fallback": "donor"}}}}), encoding="utf-8")
     assert load_config(path)["voiceover"]["engines"]["f5"]["fallback"] == "donor"
@@ -1167,8 +1191,16 @@ def test_ui_knows_the_donor_mode(tmp_path: Path, donors: Path) -> None:
 
     setting = next(s for s in settings.SETTINGS if s.path == ("voiceover", "engines", "f5", "fallback"))
     assert set(setting.choices.values()) == {"teratts", "vosk", "donor"}
+    assert list(setting.choices.values())[0] == "donor"  # the default first
     label = settings.to_form(setting, "donor")
     assert label is not None and settings.from_form(setting, label) == "donor"
+    f5 = ("voiceover", "engines", "f5")
+    assert settings.get({}, (*f5, "fallback")) == "donor"  # a config without the key shows the default
+    for path in ((*f5, "own_voice", "split_mixed"), (*f5, "resolve_gender_by_voice")):
+        toggle = next(s for s in settings.SETTINGS if s.path == path)
+        assert toggle.kind == "bool" and toggle.group == "Озвучка" and settings.get({}, path) is True
+        assert settings.get({"voiceover": {"engines": {"f5": {"own_voice": {"split_mixed": False},
+                                                              "resolve_gender_by_voice": False}}}}, path) is False
 
     validate_config({"crowd": {"f5_native": None}})  # an empty value counts as off
     validate_config({"shows": {"Race": {"settings": {"crowd": {"f5_native": None}}}}})
@@ -1703,7 +1735,7 @@ def test_validate_config_checks_split_mixed() -> None:
         validate_config({"shows": {"Race": {"settings": {"voiceover": {"engines": {"f5": {
             "own_voice": {"split_mixed": 1}}}}}}}})
     repo = load_config(Path(__file__).resolve().parents[1] / "stt_config.json")
-    assert repo["voiceover"]["engines"]["f5"]["own_voice"]["split_mixed"] is False  # opt-in
+    assert repo["voiceover"]["engines"]["f5"]["own_voice"]["split_mixed"] is True  # enabled by default in Wave 5
 
 
 def test_the_splitter_lets_its_models_go_before_the_donor_profiling(tmp_path: Path, donors: Path,

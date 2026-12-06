@@ -3,7 +3,8 @@
 A diarizer cluster sometimes holds several people ("camp voices", a host and a contestant, a student and a
 harasser). ``stt.own_voice`` then makes no prompt ("mixed voices") and every line of the cluster is voiced by one
 fallback voice; a cluster of unknown gender never even gets a try. With ``voiceover.engines.f5.own_voice.split_mixed``
-(off by default) such a speaker is split per line instead:
+(on in the shared ``stt_config.json``, off in the ``previous`` preset and when the key is absent) such a speaker is
+split per line instead:
 
 1. every line of the speaker is embedded (WeSpeaker ``resnet293-ft``, the clean word spans of the line, else the
    whole line when it has less than ``MIN_CUE_SPEECH_S`` of them);

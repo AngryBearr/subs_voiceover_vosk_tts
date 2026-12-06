@@ -586,10 +586,16 @@ def test_episode_dub_flags_follow_the_profile(tmp_path: Path) -> None:
     assert anime._show_dub_argv() == ["--preserve-non-speech", "--op-ed", "0.000-90.000"]
     assert anime.dub_policy_changed()  # never made with these policies: the dubbing script is made again
     anime.dub_policy_stamp.parent.mkdir(parents=True)
-    anime.dub_policy_stamp.write_text(anime.profile.dub_key() + "\n", encoding="utf-8")
+    anime.dub_policy_stamp.write_text(anime.dub_policy_key() + "\n", encoding="utf-8")
     assert not anime.dub_policy_changed()
     survivor = _episode(tmp_path, tmp_path / "Survivor.S50E01.mkv")
-    assert survivor._show_dub_argv() == [] and not survivor.dub_policy_changed()  # no stamp = the defaults
+    assert survivor._show_dub_argv() == [] and survivor.profile.dub_key() == ""
+    assert survivor.dub_policy_changed()  # f5 defaults use donor mode + split_mixed + gbv
+    survivor.dub_policy_stamp.parent.mkdir(parents=True)
+    survivor.dub_policy_stamp.write_text(survivor.dub_policy_key() + "\n", encoding="utf-8")
+    assert not survivor.dub_policy_changed()
+    survivor.engine = "vosk"
+    assert not survivor.dub_policy_changed()  # non-f5 with no stamp = the defaults
 
 
 # -- own voice for people without a clip ------------------------------------------------------------------------

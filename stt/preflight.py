@@ -8,8 +8,12 @@ shared folder (``bash scripts/link_shared.sh``), install the environment, or swi
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
+
+DONORS_MANIFEST = "donors_manifest.json"  # stt.donor_cast.MANIFEST_NAME (not imported: it pulls numpy)
+DONORS_DEFAULT = Path("models") / "espeech_donors"  # stt.donor_cast.DEFAULT_DONORS_DIR, relative to the checkout
 
 # what scripts/link_shared.sh links from the shared folder (keep in sync)
 SHARED_ITEMS = ("subs_env", "f5_env", "diarizen_env", "lava_env", "xvoice_env", "stt_qwen_env", "models", "output", ".env",
@@ -43,7 +47,8 @@ def needed_envs(config: dict[str, Any], engines: list[str], until: str, stages: 
 
 def missing_envs(root: Path, config: dict[str, Any], engines: list[str], until: str,
                  stages: list[str]) -> list[str]:
-    """Lines naming missing interpreters or broken F5 shared-package paths, without importing models."""
+    """Lines naming missing interpreters, broken F5 shared-package paths or a missing ESpeech donor library, without
+    importing models."""
     missing: list[str] = []
     for env, why in needed_envs(config, engines, until, stages).items():
         if not (root / env / "bin" / "python").exists():
@@ -52,7 +57,64 @@ def missing_envs(root: Path, config: dict[str, Any], engines: list[str], until: 
             problem = f5_shared_packages_error(root)
             if problem:
                 missing.append(f"{env} ({why}): {problem}")
+    donors = missing_donor_library(root, config, engines, until, stages)
+    if donors:
+        missing.append(donors)
     return missing
+
+
+def donor_library_need(config: dict[str, Any], engines: list[str], until: str, stages: list[str]) -> str | None:
+    """Why this run needs the ESpeech donor library (``models/espeech_donors``), or ``None`` when it does not."""
+    if "f5" not in engines:
+        return None
+    reach = stages.index(until) if until in stages else len(stages) - 1
+    f5_config = ((config.get("voiceover") or {}).get("engines") or {}).get("f5") or {}
+    crowd = config.get("crowd") or {}
+    if reach >= stages.index("dub") and str(f5_config.get("fallback", "vosk")) == "donor":
+        return "ESpeech voices of people without a clip (setting voiceover.engines.f5.fallback: \"donor\")"
+    if reach >= stages.index("mix") and crowd.get("enabled") and crowd.get("f5_native"):
+        return "ESpeech shouts in donor voices (setting crowd.f5_native)"
+    return None
+
+
+def donors_dir(root: Path, f5_config: dict[str, Any]) -> Path:
+    """The donor library folder: ``voiceover.engines.f5.donors_dir`` (relative to ``root``) or the default one."""
+    raw = f5_config.get("donors_dir")
+    if not raw:
+        return root / DONORS_DEFAULT
+    path = Path(str(raw))
+    return path if path.is_absolute() else root / path
+
+
+def donor_library_error(manifest: Path) -> str | None:
+    """What is wrong with a donor library manifest (missing, unreadable, no donors), or ``None`` when it looks usable.
+
+    Only reads the JSON; the clips themselves are checked when the library is loaded."""
+    if not manifest.is_file():
+        return f"{manifest} not found"
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        return f"cannot read {manifest}: {exc}"
+    if not isinstance(data, dict) or not isinstance(data.get("donors"), list) or not data["donors"]:
+        return f"{manifest} has no donors"
+    return None
+
+
+def missing_donor_library(root: Path, config: dict[str, Any], engines: list[str], until: str,
+                          stages: list[str]) -> str | None:
+    """A line naming the missing donor library and how to recover, or ``None`` when the run does not need it or it
+    is there."""
+    why = donor_library_need(config, engines, until, stages)
+    if why is None:
+        return None
+    f5_config = ((config.get("voiceover") or {}).get("engines") or {}).get("f5") or {}
+    problem = donor_library_error(donors_dir(root, f5_config) / DONORS_MANIFEST)
+    if problem is None:
+        return None
+    return (f"ESpeech donor library ({why}): {problem}. Fix: run `bash scripts/link_shared.sh` (links the shared "
+            "models), or build it with `subs_env/bin/python -m stt.donor_build`, or set "
+            "voiceover.engines.f5.fallback to \"teratts\" and crowd.f5_native to false.")
 
 
 def f5_shared_packages_error(root: Path) -> str | None:
@@ -76,7 +138,7 @@ def f5_shared_packages_error(root: Path) -> str | None:
 
 
 def message(missing: list[str]) -> str:
-    return ("Missing environments for this run:\n  " + "\n  ".join(missing) + "\n"
+    return ("Missing environments or models for this run:\n  " + "\n  ".join(missing) + "\n"
             "Fix: in this checkout run `bash scripts/link_shared.sh` (links the shared environments), or install the "
             "environment (`bash scripts/setup_envs.sh <name>`), or switch the setting off.")
 

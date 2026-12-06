@@ -118,7 +118,7 @@ def test_resolve_is_opt_in_and_never_for_anime_or_kept_identities() -> None:
     assert resolve_enabled(_config(line_gender={"voice_override": 0})) is False
     assert resolve_enabled(_config(line_gender={"override": True}, voice_bank={"merge_identities": True})) is True
     repo = json.loads((Path(__file__).resolve().parents[1] / "stt_config.json").read_text(encoding="utf-8"))
-    assert repo["voiceover"]["engines"]["f5"]["resolve_gender_by_voice"] is False and not resolve_enabled(repo)
+    assert repo["voiceover"]["engines"]["f5"]["resolve_gender_by_voice"] is True and resolve_enabled(repo)
 
 
 def test_validate_config_checks_resolve_gender_by_voice() -> None:

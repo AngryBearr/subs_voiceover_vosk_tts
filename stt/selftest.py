@@ -196,6 +196,29 @@ def _opencode_binary(state: dict[str, Any]) -> str:
     return text
 
 
+DONORS_HINT = ("нужны для ESpeech без TeraTTS: свяжите общую папку (bash scripts/link_shared.sh), соберите доноров "
+               "(subs_env/bin/python -m stt.donor_build) либо переключите voiceover.engines.f5.fallback на "
+               "\"teratts\"; для --basic без ESpeech не требуются")
+
+
+def _espeech_donors(state: dict[str, Any]) -> str:
+    """The donor library of the settings (``voiceover.engines.f5.donors_dir``) loads and has a default voice of
+    each gender."""
+    from stt.donor_cast import load_library
+    from stt.episode_vo import f5_donors_dir
+
+    f5_config = ((load_config(REPO_ROOT / "stt_config.json").get("voiceover") or {}).get("engines") or {}).get("f5")
+    try:
+        lib = load_library(f5_donors_dir(f5_config or {}))
+        defaults = {gender: lib.default_voice(gender).id for gender in ("female", "male")}
+    except (FileNotFoundError, ValueError) as error:
+        raise RuntimeError(f"{error}; {DONORS_HINT}") from error
+    female = sum(1 for d in lib.donors if d.gender == "female")
+    male = sum(1 for d in lib.donors if d.gender == "male")
+    return (f"{len(lib.donors)} голосов ({female} жен., {male} муж.), по умолчанию "
+            f"{defaults['female']} / {defaults['male']}")
+
+
 CHECKS = [
     Check("Видеокарта", _gpu),
     Check("ffmpeg", _ffmpeg),
@@ -205,6 +228,7 @@ CHECKS = [
     Check("Ключ OpenRouter", _openrouter),
     Check("OpenCode: какой файл и версия", _opencode_binary, required=False),
     Check("Подписка (opencode)", _subscription, required=False),
+    Check("Доноры ESpeech", _espeech_donors, required=False),
     Check("TeraTTS", _teratts, full_only=True),
     Check("Ударения на слух (TeraAnaly)", _stress, full_only=True),
     Check("Whisper large-v3", _whisper, full_only=True),

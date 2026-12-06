@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
 import pytest
 
 from stt import preflight
-from stt.run import REPO_ROOT, STAGES
+from stt.run import REPO_ROOT, STAGES, apply_preset
 
 BASE = {"diarizer": "diarizen-v2", "mix": {"widen": {"enabled": True, "engines": ["f5"]}}}
 
@@ -136,3 +137,67 @@ def test_opencode_report_warns_without_a_pinned_copy(monkeypatch: pytest.MonkeyP
     assert not pinned and "python -m utils.opencode_pin" in text
     monkeypatch.setattr(opencode_pin, "describe", lambda: ("/s/current/opencode (v2.4.0, pinned)", True))
     assert preflight.opencode_report() == ("/s/current/opencode (v2.4.0, pinned)", True)
+
+
+DONOR_RUN = {"diarizer": "pyannote-community-1", "voiceover": {"engines": {"f5": {"fallback": "donor"}}}}
+CROWD_RUN = {"diarizer": "pyannote-community-1", "voiceover": {"engines": {"f5": {"fallback": "teratts"}}},
+             "crowd": {"enabled": True, "f5_native": True}}
+
+
+def _make_donors(folder: Path, donors: object = ({"id": "m01"},)) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / preflight.DONORS_MANIFEST).write_text(json.dumps({"donors": list(donors)}), encoding="utf-8")
+    return folder
+
+
+@pytest.mark.parametrize("config", [DONOR_RUN, CROWD_RUN], ids=["fallback-donor", "crowd-f5-native"])
+def test_missing_donor_library_stops_the_run(tmp_path: Path, config: dict) -> None:
+    _make_env(tmp_path, "f5_env")
+    missing = preflight.missing_envs(tmp_path, config, ["f5"], "mix", STAGES)
+    assert len(missing) == 1
+    text = preflight.message(missing)
+    assert str(tmp_path / "models" / "espeech_donors" / "donors_manifest.json") in text
+    assert "link_shared.sh" in text and "stt.donor_build" in text and '"teratts"' in text and "f5_native" in text
+    _make_donors(tmp_path / "models" / "espeech_donors")
+    assert preflight.missing_envs(tmp_path, config, ["f5"], "mix", STAGES) == []
+
+
+def test_donor_library_of_donors_dir_setting(tmp_path: Path) -> None:
+    _make_env(tmp_path, "f5_env")
+    config = {"diarizer": "pyannote-community-1",
+              "voiceover": {"engines": {"f5": {"fallback": "donor", "donors_dir": "lib/donors"}}}}
+    _make_donors(tmp_path / "models" / "espeech_donors")  # the default one does not count
+    assert "lib/donors" in preflight.missing_envs(tmp_path, config, ["f5"], "mix", STAGES)[0]
+    _make_donors(tmp_path / "lib" / "donors")
+    assert preflight.missing_envs(tmp_path, config, ["f5"], "mix", STAGES) == []
+
+
+@pytest.mark.parametrize("contents", ["", "[]", '{"donors": []}', '{"x": 1}'])
+def test_broken_donor_manifest_is_reported(tmp_path: Path, contents: str) -> None:
+    folder = tmp_path / "models" / "espeech_donors"
+    folder.mkdir(parents=True)
+    (folder / preflight.DONORS_MANIFEST).write_text(contents, encoding="utf-8")
+    assert preflight.missing_donor_library(tmp_path, DONOR_RUN, ["f5"], "mix", STAGES) is not None
+
+
+def test_donor_library_not_needed_without_f5_donors(tmp_path: Path) -> None:
+    # no library anywhere: none of these runs needs one
+    teratts = {"voiceover": {"engines": {"f5": {"fallback": "teratts"}}}, "crowd": {"enabled": True,
+                                                                                   "f5_native": False}}
+    assert preflight.missing_donor_library(tmp_path, teratts, ["f5"], "mix", STAGES) is None
+    assert preflight.missing_donor_library(tmp_path, {}, ["f5"], "mix", STAGES) is None  # default fallback: vosk
+    for engines in (["vosk"], ["teratts", "vosk"]):  # Vosk-only / --basic, no ESpeech
+        assert preflight.missing_donor_library(tmp_path, DONOR_RUN, engines, "mix", STAGES) is None
+        assert preflight.missing_donor_library(tmp_path, CROWD_RUN, engines, "mix", STAGES) is None
+    assert preflight.missing_donor_library(tmp_path, DONOR_RUN, ["f5"], "speakers", STAGES) is None  # --prepare
+    assert preflight.missing_donor_library(tmp_path, CROWD_RUN, ["f5"], "check", STAGES) is None  # crowd: mix only
+    off = {**CROWD_RUN, "crowd": {"enabled": False, "f5_native": True}}
+    assert preflight.missing_donor_library(tmp_path, off, ["f5"], "mix", STAGES) is None
+
+
+def test_shared_config_needs_the_donor_library_for_f5_only() -> None:
+    shared = json.loads((REPO_ROOT / "stt_config.json").read_text(encoding="utf-8"))  # without local settings
+    assert preflight.donor_library_need(shared, ["f5"], "mix", STAGES) is not None
+    assert preflight.donor_library_need(shared, ["teratts", "vosk"], "mix", STAGES) is None
+    previous = apply_preset(shared, "previous")
+    assert preflight.donor_library_need(previous, ["f5"], "mix", STAGES) is None  # pre-M7: TeraTTS, no f5 crowd

@@ -40,7 +40,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
     monkeypatch.setattr(run_setup, "LAST_JOB", tmp_path / "out" / "ui_last_job.json")
     monkeypatch.setattr(run_setup, "stt_run_processes", lambda: [])
     monkeypatch.setattr(run_setup, "video_minutes", lambda path: 40.0)
-    monkeypatch.setattr(run_setup, "_env_info", lambda results: {})
+    monkeypatch.setattr(run_setup, "_env_info", lambda results, **kwargs: {})
     return {"source": source, "results": results, "tmp": tmp_path}
 
 
@@ -216,6 +216,24 @@ def test_env_info_prefers_nvidia_smi_and_checks_xvoice_file(tmp_path: Path, monk
     out = run_setup._env_info(tmp_path)
     assert out["gpu"] == {"name": "GPU", "memory_total_mib": 8192, "memory_free_mib": 1234}
     assert out["xvoice_env"] is False
+    assert out["espeech_donors"] is False
+
+
+def test_env_info_reports_the_configured_donor_library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run_setup, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(run_setup, "dotenv", lambda: {})
+    monkeypatch.setattr(run_setup.subprocess, "run", lambda cmd, **kwargs: subprocess.CompletedProcess(
+        cmd, 0, stdout="GPU, 8192, 1234\n"))
+    manifest = {"donors": [{"id": "m01"}]}
+    default = tmp_path / "models" / "espeech_donors"
+    default.mkdir(parents=True)
+    (default / "donors_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert run_setup._env_info(tmp_path)["espeech_donors"] is True
+    custom = {"donors_dir": "lib/donors"}
+    assert run_setup._env_info(tmp_path, f5_config=custom)["espeech_donors"] is False  # the configured one counts
+    (tmp_path / "lib" / "donors").mkdir(parents=True)
+    (tmp_path / "lib" / "donors" / "donors_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert run_setup._env_info(tmp_path, f5_config=custom)["espeech_donors"] is True
 
 
 def test_save_global_writes_only_differences(world: dict[str, Path], tmp_path: Path) -> None:

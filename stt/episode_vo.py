@@ -521,7 +521,11 @@ class VoiceoverMixin:
         donors_dir = f5_donors_dir(f5_cfg)
         donor_kw: dict[str, Any] = {"donors_dir": donors_dir} if donors_dir is not None else {}
         standins_path = self.references / "standins.json"
-        standins: dict[str, dict[str, Any]] = _load_json(standins_path) if standins_path.exists() else {}
+        # no season voice bank (a movie profile): the folder may hold unrelated films whose same-named people
+        # ("John", "Sarah") must never share a donor, so the season file is neither read nor written
+        season_standins = bool((self.config.get("voice_bank") or {}).get("enabled", True))
+        standins: dict[str, dict[str, Any]] = (_load_json(standins_path)
+                                               if season_standins and standins_path.exists() else {})
         before: dict[str, dict[str, Any]] = json.loads(json.dumps(standins))  # the file as this episode read it
         mapping: dict[str, str] = {}
         meta: dict[str, dict[str, Any]] = {}  # speaker id -> where the voice came from (speaker_voices.f5.meta.json)
@@ -626,7 +630,8 @@ class VoiceoverMixin:
             if self._twin is not None:
                 self._twin.close()  # the profiling models leave the GPU before ESpeech
             self._twin = None
-        _write_standins(standins_path, before, standins, getattr(self, "lock", None))
+        if season_standins:
+            _write_standins(standins_path, before, standins, getattr(self, "lock", None))
         mapping.update(converted)
         for sid, voice in converted.items():
             meta[sid] = {"kind": _own_kind(sid, voice), "source_id": sid, "reason": "own_voice_sample"}

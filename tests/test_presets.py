@@ -247,3 +247,14 @@ def test_prepare_season_button_takes_all_videos(monkeypatch: pytest.MonkeyPatch,
     assert job.title == dub_app.PREPARE_TITLE and job.out_root == work  # the trial piece is ignored
     assert job.files == [source / n for n in ("S48E01.mkv", "S48E02.mkv", "S48E03.mkv")]
     assert job.extra == ["--prepare"] and job.engines == [dub_app.ENGINES[list(dub_app.ENGINES)[0]]]
+
+
+def test_previous_preset_keeps_the_pre_m7_espeech_and_crowd() -> None:
+    previous = run.apply_preset(CONFIG, "previous")
+    f5 = previous["voiceover"]["engines"]["f5"]
+    assert f5["fallback"] == "teratts"
+    assert f5["own_voice"]["split_mixed"] is False and f5["own_voice"]["enabled"] is True  # only the split is off
+    assert f5["resolve_gender_by_voice"] is False
+    assert previous["crowd"]["enabled"] is False and previous["crowd"]["f5_native"] is False
+    assert f5["reference_language"] == CONFIG["voiceover"]["engines"]["f5"]["reference_language"]  # the rest stays
+    assert CONFIG["voiceover"]["engines"]["f5"]["fallback"] == "donor"  # the config itself stays

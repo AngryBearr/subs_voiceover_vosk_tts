@@ -1,9 +1,10 @@
 """Smart handling of ``gender_by_voice`` lines: keep the speaker's own voice on a false flip, give a known lead's voice
-to a lead's line in another cluster, leave the rest to a donor twin (opt-in, ESpeech only).
+to a lead's line in another cluster, leave the rest to a donor twin (ESpeech only).
 
 ``stt.line_gender`` flips a line to the other gender when its voice sounds like it (``gender_by_voice``). Such a line
 used to lose its speaker's voice every time and took a donor twin or the generic voice of the new gender. With
-``voiceover.engines.f5.resolve_gender_by_voice`` (off by default, never for anime / Japanese originals / shows that
+``voiceover.engines.f5.resolve_gender_by_voice`` (on in the shared ``stt_config.json``, off in the ``previous``
+preset and when the key is absent; never for anime / Japanese originals / shows that
 keep identities apart / ``line_gender.override: false``: ``resolve_enabled``) each eligible flipped line is compared
 with its own speaker and with the other people of the new gender who have a real voice (season clip, own-voice sample,
 host), on ``resnet293-ft`` prints of the same kind the audit makes (``stt.voice_audit``: one shared cache,

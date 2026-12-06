@@ -80,8 +80,85 @@ def _load_runorm(device: str = "cpu") -> RUNorm:
     return normalizer
 
 
+def _apply_stress_case(original: str, stressed: str) -> str:
+    """Copy '+' stress marks (and ё spelling) from lower-case ``stressed`` onto ``original`` preserving case.
+
+    ``stressed`` comes back unchanged when it is not the same word (modulo е/ё), or when lower-casing
+    changes the length ("\u0130" -> "i\u0307"), so the marks cannot be mapped letter by letter.
+    """
+    plain = stressed.replace("+", "")
+    if len(plain) != len(original) or plain.lower().replace("ё", "е") != original.lower().replace("ё", "е"):
+        return stressed
+    out: List[str] = []
+    index = 0
+    for ch in stressed:
+        if ch == "+":
+            out.append("+")
+        else:
+            src = original[index]
+            out.append(ch.upper() if ch.lower() == "ё" and src.isupper() else (ch if ch.lower() == "ё" else src))
+            index += 1
+    return "".join(out)
+
+
+class CaseAwareRUAccent(RUAccent):
+    """Resolve homographs regardless of initial capitalization.
+
+    Upstream ``RUAccent._process_omographs`` queries ``self.omographs.get(word)`` with raw case
+    against a lower-case table, so capitalized sentence-initial homographs ("Готов?", "Порой...",
+    "Кому...", "Стоит...") skip the classifier and fall back to an arbitrary single dictionary
+    stress ("Г+отов?", "П+орой", "К+ому"). Lower-casing the lookup and the ``<w>...</w>`` focus
+    token matches how the classifier was trained while keeping the original word casing.
+
+    Precedence: a word in ``custom_dict`` (the module's ``cust_dict`` plus the approved
+    ``stress.json`` dictionary that ``voiceover/engine.py`` adds) gets its stress right here, in
+    any letter case. So such an override wins over the homograph classifier, and it also survives
+    a ``NO_STRESS`` verdict of the stress-usage predictor, which would otherwise leave the word
+    unmarked (``fill_dictionary_stress`` does not mark homographs either).
+    """
+
+    def _process_omographs(self, text: List[str]) -> List[str]:
+        splitted_text = list(text)
+        found: List[Dict[str, Any]] = []
+        hypotheses: List[List[str]] = []
+        custom: Dict[str, str] = getattr(self, "custom_dict", None) or {}
+        omographs: Dict[str, List[str]] = getattr(self, "omographs", None) or {}
+
+        for i, word in enumerate(splitted_text):
+            if "+" in word:
+                continue
+            lower = word.lower()
+            if lower in custom:
+                splitted_text[i] = _apply_stress_case(word, custom[lower])
+                continue
+            variants = omographs.get(lower)
+            if variants:
+                found.append({"word": word, "lower": lower, "variants": variants, "position": i})
+                hypotheses.append(variants)
+
+        if found:
+            texts_batch: List[str] = []
+            hypotheses_batch = [val for sublist in hypotheses for val in sublist]
+            num_hypotheses = [len(v) for v in hypotheses]
+
+            for item in found:
+                position = item["position"]
+                saved = splitted_text[position]
+                splitted_text[position] = f" <w>{item['lower']}</w> "
+                joined = self.delete_spaces_before_punc(" ".join(splitted_text))
+                for _ in range(len(item["variants"])):
+                    texts_batch.append(joined)
+                splitted_text[position] = saved
+
+            cls_batch = self.omograph_model.classify(texts_batch, hypotheses_batch, num_hypotheses)
+            for cls_index, item in enumerate(found):
+                position = item["position"]
+                splitted_text[position] = _apply_stress_case(item["word"], cls_batch[cls_index])
+        return splitted_text
+
+
 def _load_ruaccent(device: str = "cpu") -> RUAccent:
-    accentizer = RUAccent()
+    accentizer = CaseAwareRUAccent()
     accentizer.load(
         omograph_model_size="turbo3.1",
         use_dictionary=True,

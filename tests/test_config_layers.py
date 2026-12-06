@@ -171,11 +171,17 @@ def test_episode_voiceover_policy_matches_shared_helper(tmp_path: Path) -> None:
     assert generated["policy"] == config.effective_voiceover_policy(stt, vo)
 
 
-def test_f5_rescue_setting_reaches_the_engine_config_and_is_on(tmp_path: Path) -> None:
+def test_f5_rescue_setting_reaches_the_engine_config_and_is_on(tmp_path: Path,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt import donor_cast
+    from tests.test_donor_integration import make_library
     from voiceover import engine_f5
 
     stt = json.loads((ROOT / "stt_config.json").read_text(encoding="utf-8"))
     assert stt["voiceover"]["engines"]["f5"]["rescue"] is True
+    # a temporary donor library: never the models/espeech_donors of this machine
+    monkeypatch.setattr(donor_cast, "active_embedding_sha256", lambda *args, **kwargs: "")
+    stt["voiceover"]["engines"]["f5"]["donors_dir"] = str(make_library(tmp_path / "lib" / "espeech_donors"))
     episode = run.Episode(Path("/Survivor/Season_20/S20E01.mkv"), tmp_path,
                           argparse.Namespace(season_glossary=None, force=None, engine="f5"), stt)
     refs = {"female": str(tmp_path / "f.wav"), "male": str(tmp_path / "m.wav")}

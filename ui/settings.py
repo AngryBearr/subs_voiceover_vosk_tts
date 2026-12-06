@@ -152,8 +152,14 @@ SETTINGS: list[Setting] = [
     Setting(("voiceover", "host_voice"), "Голос ведущего в дорожках Vosk и TeraTTS (TeraTTS)", "voice", "Озвучка",
             info="Пусто: ведущий говорит мужским голосом дорожки. В дорожке героев у него свой голос", nullable=True),
     Setting(("voiceover", "engines", "f5", "fallback"), "ESpeech: голос людей без образца", "choice", "Озвучка",
-            {"Голоса TeraTTS (выше)": "teratts", "Клон голоса Vosk": "vosk",
-             "Голоса-доноры ESpeech (без TeraTTS)": "donor"}),
+            {"Голоса-доноры ESpeech (без TeraTTS)": "donor", "Голоса TeraTTS (выше)": "teratts",
+             "Клон голоса Vosk": "vosk"}),
+    Setting(("voiceover", "engines", "f5", "own_voice", "split_mixed"),
+            "ESpeech: делить спикера, в котором смешались голоса, по репликам", "bool", "Озвучка",
+            info="Если под одним спикером оказались разные люди, каждая реплика получает голос своего человека"),
+    Setting(("voiceover", "engines", "f5", "resolve_gender_by_voice"),
+            "ESpeech: голос реплики по слышимому полу (если пол героя не совпал с голосом)", "bool", "Озвучка",
+            info="Реплику, которую явно сказал человек другого пола, озвучивает подходящий голос, а не голос героя"),
     Setting(("voiceover", "engines", "f5", "nfe"), "ESpeech: качество", "choice", "Озвучка",
             {"32 шага (лучше)": 32, "7 шагов (в 2 раза быстрее, на слух почти так же)": 7}),
     Setting(("mix", "subtitles"), "Вшивать русские субтитры", "bool", "Сведение"),
@@ -197,7 +203,10 @@ FALLBACKS: dict[tuple[str, ...], Any] = {("line_gender", "enabled"): True, ("lin
                                          ("on_screen", "voice"): "text", ("dub", "interjections"): "overlap",
                                          ("fill", "enabled"): True, ("crowd", "enabled"): True,
                                          ("on_screen", "neutral_gender"): "male", ("on_screen", "track"): True,
-                                         ("on_screen", "burn_in_when_compressing"): False}
+                                         ("on_screen", "burn_in_when_compressing"): False,
+                                         ("voiceover", "engines", "f5", "fallback"): "donor",
+                                         ("voiceover", "engines", "f5", "own_voice", "split_mixed"): True,
+                                         ("voiceover", "engines", "f5", "resolve_gender_by_voice"): True}
 
 
 def teratts_styles() -> set[str]:

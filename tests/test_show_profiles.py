@@ -39,7 +39,7 @@ def test_apply_show_merges_a_copy() -> None:
     merged = apply_show(CONFIG, "amazing race")
     assert merged["voice_bank"] == {"enabled": True, "identities": True, "stitch": True}
     assert merged["voiceover"]["engines"]["f5"]["standin_pool"]["male"][0] == "teratts:ru_m5"
-    assert merged["voiceover"]["engines"]["f5"]["fallback"] == "teratts"
+    assert merged["voiceover"]["engines"]["f5"]["fallback"] == "donor"
     assert CONFIG == before
     assert apply_show(CONFIG, None) is CONFIG
 

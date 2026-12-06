@@ -66,6 +66,9 @@ log = logging.getLogger(__name__)
 REF_PREFIX = "ref:"
 MANNER_SEP = "@"
 MANIFEST_NAME = "donors_manifest.json"
+MISSING_LIBRARY_HINT = ("link the shared models: bash scripts/link_shared.sh; or build it: "
+                        "python -m stt.donor_build; or set voiceover.engines.f5.fallback to \"teratts\" "
+                        "and crowd.f5_native to false")
 SCHEMA_V1 = "espeech-donors-v1"
 SCHEMA_V2 = "espeech-donors-v2"
 SCHEMA = SCHEMA_V2  # what stt.donor_build writes
@@ -485,7 +488,7 @@ class DonorLibrary:
         manifest = folder / MANIFEST_NAME
         if not manifest.is_file():
             raise FileNotFoundError(f"donor library manifest not found: {manifest} "
-                                    "(build it: python -m stt.donor_build)")
+                                    f"({MISSING_LIBRARY_HINT})")
         try:
             data = json.loads(manifest.read_text(encoding="utf-8"))
         except json.JSONDecodeError as error:
@@ -679,7 +682,8 @@ class DonorLibrary:
         try:
             stat = manifest.stat()
         except FileNotFoundError:
-            raise FileNotFoundError(f"donor library manifest not found: {manifest}") from None
+            raise FileNotFoundError(f"donor library manifest not found: {manifest} "
+                                    f"({MISSING_LIBRARY_HINT})") from None
         key = (str(folder), stat.st_mtime_ns, stat.st_size)
         library = _CACHE.get(key)
         if library is None:

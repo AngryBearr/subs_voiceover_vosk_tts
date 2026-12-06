@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
+from stt import preflight
 from stt import progress as stt_progress
 from stt.config import apply_preset, apply_show, show_of
 from stt.run import dotenv
@@ -273,7 +274,9 @@ def _setting_rows(config_std: dict[str, Any], config_global: dict[str, Any], res
     return rows
 
 
-def _env_info(results: Path) -> dict[str, Any]:
+def _env_info(results: Path, f5_config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Environments, GPU, keys, disk and the ESpeech donor library (``voiceover.engines.f5.donors_dir`` of
+    ``f5_config``, else the default ``models/espeech_donors``) that a run of this season can use."""
     gpu = None
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,memory.free",
@@ -308,7 +311,9 @@ def _env_info(results: Path) -> dict[str, Any]:
             "xvoice_env": (REPO_ROOT / "xvoice_env" / "bin" / "python").is_file(),
             "diarizen_env": (REPO_ROOT / "diarizen_env" / "bin" / "python").is_file(),
             "lava_env": (REPO_ROOT / "lava_env" / "bin" / "python").is_file(), "gpu": gpu, "keys": keys,
-            "opencode": opencode, "disk_free_gb": free_gb}
+            "opencode": opencode, "disk_free_gb": free_gb,
+            "espeech_donors": preflight.donor_library_error(
+                preflight.donors_dir(REPO_ROOT, f5_config or {}) / preflight.DONORS_MANIFEST) is None}
 
 
 def ui_url(port: int = UI_PORT) -> str:
@@ -368,7 +373,7 @@ def cmd_show(args: argparse.Namespace) -> dict[str, Any]:
                    "settings": _flatten((p or {}).get("settings") or {})}
                   for name, p in (effective.get("shows") or {}).items()],
         "launch_defaults": _launch_defaults(effective),
-        "env": _env_info(season.results),
+        "env": _env_info(season.results, f5_config=((effective.get("voiceover") or {}).get("engines") or {}).get("f5")),
         "running": running(),
         "ui": {"url": ui_url(), "running": ui_running()},
     }

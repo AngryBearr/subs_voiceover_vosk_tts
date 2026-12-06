@@ -676,9 +676,20 @@ A Russian line must not run ahead of the English speech. What keeps it in sync:
   ESpeech swallows short words (и, в, да) more than the other engines; since 28.10 its takes start
   with "— ", get 0.3 s more length and are synthesised again while a word of the text, short ones
   included, is not heard (lines losing a word 40% -> 19% on 300 S29 lines; `docs/history.md` §7).
-  People without a voice-bank clip (unnamed voices, crowds) are spoken by TeraTTS in the ESpeech
-  track (`"fallback": "teratts"` in the f5 engine: the TeraTTS voices of the config, ru_f1+ru_f2 /
-  ru_m5) instead of a Vosk sentence cloned by F5; the F5 calibration still probes the Vosk clip.
+  People without a voice-bank clip or own-voice sample (cameos, short tails) are spoken by native
+  Russian studio donor twins in the ESpeech track (`"fallback": "donor"` by default since Wave 5:
+  0% TeraTTS, matched from `models/espeech_donors` by Voice Twin v2 against the episode's vocal stem
+  while staying away from the leads' voices). `"fallback": "teratts"` (the TeraTTS voices of the
+  config, ru_f1+ru_f2 / ru_m5) and `"fallback": "vosk"` (a Vosk sentence cloned by F5) remain
+  available as opt-in legacy modes (the `previous` preset uses `teratts`). The F5 calibration probes the default
+  male donor of the library in donor mode and the Vosk clip in the legacy modes. `stt.run` stops at the start when
+  donor mode (or `crowd.f5_native`) needs the library and its `donors_manifest.json` is missing (link the shared
+  folder, build it with `stt.donor_build`, or switch to `teratts`).
+  **Rerun of an older ESpeech episode.** The dubbing script remembers the voice policy it was made with
+  (`.stages/dub.f5.policy`); an episode voiced before donor mode has no such stamp, so a new `stt.run` with the
+  defaults rebuilds its ESpeech script and re-voices it with donors (and the split / gender-by-voice lines below).
+  To keep the old voices, run it with `--preset previous` (or `fallback: "teratts"`, `split_mixed` and
+  `resolve_gender_by_voice` off).
   S29E06 voiced so (with DiariZen and the short-word fix): character errors 1.65% -> 1.03%, lines
   over the flag 12 -> 5, lost first words 62 -> 37 of ~600 lines.
   **Stand-in pool.** A season person (named, or a voice identity `V03`) without a clip gets a stand-in voice of
@@ -687,7 +698,11 @@ A Russian line must not run ahead of the English speech. What keeps it in sync:
   F5) or a path to a WAV clip (transcript in the `.txt` beside it). The voice with the fewest people so far is taken
   (ties: pool order) and kept in `<season>.references/standins.json`, so a person sounds the same in every episode
   of the season; a person who later gets a clip switches to it. No pool: the generic voice, as before. Clusters
-  with neither name nor identity stay on the generic voice.
+  with neither name nor identity stay on the generic voice. The pool is used only in the legacy `teratts` / `vosk`
+  modes: in donor mode a season person gets a matched donor instead (an old `teratts:` entry of `standins.json` is
+  migrated to a donor). Without a season voice bank (`voice_bank.enabled: false`, the movie profile)
+  `standins.json` is neither read nor written, so unrelated films in one folder never share a voice for people of
+  the same name.
   **Own voice (on by default since 21.11).** `voiceover.engines.f5.own_voice` = `{"enabled": true, "max_s": 10.0,
   "min_s": 1.0, "takes": 6}` (`min_s` 1.0 since 21.11: a 1 s prompt still gives similarity 0.37 / 0.30 against 0.14 / 0.06
   of the generic voice). With `enabled`, a male or female speaker who is still on the generic voice (no clip,
@@ -726,7 +741,7 @@ A Russian line must not run ahead of the English speech. What keeps it in sync:
   `<episode>/own_voice/<sid>.wav` (prompt) + `.json` (ranges, cosines, the `sample` block with the text, scores and the
   prompt's hash) and `<sid>.ru.wav` + `<sid>.ru.txt` (the Russian sample); the same prompt and text reuse the sample
   without running X-Voice again. `stt.run` stops at the start without `xvoice_env` when the option is on (preflight).
-  **Split of mixed speakers (`own_voice.split_mixed`, off by default).** With `"split_mixed": true` (and `enabled`)
+  **Split of mixed speakers (`own_voice.split_mixed`, on by default).** With `"split_mixed": true` (and `enabled`)
   a speaker cluster that holds several people is split per line (`stt/voice_split.py`) instead of getting one
   fallback voice. Triggers: the own voice failed as mixed (`mixed_skipped`); a speaker of unknown gender whose lines
   hold several voices (`unknown_heterogeneous`; one that is one voice simply gets an own voice); a built own voice that
@@ -739,7 +754,7 @@ A Russian line must not run ahead of the English speech. What keeps it in sync:
   donor mode, else the generic voice of their gender). Per-line voices go to `cue_voices.f5.json` (read by `stt.dub`
   and the line preview; a line a person fixed keeps the fix), the decisions to `own_voice/split.json`. Off: nothing
   of this runs and `dub.ru.f5.json` is byte-identical.
-  **Lines heard as the other gender (`voiceover.engines.f5.resolve_gender_by_voice`, off by default).** A line that
+  **Lines heard as the other gender (`voiceover.engines.f5.resolve_gender_by_voice`, on by default).** A line that
   `stt.line_gender` flipped to the other gender by its voice (`gender_by_voice`) normally loses its speaker's voice and
   gets a donor twin (donor mode) or the generic voice of the new gender. With `"resolve_gender_by_voice": true` each
   such line is compared (`stt/gender_resolve.py`, resnet293-ft prints shared with `stt.voice_audit` in
@@ -1130,11 +1145,12 @@ invented lines, unheard SDH cues now covered).
    `subs_env/bin/python -m stt.video_compress <video.ru.mkv> --target-gb 2` writes `<stem>.small.mkv` next to it (all
    audio and subtitle streams kept, AAC copied, others to stereo AAC 160k; the input is never changed);
    `--sample-minute 10 --sample-seconds 60` writes a `.sample.mkv` piece to judge the quality.
-6. The shout layer (`"crowd": {"enabled": true, "solo": true, "voices": 1, "gain_db": -3.0}`, on by default
+6. The shout layer (`"crowd": {"enabled": true, "solo": true, "voices": 1, "gain_db": -3.0, "f5_native": true}`, on by default
    since 10.11; `stt.crowd`): the interjections `stt.dub` left out come back on a layer of their own, added to the
    mix after the ducking (3 dB under the voice-over, the original is not lowered for them): skipped interjections
    within 2 s form a group whose longest Russian line is said by the engine's generic voice of the group's gender
-   (the neutral voice when nobody's gender is known; in the ESpeech track its TeraTTS fallback voice). `"solo":
+   (the neutral voice when nobody's gender is known; in the ESpeech track a native ESpeech studio donor with
+   `"f5_native": true`, or its TeraTTS fallback voice with `"f5_native": false`). `"solo":
    false` is the old experimental crowd layer: only crowds (two or more speakers, or a chant such as "Go, go,
    go!"), `"voices": 3` says them by three voices at once with 70 ms offsets.
 

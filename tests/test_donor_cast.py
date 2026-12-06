@@ -1726,3 +1726,12 @@ def test_migrated_standin_takes_the_new_gender(lib: DonorLibrary, tmp_path: Path
                                                            standins=standins, cards=cards, subs=subs)
     assert changed and lib.get(donor_cast.parse_ref_id(mapping["S1"])).gender == "female"
     assert standins["Pat Smith"]["gender"] == "female" and standins["Pat Smith"]["migrated_from"] == "ref:m01_keith"
+
+
+def test_cached_missing_manifest_explains_the_fix(tmp_path: Path) -> None:
+    for load in (DonorLibrary.cached, DonorLibrary.load):
+        with pytest.raises(FileNotFoundError) as error:
+            load(tmp_path / "nowhere")
+        text = str(error.value)
+        assert "donors_manifest.json" in text and "link_shared.sh" in text and "stt.donor_build" in text
+        assert "teratts" in text
