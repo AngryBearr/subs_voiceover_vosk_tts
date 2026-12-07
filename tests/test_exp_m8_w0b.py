@@ -255,6 +255,12 @@ def test_manner_picker_floor_defects_and_continuity_tie() -> None:
     assert w0b.manner_picker(takes[2:5], 0.72) is None
     assert w0b.manner_picker([_take(1, 0.4, 0.6), _take(2, 0.9, 0.6)], None)["id"] == "t2"  # no target: most aroused
     assert w0b.manner_picker([_take(1, 0.2, 0.9), _take(2, 0.6, 0.5)], 0.65)["id"] == "t2"
+    # Expressive takes check same-mood identity (cos_to_expr_ref >= 0.35) + continuity guard (cos_to_calm >= 0.25)
+    lois_ok = {**_take(10, 0.76, 0.31), "condition": "expr_s2_tuned", "cos_to_expr_ref": 0.44}
+    cirie_bad = {**_take(11, 0.77, 0.10), "condition": "expr_s2_tuned", "cos_to_expr_ref": 0.30}
+    low_expr = {**_take(12, 0.78, 0.30), "condition": "expr_s2_tuned", "cos_to_expr_ref": 0.32}
+    assert w0b.manner_picker([lois_ok, cirie_bad, low_expr], 0.77)["id"] == "t10"
+    assert w0b.manner_picker([cirie_bad, low_expr], 0.77) is None
 
 
 def test_d_best_take_only_among_passing_takes() -> None:

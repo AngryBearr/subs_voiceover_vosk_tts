@@ -100,6 +100,8 @@ CENTROID_CUES = 12
 SOFT_DELTA, SOFT_VOICED = -0.08, 0.45  # a soft / whispered line: low arousal and little voicing
 VOCALS_MIN_DB = -12.0  # separated vocals this much quieter than the raw clip lost the speech: the raw clip is used
 MANNER_MIN_COS = 0.45
+MANNER_MIN_EXPR_COS = 0.35  # same-mood identity floor (matches stt.ru_samples.MIN_SIMILARITY)
+MANNER_MIN_CALM_COS = 0.25  # cross-mood continuity guard (rejects leaked wrong speakers like cos 0.10)
 MANNER_TIE = 0.02  # takes this close in arousal distance are tied; the one nearest to the calm voice wins
 REF_PEAK = 10 ** (-3.0 / 20)
 SOLO_LUFS, SCENE_LUFS = -18.0, -16.0
@@ -488,11 +490,21 @@ def prod_picker(takes: Sequence[dict[str, Any]], manner_key: str = "manner_sim_t
 
 
 def manner_floor(take: Mapping[str, Any]) -> bool:
-    """The quality floor of the manner pick: understood, of sane length, still the person's voice."""
-    cer, speech, cos = num(take.get("cer")), num(take.get("speech_s")), num(take.get("cos_to_calm"))
-    return (cer is not None and cer <= HARD_MAX_CER and speech is not None
-            and HARD_MIN_SPEECH_S <= speech <= HARD_MAX_SPEECH_S and cos is not None and cos >= MANNER_MIN_COS
-            and num(take.get("arousal")) is not None)
+    """The quality floor of the manner pick: understood, of sane length, still the person's voice.
+
+    For expressive takes with a measured same-mood cosine (``cos_to_expr_ref``), require same-mood identity
+    (``>= MANNER_MIN_EXPR_COS``) plus a cross-mood continuity guard against the calm centroid
+    (``>= MANNER_MIN_CALM_COS``), because emotional speech shifts speaker embeddings (Risk R2). Otherwise fall
+    back to ``cos_to_calm >= MANNER_MIN_COS``."""
+    cer, speech, cos_calm = num(take.get("cer")), num(take.get("speech_s")), num(take.get("cos_to_calm"))
+    if (cer is None or cer > HARD_MAX_CER or speech is None
+            or not (HARD_MIN_SPEECH_S <= speech <= HARD_MAX_SPEECH_S)
+            or cos_calm is None or num(take.get("arousal")) is None):
+        return False
+    cos_expr = num(take.get("cos_to_expr_ref"))
+    if cos_expr is not None and str(take.get("condition") or "").startswith("expr"):
+        return cos_expr >= MANNER_MIN_EXPR_COS and cos_calm >= MANNER_MIN_CALM_COS
+    return cos_calm >= MANNER_MIN_COS
 
 
 def manner_picker(takes: Sequence[dict[str, Any]], target_arousal: float | None) -> dict[str, Any] | None:
@@ -1063,12 +1075,22 @@ def stage_espeech(out_dir: Path, selection: Mapping[str, Any], xvoice: Mapping[s
         for item in job["items"]:
             Path(item["out_wav"]).parent.mkdir(parents=True, exist_ok=True)
             take = Path(item["out_wav"]).with_suffix(".take.json")
-            if not force and take.is_file() and Path(item["out_wav"]).is_file():
-                results[item["key"]] = load_json(take)  # finished by an interrupted run
+            ref_tag = Path(item["out_wav"]).with_suffix(".ref_id")
+            ref_p = Path(item["ref_wav"])
+            expected_ref = f"{ref_p}|{ref_p.stat().st_mtime_ns}|{ref_p.stat().st_size}" if ref_p.is_file() else str(ref_p)
+            same_ref = ref_tag.is_file() and ref_tag.read_text(encoding="utf-8").strip() == expected_ref
+            if not force and take.is_file() and Path(item["out_wav"]).is_file() and same_ref:
+                results[item["key"]] = load_json(take)  # finished by an interrupted run with the same ref
             else:
                 todo.append(item)
         if todo:
-            results.update({r["key"]: r for r in runner({**job, "items": todo}, out_dir / "espeech" / f"job{n}")})
+            done_map = {r["key"]: r for r in runner({**job, "items": todo}, out_dir / "espeech" / f"job{n}")}
+            results.update(done_map)
+            for item in todo:
+                if not (done_map.get(item["key"]) or {}).get("error") and Path(item["out_wav"]).is_file():
+                    ref_p = Path(item["ref_wav"])
+                    expected_ref = f"{ref_p}|{ref_p.stat().st_mtime_ns}|{ref_p.stat().st_size}" if ref_p.is_file() else str(ref_p)
+                    Path(item["out_wav"]).with_suffix(".ref_id").write_text(expected_ref, encoding="utf-8")
     scored: dict[str, dict[str, Any]] = {}
     for item in items:
         result = results.get(item["key"]) or {"error": "no result from the F5 worker"}
