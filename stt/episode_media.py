@@ -138,6 +138,18 @@ class MediaMixin:
         return target if target.exists() else None
 
 
+    def original_language(self) -> str:
+        """Language of the original speech (``show.source_lang``), lower case (``"EN"`` is English; "en" without a
+        profile): picks the original's audio stream of a video with several (``stt.audio.select_audio_stream``) for
+        the transcript, mix and finished video, and is the source language of the voice samples. The one helper of
+        the episode (``VoiceoverMixin._source_lang`` is this)."""
+        profile = getattr(self, "profile", None)
+        if profile is None and getattr(self, "config", None) is not None:
+            from stt.shows import ShowProfile
+
+            profile = ShowProfile.from_config(self.config)  # type: ignore[attr-defined]
+        return str(getattr(profile, "source_lang", None) or "en").strip().lower() or "en"
+
     def track(self, engine: str) -> Path:
         """The engine's finished voice-over mix (AAC), kept for the videos."""
         return self.out / f"{self.media.stem}.ru.{engine}.m4a"
@@ -181,7 +193,7 @@ class MediaMixin:
         mix.mux_tracks(self.media, tracks, out, srt, self.args.start or 0.0, self.args.duration,
                        video_source=video_source,
                        original_audio_kbps=int(video_cfg.get("original_audio_kbps", 160)) if video_source else None,
-                       onscreen_ass=onscreen_ass, fonts=fonts)
+                       onscreen_ass=onscreen_ass, fonts=fonts, source_lang=self.original_language())
         log.info("[%s] %s: %s", self.media.stem, out, ", ".join(engines))
         if video_source:
             log.info("[%s] finished video %.2f GB", self.media.stem, out.stat().st_size / 1e9)
@@ -313,6 +325,8 @@ class MediaMixin:
         voice = self.widened_track(self.vo_dir / "export" / "track.wav")
         argv = [str(self.media), str(voice), "--out", str(out_wav),
                 "--duck-db", str(cfg["duck_db"])]
+        # the original in the show's language: a film with a Russian dub as its first track mixes over the English
+        argv += ["--source-lang", self.original_language()]
         if not self.args.start and not self.args.duration:
             argv.append("--full-duration")
         if cfg.get("duck") == "voices":  # lower only the original voices, keep music and effects

@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from stt.audio import load_audio
+from stt.audio import audio_stream_index, load_audio
 from stt.mix import _resample, finish_mix, mix
 from utils.ffmpeg import ffmpeg_exe
 
@@ -46,6 +46,18 @@ def _read_voice(path: Path, start_s: float, seconds: float, rate: int) -> np.nda
         return _resample(voice, f.samplerate, rate) if f.samplerate != rate else voice
 
 
+def _original_stream(episode_dir: Path, media: Path, language: str | None) -> int:
+    """The audio stream of the original to mix over: the one in ``language`` (``show.source_lang``), else the one
+    the episode's ``audio.wav`` was decoded from (``source.json["audio_stream"]``; 0, the first)."""
+    if language:
+        return audio_stream_index(media, language)
+    try:
+        source = json.loads((Path(episode_dir) / "source.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    return int(source.get("audio_stream") or 0) if isinstance(source, dict) else 0
+
+
 def _separator_device() -> str:
     """The graphics card when it has room next to a running job, else the processor."""
     try:
@@ -60,11 +72,11 @@ def _separator_device() -> str:
 
 def render_preview(episode_dir: Path, media: Path, engine: str, start_s: float, seconds: float,
                    voice_gain_db: float, duck_db: float, rest_duck_db: float, loudness_lufs: float | None,
-                   out: Path, duck: str | None = None) -> Path:
+                   out: Path, duck: str | None = None, language: str | None = None) -> Path:
     """Mix ``seconds`` of the episode from ``start_s`` and write them to the WAV ``out``.
 
     ``duck``: "voices" (only the original voices go down, needs the voice separation) or "all"; default
-    ``mix.duck`` of the config."""
+    ``mix.duck`` of the config. ``language``: the original's audio stream in that language (``_original_stream``)."""
     track = voice_track(episode_dir, engine)
     if not track.is_file():
         raise FileNotFoundError(f"No voice-over track of {engine}: {track}")
@@ -72,7 +84,8 @@ def render_preview(episode_dir: Path, media: Path, engine: str, start_s: float, 
         from stt.run import REPO_ROOT, load_config
 
         duck = str((load_config(REPO_ROOT / "stt_config.json").get("mix") or {}).get("duck", "voices"))
-    original = load_audio(media, start=start_s, duration=seconds, sample_rate=RATE, channels=2)
+    original = load_audio(media, start=start_s, duration=seconds, sample_rate=RATE, channels=2,
+                          stream=_original_stream(episode_dir, media, language))
     voice = _read_voice(track, start_s, seconds, RATE)
     stem = None
     if duck == "voices":
@@ -117,17 +130,20 @@ def best_window(voice_db: np.ndarray, bed_db: np.ndarray, seconds: float) -> flo
     return round(float(np.argmax(sums)) * FRAME_S, 1)
 
 
-def loudest_spot(episode_dir: Path, media: Path, engine: str, seconds: float = 45.0) -> float:
+def loudest_spot(episode_dir: Path, media: Path, engine: str, seconds: float = 45.0,
+                 language: str | None = None) -> float:
     """Start time (s) of the ``seconds`` window with the most speech over the loudest original sound.
-    Cached in ``mix_spot.<engine>.json`` (per length, per voice track version)."""
+    Cached in ``mix_spot.<engine>.json`` (per length, per audio stream of the original, per voice track version;
+    the first stream keeps the plain length as its key, as before)."""
     track = voice_track(episode_dir, engine)
     cache = episode_dir / f"mix_spot.{engine}.json"
-    key, stamp = str(seconds), track.stat().st_mtime
+    stream = _original_stream(episode_dir, media, language)
+    key, stamp = (f"{seconds}:a:{stream}" if stream else str(seconds)), track.stat().st_mtime
     saved = json.loads(cache.read_text(encoding="utf-8")) if cache.is_file() else {}
     if saved.get("track_mtime") == stamp and key in saved.get("spots", {}):
         return float(saved["spots"][key])
     voice = _read_voice(track, 0.0, 1e9, SPOT_RATE)
-    original = load_audio(media, sample_rate=SPOT_RATE, channels=1)
+    original = load_audio(media, sample_rate=SPOT_RATE, channels=1, stream=stream)
     spot = best_window(_frame_db(voice), _frame_db(original), seconds)
     spots = saved.get("spots", {}) if saved.get("track_mtime") == stamp else {}
     cache.write_text(json.dumps({"track_mtime": stamp, "spots": {**spots, key: spot}}), encoding="utf-8")
@@ -146,13 +162,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--rest-duck-db", type=float, default=6.0)
     parser.add_argument("--loudness-lufs", type=float, default=None)
     parser.add_argument("--duck", choices=["voices", "all"], default=None)
+    parser.add_argument("--source-lang", default=None,
+                        help="Language of the original (show.source_lang): mix over its audio stream (default: the "
+                             "stream the episode was transcribed from)")
     parser.add_argument("--out", required=True)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
     episode, media = Path(args.episode), Path(args.media)
-    start = args.start if args.start is not None else loudest_spot(episode, media, args.engine, args.seconds)
+    start = args.start if args.start is not None else loudest_spot(episode, media, args.engine, args.seconds,
+                                                                    args.source_lang)
     render_preview(episode, media, args.engine, start, args.seconds, args.voice_gain_db, args.duck_db,
-                   args.rest_duck_db, args.loudness_lufs, Path(args.out), args.duck)
+                   args.rest_duck_db, args.loudness_lufs, Path(args.out), args.duck, args.source_lang)
 
 
 if __name__ == "__main__":

@@ -1220,3 +1220,58 @@ def test_config_checks_demucs_recovery_and_min_similarity() -> None:
         for group in ("presets", "shows"):
             with pytest.raises(ValueError, match=f"{group}.x: "):
                 validate_config({group: {"x": {"settings": bad}}})
+
+
+def test_a_cached_prompt_is_cut_again_when_the_audio_stream_changes(tmp_path: Path) -> None:
+    import json
+
+    folder = _episode(tmp_path)
+    wav, meta = folder / "own_voice" / "S1.wav", folder / "own_voice" / "S1.json"
+    ranges, person = [(101.0, 104.0)], {"person_id": "P003"}
+    meta.write_text(json.dumps({"version": own_voice.FILE_VERSION, "ranges": ranges, "person": person}),
+                    encoding="utf-8")
+    assert own_voice._reusable(meta, wav, ranges, person)  # a legacy prompt (no field) is of the first stream
+    assert own_voice._reusable(meta, wav, ranges, person, 0)
+    assert not own_voice._reusable(meta, wav, ranges, person, 1)  # 0 -> 1
+    meta.write_text(json.dumps({"version": own_voice.FILE_VERSION, "ranges": ranges, "person": person,
+                                "audio_stream": 1}), encoding="utf-8")
+    assert own_voice._reusable(meta, wav, ranges, person, 1)
+    assert not own_voice._reusable(meta, wav, ranges, person, 0)  # 1 -> 0
+    assert not own_voice._reusable(meta, wav, ranges, person)
+    meta.write_text(json.dumps({"version": own_voice.FILE_VERSION, "ranges": ranges, "person": person,
+                                "audio_stream": "junk"}), encoding="utf-8")
+    assert not own_voice._reusable(meta, wav, ranges, person, 0)
+
+
+def test_the_prompt_is_cut_from_the_episode_stream_and_remade_when_it_changes(tmp_path: Path,
+                                                                               monkeypatch: Any) -> None:
+    import json
+
+    from stt import manual_clip
+
+    words = _said("hello there my friend", 101.0) + _said("it was fine today", 110.0)
+    cues = [{"index": i, "speaker": "S1", "start": int(a * 1000), "end": int(b * 1000)}
+            for i, (a, b) in enumerate([(100.9, 103.3), (109.9, 112.3)])]
+    folder, cut = _prompt_episode(tmp_path, monkeypatch, words, cues, loud=[(1.0, 3.15), (10.0, 12.15)])
+    make = manual_clip.make_manual_clip
+    streams: list[int | None] = []
+
+    def traced(media: Path, ranges: list[tuple[float, float]], out_wav: Path, **options: Any) -> Any:
+        streams.append(options.get("stream"))
+        return make(media, ranges, out_wav, **options)
+
+    monkeypatch.setattr(manual_clip, "make_manual_clip", traced)
+    source = folder / "source.json"
+    source.write_text(json.dumps({"media": "m.mkv", "start": 100.0, "audio_stream": 1}), encoding="utf-8")
+    config = {"min_s": 1.5, "max_s": 10.0}
+    meta = folder / "own_voice" / "S1.json"
+    assert own_voice.build_prompts(folder, ["S1"], config, "cpu", {}, _SpanEmbedder())
+    assert streams == [1] and json.loads(meta.read_text(encoding="utf-8"))["audio_stream"] == 1
+    own_voice.build_prompts(folder, ["S1"], config, "cpu", {}, _SpanEmbedder())
+    assert streams == [1]  # the same stream: reused
+    source.write_text(json.dumps({"media": "m.mkv", "start": 100.0}), encoding="utf-8")
+    own_voice.build_prompts(folder, ["S1"], config, "cpu", {}, _SpanEmbedder())
+    assert streams == [1, None]  # 1 -> 0: cut again, with the old call (no stream argument)
+    assert "audio_stream" not in json.loads(meta.read_text(encoding="utf-8"))
+    own_voice.build_prompts(folder, ["S1"], config, "cpu", {}, _SpanEmbedder())
+    assert streams == [1, None]

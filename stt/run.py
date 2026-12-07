@@ -117,6 +117,8 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
 
     profile: ShowProfile = ShowProfile()  # defaults for episodes made without __init__ (tests); set per video
     show: str | None = None
+    # (source.json mtime_ns and size, whether its audio stream differs from the wanted one): ``audio_stream_changed``
+    _audio_stream_change: tuple[tuple[int, int] | None, bool] | None = None
 
     def __init__(self, media: Path, out_root: Path, args: argparse.Namespace, config: dict[str, Any],
                  lock: threading.Lock | None = None) -> None:
@@ -262,6 +264,8 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
             return True
         if not all(p.exists() for p in outputs):
             return True
+        if stage == "transcribe" and self.audio_stream_changed():
+            return True
         # Other subtitles than the last assembly used: assemble again (cached stages stay). A transcript made before this
         # rule has no stamp and stays as it is: re-assembling would rerun every later stage, LLM steps included.
         if stage == "transcribe" and self.subtitle_stamp.exists():
@@ -288,6 +292,45 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
         if previous is None or not self.stamp(previous).exists():
             return False  # runs from before the marks existed
         return not mark.exists() or mark.stat().st_mtime < self.stamp(previous).stat().st_mtime
+
+    def audio_stream_changed(self) -> bool:
+        """Was ``audio.wav`` decoded from another audio stream of the video than the show's language picks now
+        (``source.json["audio_stream"]``, 0 when absent, against ``stt.audio.audio_stream_index``)? A film whose
+        transcript was made from its first track (a Russian dub) before the stream choice existed is transcribed
+        again, and every later stage follows. Checked once per episode; a video with one audio stream (or no
+        ``source.json``, or a video that cannot be read) is never a change. The answer is kept until
+        ``source.json`` changes (a new transcription rewrites it)."""
+        source_path = self.out / "source.json"
+        try:
+            stat = source_path.stat()
+            version: tuple[int, int] | None = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            version = None
+        cached = self._audio_stream_change
+        if cached is not None and cached[0] == version:
+            return bool(cached[1])
+        changed = False
+        if version is not None:
+            try:
+                source = json.loads(source_path.read_text(encoding="utf-8"))
+                used = int(source.get("audio_stream") or 0) if isinstance(source, dict) else 0
+            except (OSError, ValueError, TypeError):
+                used = None
+            if used is not None:
+                from stt.audio import audio_stream_index
+
+                try:
+                    wanted = audio_stream_index(self.media, self.original_language())
+                except (OSError, ValueError) as error:  # not a readable video (moved, a test stub): leave it be
+                    log.debug("[%s] audio stream not checked: %s", self.media.stem, error)
+                    wanted = used
+                if wanted != used:
+                    changed = True
+                    log.warning("[%s] the selected audio track changed (a:%d -> a:%d for language %r): the episode "
+                                "is transcribed again from the right track, and the later stages follow",
+                                self.media.stem, used, wanted, self.original_language())
+        self._audio_stream_change = (version, changed)
+        return changed
 
     def steps(self) -> dict[str, tuple[Any, ...]]:
         """Per stage: its function, its outputs and (optionally) the manual inputs that make it run again."""

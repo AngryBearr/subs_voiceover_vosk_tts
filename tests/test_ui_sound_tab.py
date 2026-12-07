@@ -180,7 +180,7 @@ def test_mux_uses_the_small_video_when_compression_is_on(monkeypatch: pytest.Mon
     # 2 GB over an hour, 2% kept for the container, two voice-over tracks at 192 kbps and the original at 160
     assert encoded == {"src": episode.media, "name": "video.hevc_nvenc.3811k.mkv", "bitrate": 3811, "codec": "hevc_nvenc"}
     assert muxed == {"video_source": episode.out / "video.hevc_nvenc.3811k.mkv", "original_audio_kbps": 160,
-                     "onscreen_ass": None, "fonts": []}
+                     "onscreen_ass": None, "fonts": [], "source_lang": "en"}
 
 
 def test_mux_copies_the_video_when_compression_is_off(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -196,7 +196,8 @@ def test_mux_copies_the_video_when_compression_is_off(monkeypatch: pytest.Monkey
     monkeypatch.setattr(video_compress, "encode_video", never)
     monkeypatch.setattr(stt_mix, "mux_tracks", fake_mux)
     episode.mux()
-    assert muxed == {"video_source": None, "original_audio_kbps": None, "onscreen_ass": None, "fonts": []}
+    assert muxed == {"video_source": None, "original_audio_kbps": None, "onscreen_ass": None, "fonts": [],
+                     "source_lang": "en"}
 
 
 ONSCREEN_ITEM = {"id": 0, "kind": "caption", "start": 1.0, "end": 2.0, "text": "There's a boat.", "descriptor": None,

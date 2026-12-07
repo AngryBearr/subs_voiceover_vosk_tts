@@ -425,6 +425,15 @@ def _media_offset(folder: Path) -> tuple[Path, float]:
     return Path(source["media"]), float(source.get("start") or 0.0)
 
 
+def _media_stream(folder: Path) -> int:
+    """The audio stream ``audio.wav`` was decoded from (``source.json["audio_stream"]``; 0, the first)."""
+    try:
+        source = json.loads((folder / "source.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    return int(source.get("audio_stream") or 0) if isinstance(source, dict) else 0
+
+
 def _strip_tail(wav: Path) -> float:
     """Take the 1 s of silence ``make_manual_clip`` leaves at the end off a prompt; the seconds of speech left."""
     import soundfile as sf
@@ -515,11 +524,18 @@ def prompt_text(words: list[dict[str, Any]], speaker: str, spans: list[Span]) ->
     return " ".join(str(w.get("text", "")).strip() for w in sorted(said, key=lambda w: float(w["start"]))).strip()
 
 
-def _reusable(meta: Path, wav: Path, ranges: list[Span], person: dict[str, str] | None = None) -> bool:
-    """Whether the cached prompt was cut from the same ranges for the same person (not just the same local id)."""
+def _reusable(meta: Path, wav: Path, ranges: list[Span], person: dict[str, str] | None = None,
+              stream: int = 0) -> bool:
+    """Whether the cached prompt was cut from the same ranges of the same audio stream (``audio_stream``, absent
+    for the first) for the same person (not just the same local id)."""
     old = _cached(meta)
+    try:
+        old_stream = int(old.get("audio_stream") or 0)
+    except (TypeError, ValueError):
+        return False
     return (wav.is_file() and wav.stat().st_size > 44 and old.get("version") == FILE_VERSION
             and [tuple(r) for r in old.get("ranges", [])] == [tuple(r) for r in ranges]
+            and old_stream == int(stream or 0)
             and same_person(old.get("person"), person or {}))
 
 
@@ -760,11 +776,15 @@ def _build_prompt_set_inner(episode_dir: Path, targets: list[PromptTarget], conf
             info["audio_source"] = audio_source
         if raw_reason:
             info["raw_reason"] = raw_reason
-        fresh = not _reusable(meta, wav, media_ranges, person)
+        stream = _media_stream(episode_dir)  # the stream in the show's language, when not the first
+        if stream:
+            info["audio_stream"] = stream  # the first stream keeps the metadata of earlier prompts
+        fresh = not _reusable(meta, wav, media_ranges, person, stream)
         if fresh:
             models = models or ClipModels(cut_device)
             try:
-                clip = make_manual_clip(media, media_ranges, wav, device=cut_device, text="", models=models)
+                clip = make_manual_clip(media, media_ranges, wav, device=cut_device, text="", models=models,
+                                        **({"stream": stream} if stream else {}))
             except (ValueError, FileNotFoundError) as error:
                 why[key] = status["reason"] = f"the cut failed: {error}"
                 continue

@@ -1210,12 +1210,90 @@ def _safe_name(name: str) -> str:
     return re.sub(r"[^\w.-]+", "_", name).strip("_") or "speaker"
 
 
-def _read_media(media: str, start: float, duration: float, rate: int, channels: int) -> np.ndarray:
-    """(channels, n) float32 samples of a stretch of the original video's audio."""
+def _episode_media(episode_dir: Path) -> tuple[str, int]:
+    """The episode's video and its audio stream (``source.json``: ``media``, ``audio_stream`` when not the first,
+    the stream ``stt.transcribe`` decoded for the show's language)."""
+    source = json.loads((Path(episode_dir) / "source.json").read_text(encoding="utf-8"))
+    return source["media"], int(source.get("audio_stream") or 0)
+
+
+def _episode_stream(episode_dir: Path) -> int | None:
+    """The audio stream the episode's ``audio.wav`` was decoded from (``source.json["audio_stream"]``; 0 when it
+    names none), None when there is no readable ``source.json``."""
+    try:
+        source = json.loads((Path(episode_dir) / "source.json").read_text(encoding="utf-8"))
+        return int(source.get("audio_stream") or 0) if isinstance(source, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _reference_streams(root: Path, ref: dict[str, Any]) -> dict[str, int]:
+    """``{episode: audio stream}`` of every episode an automatic reference was cut from (its episode, and the
+    pieces of a clip stitched across episodes), as the episodes' ``source.json`` say now; an episode without one
+    (moved, deleted) is left out: nothing tells its stream."""
+    episodes = [str(ref["episode"])] if ref.get("episode") else []
+    episodes += [str(p["episode"]) for p in ref.get("piece_sources") or [] if isinstance(p, dict) and p.get("episode")]
+    found = {episode: _episode_stream(root / episode) for episode in dict.fromkeys(episodes)}
+    return {episode: stream for episode, stream in found.items() if stream is not None}
+
+
+def _recorded_streams(ref: dict[str, Any]) -> dict[str, int]:
+    """``{episode: audio stream}`` a reference recorded when it was cut (``audio_stream`` of its episode,
+    ``audio_stream`` of each of its ``piece_sources``); a missing field (a clip of the first stream, or from before
+    streams were recorded) is 0."""
+    recorded: dict[str, int] = {}
+    if ref.get("episode"):
+        recorded[str(ref["episode"])] = int(ref.get("audio_stream") or 0)
+    for piece in ref.get("piece_sources") or []:
+        if isinstance(piece, dict) and piece.get("episode"):
+            recorded[str(piece["episode"])] = int(piece.get("audio_stream") or 0)
+    return recorded
+
+
+def reference_stream_change(root: Path, ref: dict[str, Any]) -> str | None:
+    """Why an automatic reference no longer matches the audio its episodes are decoded from now (e.g.
+    ``"S01E01 a:0 -> a:1"``), else None. Clips made by hand (``source: "manual"``) are never judged here."""
+    if ref.get("source") == "manual" or ref.get("manual"):
+        return None
+    recorded = _recorded_streams(ref)
+    changes = [f"{short(episode)} a:{recorded.get(episode, 0)} -> a:{now}"
+               for episode, now in _reference_streams(root, ref).items() if recorded.get(episode, 0) != now]
+    return ", ".join(changes) or None
+
+
+def _stream_fields(root: Path, best: dict[str, Any]) -> dict[str, Any]:
+    """The audio-stream fields of a new reference: ``audio_stream`` of its episode and of each piece of a clip
+    stitched across episodes, written only when not the first (references of single-stream videos stay as before)."""
+    fields: dict[str, Any] = {}
+    stream = _episode_stream(root / str(best["episode"]))
+    if stream:
+        fields["audio_stream"] = stream
+    if best.get("cross_episode"):
+        fields["piece_sources"] = [
+            {**piece, **({"audio_stream": n} if (n := _episode_stream(root / str(piece["episode"]))) else {})}
+            for piece in best["piece_sources"]]
+    return fields
+
+
+def _read_stream(media: str, stream: int, start: float, duration: float, rate: int, channels: int) -> np.ndarray:
+    """``_read_media`` of audio stream ``stream`` (the first stream keeps the old five-argument call)."""
+    if stream:
+        return _read_media(media, start, duration, rate, channels, stream)
+    return _read_media(media, start, duration, rate, channels)
+
+
+def _read_media(media: str, start: float, duration: float, rate: int, channels: int, stream: int | None = None,
+                language: str | None = None) -> np.ndarray:
+    """(channels, n) float32 samples of a stretch of the original video's audio: audio stream ``stream``
+    (``0:a:<stream>``), else with ``language`` the stream in that language (``stt.audio.select_audio_stream``),
+    else the first. An explicit ``stream`` wins over ``language``, as in ``stt.audio.load_audio``."""
+    from stt.audio import audio_stream_index
     from utils.ffmpeg import ffmpeg_exe
 
+    if stream is None:
+        stream = audio_stream_index(media, language) if language else 0
     raw = subprocess.run([ffmpeg_exe(), "-v", "error", "-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", media,
-                          "-vn", "-ac", str(channels), "-ar", str(rate), "-f", "f32le", "-"],
+                          "-map", f"0:a:{stream}", "-vn", "-ac", str(channels), "-ar", str(rate), "-f", "f32le", "-"],
                          capture_output=True, check=True).stdout
     return np.frombuffer(raw, dtype=np.float32).reshape(-1, channels).T
 
@@ -1636,14 +1714,14 @@ def stitched_best(places: list[Place], prints: list[np.ndarray], rejected: set[t
     def read(c: dict[str, Any]) -> np.ndarray:
         gap = np.zeros((2, int(SAMPLE_GAP_S * rate)), dtype=np.float32)
         sources = c.get("piece_sources") or [{"episode": c["episode"], "start": a, "end": b} for a, b in c["pieces"]]
-        media: dict[str, str] = {}
+        media: dict[str, tuple[str, int]] = {}
         parts: list[np.ndarray] = []
         for piece in sources:
             if piece["episode"] not in media:
-                source = root / piece["episode"] / "source.json"
-                media[piece["episode"]] = json.loads(source.read_text(encoding="utf-8"))["media"]
+                media[piece["episode"]] = _episode_media(root / piece["episode"])
             a, b = piece["start"], piece["end"]
-            parts += [_read_media(media[piece["episode"]], a, b - a, rate, 2), gap]
+            video, stream = media[piece["episode"]]
+            parts += [_read_stream(video, stream, a, b - a, rate, 2), gap]
         return np.concatenate(parts[:-1], axis=1)
 
     best, noisy = choose(candidates, read)
@@ -1817,8 +1895,13 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
     if missing and not only:
         kept: list[dict[str, Any]] = []
         for ref in index:
-            if ref.get("source") == "manual":
+            if ref.get("source") == "manual" or ref.get("manual"):
                 kept.append(ref)
+                continue
+            changed = reference_stream_change(bank.path.parent, ref)
+            if changed:  # cut from another audio track (e.g. the Russian dub before the original was chosen)
+                log.warning("%s: old automatic reference was cut from another audio track (%s); searching again",
+                            person_key(ref), changed)
                 continue
             try:
                 audio, sr = sf.read(str(out_dir / ref["wav"]), dtype="float32")
@@ -1976,8 +2059,8 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
             return found, noisy
 
         def read_contiguous(c: dict[str, Any]) -> np.ndarray:
-            media = json.loads((bank.path.parent / c["episode"] / "source.json").read_text(encoding="utf-8"))["media"]
-            return _read_media(media, c["start"], c["end"] - c["start"], separate.rate, 2)
+            video, stream = _episode_media(bank.path.parent / c["episode"])
+            return _read_stream(video, stream, c["start"], c["end"] - c["start"], separate.rate, 2)
 
         best, noisy = choose(passing, read_contiguous)
         why["noisy"] += noisy
@@ -2025,6 +2108,7 @@ def export_references(bank: VoiceBank, out_dir: Path, device: str = "cuda", only
                       **({"stitched": True, "pieces": best["pieces"]} if best.get("stitched") else {}),
                       **({"cross_episode": True, "piece_sources": best["piece_sources"]}
                          if best.get("cross_episode") else {}),
+                      **_stream_fields(bank.path.parent, best),
                       **({"acoustic_flags": best["acoustic_flags"]} if best.get("acoustic_flags") else {}),
                       **({"degraded": "band_limited_radio"} if best.get("hard_radio") else {}),
                       "centroid_sha1": centroid_info["sha1"]})
@@ -2103,6 +2187,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--text", default=None, help="With --manual-clip: the clip's transcript (else Whisper)")
     parser.add_argument("--gender", choices=["female", "male"], default=None,
                         help="With --manual-clip: for a person who is not in the bank")
+    parser.add_argument("--source-lang", default=None,
+                        help="With --manual-clip: language of the original speech (show.source_lang, e.g. en): for a "
+                             "video no transcribed episode names, cut from its audio stream in that language "
+                             "(default: the stream the episode was transcribed from, else the first)")
     parser.add_argument("--preview", type=Path, default=None,
                         help="With --manual-clip: only write the clip here and show text and warnings")
     parser.add_argument("--json", action="store_true",

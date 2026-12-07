@@ -197,8 +197,9 @@ def _opencode_binary(state: dict[str, Any]) -> str:
 
 
 DONORS_HINT = ("нужны для ESpeech без TeraTTS: свяжите общую папку (bash scripts/link_shared.sh), соберите доноров "
-               "(subs_env/bin/python -m stt.donor_build) либо переключите voiceover.engines.f5.fallback на "
-               "\"teratts\"; для --basic без ESpeech не требуются")
+               "(subs_env/bin/python -m stt.donor_build --candidates-json <файл> --out-dir models/espeech_donors) "
+               "либо переключите voiceover.engines.f5.fallback на \"teratts\" и crowd.f5_native на false; "
+               "для --basic без ESpeech не требуются")
 
 
 def _espeech_donors(state: dict[str, Any]) -> str:

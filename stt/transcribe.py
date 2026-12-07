@@ -194,22 +194,31 @@ def tag_music_candidates(args: argparse.Namespace, out: Path, logs: Path, audio:
     return {int(k): v for k, v in (tag_data.get("scores") or {}).items()}
 
 
-def prepare_audio(media: Path, out: Path, start: float, duration: float | None, force: bool) -> tuple[float, bool]:
+def prepare_audio(media: Path, out: Path, start: float, duration: float | None, force: bool,
+                  language: str | None = None) -> tuple[float, bool]:
     """Decode the media interval to audio.wav and compute VAD chunks.
+
+    ``language`` (the ASR language, ``show.source_lang``) picks the audio stream of a video with several
+    (``stt.audio.select_audio_stream``); a stream other than the first is recorded in ``source.json`` as
+    ``audio_stream`` (the clips of ``stt.voice_bank`` read the same one), so an ``audio.wav`` decoded from another
+    stream is decoded again while single-stream videos keep their cache.
 
     Returns (audio duration, whether audio was (re)decoded, invalidating later stages).
     """
-    from stt.audio import SAMPLE_RATE, load_audio, read_wav, save_wav
+    from stt.audio import SAMPLE_RATE, audio_stream_index, load_audio, read_wav, save_wav
     from stt.vad import asr_chunks, vad_settings
 
-    source = {"media": str(media.resolve()), "start": start, "duration": duration, "size": media.stat().st_size,
-              "vad": vad_settings()}
+    stream = audio_stream_index(media, language)
+    source: dict[str, Any] = {"media": str(media.resolve()), "start": start, "duration": duration,
+                              "size": media.stat().st_size, "vad": vad_settings()}
+    if stream:
+        source["audio_stream"] = stream
     source_path, audio_path, chunks_path = out / "source.json", out / "audio.wav", out / "chunks.json"
     if not force and source_path.exists() and audio_path.exists() and chunks_path.exists():
         if load_json(source_path) == source:
             return len(read_wav(audio_path)) / SAMPLE_RATE, False
     log.info("Decoding audio from %s", media.name)
-    save_wav(audio_path, load_audio(media, start=start, duration=duration))
+    save_wav(audio_path, load_audio(media, start=start, duration=duration, stream=stream))
     audio = read_wav(audio_path)
     save_json(chunks_path, [[round(s, 3), round(e, 3)] for s, e in asr_chunks(audio)])
     save_json(source_path, source)
@@ -326,7 +335,8 @@ def transcribe(args: argparse.Namespace) -> Path:
     stages = set(args.force or [])
     all_forced = "all" in stages or args.force == []  # bare --force recomputes everything
 
-    duration, decoded = prepare_audio(media, out, args.start, args.duration, all_forced or "audio" in stages)
+    duration, decoded = prepare_audio(media, out, args.start, args.duration, all_forced or "audio" in stages,
+                                     getattr(args, "language", None))
     all_forced = all_forced or decoded
     log.info("Audio: %.1f min", duration / 60)
     audio, chunks = str(out / "audio.wav"), str(out / "chunks.json")

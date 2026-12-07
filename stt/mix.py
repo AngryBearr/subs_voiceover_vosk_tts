@@ -29,7 +29,7 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 
-from stt.audio import load_audio
+from stt.audio import audio_stream_index, load_audio
 from utils.ffmpeg import ffmpeg_exe
 
 log = logging.getLogger("stt.mix")
@@ -524,14 +524,19 @@ def _spill_to_disk(audio: np.ndarray, folder: Path) -> tuple[np.ndarray, Path]:
         raise
 
 
-def separation_path(cache_dir: Path, media: Path, start: float, duration: float | None, sample_rate: int) -> Path:
+def separation_path(cache_dir: Path, media: Path, start: float, duration: float | None, sample_rate: int,
+                    media_stream: int = 0) -> Path:
     """File of the cached vocal stem of an interval of ``media`` (decoded at ``sample_rate``): the key holds the media's
-    identity (path, size, time), the interval, the rate, the separator and ``SEPARATION_VERSION``."""
+    identity (path, size, time), the interval, the rate, the separator and ``SEPARATION_VERSION``, and the audio stream
+    when it is not the first (``media_stream``; the first keeps the keys of earlier runs)."""
     media = Path(media).resolve()
     stat = media.stat()
-    key = json.dumps([str(media), stat.st_size, stat.st_mtime_ns, round(start, 3),
-                      None if duration is None else round(duration, 3), sample_rate, SEPARATOR_ID,
-                      SEPARATION_VERSION])
+    parts: list[Any] = [str(media), stat.st_size, stat.st_mtime_ns, round(start, 3),
+                        None if duration is None else round(duration, 3), sample_rate, SEPARATOR_ID,
+                        SEPARATION_VERSION]
+    if media_stream:
+        parts.append(f"a:{media_stream}")
+    key = json.dumps(parts)
     return cache_dir / f"voices.{hashlib.sha1(key.encode('utf-8')).hexdigest()[:16]}.npy"
 
 
@@ -634,7 +639,7 @@ def _read_vocals_meta(cache_dir: Path) -> dict[str, Any] | None:
     return meta
 
 
-_SOURCE_KEYS = ("audio_size", "audio_mtime_ns", "media_size", "media_mtime_ns", "media_path")
+_SOURCE_KEYS = ("audio_size", "audio_mtime_ns", "media_size", "media_mtime_ns", "media_path", "media_stream")
 
 
 def _same_source(old: dict[str, Any], new: dict[str, Any]) -> bool:
@@ -646,13 +651,13 @@ def _same_source(old: dict[str, Any], new: dict[str, Any]) -> bool:
 
 def write_vocals_16k(cache_dir: Path, vocals: "Stem", sample_rate: int, *, start_s: float = 0.0,
                      audio_path: Path | None = None, media_path: Path | None = None,
-                     force: bool = False) -> Path | None:
+                     force: bool = False, media_stream: int = 0) -> Path | None:
     """``cache_dir/vocals.16k.wav``: mono PCM_16 copy of a vocal stem (mono or (samples, channels), at
     ``sample_rate``, starting ``start_s`` seconds into the source) at 16 kHz, ~30 MB per hour, streamed block by
     block and written whole or not at all, with ``vocals.16k.json`` beside it: ``separation_version``, ``start_s``,
     ``duration_s``, ``sample_rate`` and the identity of the source (``audio_size`` / ``audio_mtime_ns`` of
     ``audio_path``, the separated ``audio.wav``; ``media_size`` / ``media_mtime_ns`` / ``media_path`` of
-    ``media_path``, the video the mix separated).
+    ``media_path``, the video the mix separated; ``media_stream``, its audio stream, recorded when not the first).
 
     A copy of the same source and start that is as long or longer is kept (a test piece must not replace the full
     episode's); a copy of another start or source, one without (readable) metadata, or ``force`` is replaced, the
@@ -674,6 +679,8 @@ def write_vocals_16k(cache_dir: Path, vocals: "Stem", sample_rate: int, *, start
         if media_path is not None and Path(media_path).exists():
             meta.update(_identity(Path(media_path), "media"))
             meta["media_path"] = str(Path(media_path).resolve())
+            if media_stream:
+                meta["media_stream"] = int(media_stream)
     except OSError as error:
         log.warning("Could not write %s: %s", wav, error)
         return None
@@ -737,6 +744,8 @@ def _source_matches(meta: dict[str, Any], audio_path: Path | None) -> bool:
             start = _number(source.get("start") or 0.0)
             if start is None or abs(start - float(meta["start_s"])) > VOCALS_START_TOLERANCE_S:
                 return False
+            if int(source.get("audio_stream") or 0) != int(meta.get("media_stream") or 0):
+                return False  # separated from another audio stream of the video
     return True
 
 
@@ -777,6 +786,31 @@ def _mono_resampled(audio: "Stem", rate: int, target_rate: int, n_samples: int) 
     return out
 
 
+def _verified_npy_names(cache_dir: Path, audio_path: Path | None, expected_start_s: float,
+                        npy_rate: int) -> set[str] | None:
+    """Names of the ``*.npy`` stems in ``cache_dir`` that may stand for the episode of ``audio_path``.
+
+    None (any stem of the right duration, as before) without ``audio_path`` or without a ``source.json`` beside it.
+    With one, only the stems ``separation_path`` names for its video and audio stream (``audio_stream``; full
+    episode, at ``expected_start_s`` or the recorded start, at ``npy_rate``): a stem of another audio stream of the
+    same length must never pass. An unreadable ``source.json`` or a missing video gives the empty set."""
+    if audio_path is None:
+        return None
+    source_path = Path(audio_path).parent / "source.json"
+    if not source_path.exists():
+        return None
+    try:
+        source = json.loads(source_path.read_text(encoding="utf-8"))
+        media = Path(str(source["media"]))
+        stream = int(source.get("audio_stream") or 0)
+        starts = {float(expected_start_s), float(source.get("start") or 0.0)}
+        return {separation_path(cache_dir, media, start, None, npy_rate, stream).name for start in starts}
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        log.info("Cached voices in %s not checked against %s (%s): no .npy stem is used", cache_dir, source_path,
+                 error)
+        return set()
+
+
 def load_cached_vocals_mono(cache_dir: Path, target_rate: int, n_samples: int, *, expected_start_s: float = 0.0,
                             audio_path: Path | None = None, npy_rate: int = 48000,
                             tolerance_s: float = 2.0) -> np.ndarray | None:
@@ -788,7 +822,9 @@ def load_cached_vocals_mono(cache_dir: Path, target_rate: int, n_samples: int, *
     and is of the same source as ``audio_path`` (the episode's ``audio.wav``: its size and time, or the size and
     start of the ``source.json`` beside it). A copy without metadata is used only with ``expected_start_s == 0``
     and no ``audio_path``. Otherwise the newest ``*.npy`` stem (assumed at ``npy_rate``, the mix's rate) of the
-    right duration, read block by block."""
+    right duration, read block by block; with a ``source.json`` beside ``audio_path`` only a stem whose name
+    ``separation_path`` gives for its video and audio stream (``_verified_npy_names``: a full-episode separation),
+    never one of another audio stream that happens to be as long."""
     cache_dir = Path(cache_dir)
     want = n_samples / target_rate
     wav = cache_dir / VOCALS_16K
@@ -804,9 +840,12 @@ def load_cached_vocals_mono(cache_dir: Path, target_rate: int, n_samples: int, *
                 log.warning("Cached vocals %s unreadable: %s", wav, error)
     if not cache_dir.is_dir():
         return None
+    allowed = _verified_npy_names(cache_dir, audio_path, expected_start_s, npy_rate)
     for npy in sorted(cache_dir.glob("*.npy"), key=lambda p: p.stat().st_mtime, reverse=True):
         if npy.name.startswith(SPILL_PREFIX):
             continue  # a mix's spilled original, not voices
+        if allowed is not None and npy.name not in allowed:
+            continue  # of another video, interval or audio stream (or of unknown origin)
         stem = load_stem(npy)
         if stem is None or abs(len(stem) / npy_rate - want) > tolerance_s:
             continue
@@ -816,7 +855,7 @@ def load_cached_vocals_mono(cache_dir: Path, target_rate: int, n_samples: int, *
 
 def separated_voices(original: np.ndarray, sample_rate: int, cache: Path | None,
                      peaks_file: Path | None = None, *, start_s: float = 0.0,
-                     media_path: Path | None = None) -> Stem:
+                     media_path: Path | None = None, media_stream: int = 0) -> Stem:
     """The original's vocal stem (Hybrid Demucs) at ``sample_rate``, same shape as ``original``. With ``cache`` (a file
     from ``separation_path``) it is computed once: engines mixing at the same time wait for the first one and read its
     result; the file is written whole or not at all, as int16 (half the size of float32; older float32 caches are still
@@ -830,7 +869,8 @@ def separated_voices(original: np.ndarray, sample_rate: int, cache: Path | None,
             cached = load_stem(cache, original.shape)
             if cached is not None:
                 log.info("Original voices: reused %s", cache.name)
-                write_vocals_16k(cache.parent, cached, sample_rate, start_s=start_s, media_path=media_path)
+                write_vocals_16k(cache.parent, cached, sample_rate, start_s=start_s, media_path=media_path,
+                                 media_stream=media_stream)
                 return cached
             log.warning("Cached voices %s unreadable or of another shape: separating again", cache.name)
         from stt import gpu_budget
@@ -854,7 +894,8 @@ def separated_voices(original: np.ndarray, sample_rate: int, cache: Path | None,
             stored = load_stem(cache, original.shape)
             if stored is None:
                 raise RuntimeError(f"Cached voices {cache} could not be read back")
-            write_vocals_16k(cache.parent, stored, sample_rate, start_s=start_s, media_path=media_path)
+            write_vocals_16k(cache.parent, stored, sample_rate, start_s=start_s, media_path=media_path,
+                             media_stream=media_stream)
             return stored
         return voices
 
@@ -872,9 +913,13 @@ def mux_tracks(video: Path, tracks: list[tuple[Path, str]], out: Path, srt: Path
                duration: float | None = None, srt_title: str = "Русские (озвученный текст)",
                video_source: Path | None = None, original_audio_kbps: int | None = None,
                onscreen_ass: Path | None = None, fonts: list[Path] | None = None,
-               onscreen_title: str = "Надписи на экране") -> None:
+               onscreen_title: str = "Надписи на экране", source_lang: str | None = None) -> None:
     """Video copy with voice-over mixes as audio tracks (``(file, title)``, the first is the default),
-    the original audio after them and optional Russian subtitles. WAV tracks are encoded to AAC,
+    the original audio after them and optional Russian subtitles. The original is the video's first audio stream, or
+    with ``source_lang`` the stream in that language (``stt.audio.select_audio_stream``; a film whose first track is
+    a Russian dub keeps its English original); its metadata such as ``language`` is kept, while its ``title`` is set
+    to "Original" (``stt.video_compress.keep_streams`` finds it by that) and its disposition is cleared to 0 (the
+    first voice-over is the default). WAV tracks are encoded to AAC,
     others copied; a test piece (``start``) is cut and its video re-encoded. The file appears only
     when complete. ``video_source`` (a file with a smaller video, same timeline; not for a test piece) replaces the
     video stream, copied as it is; ``original_audio_kbps`` re-encodes the original audio to stereo AAC at that rate.
@@ -907,7 +952,8 @@ def mux_tracks(video: Path, tracks: list[tuple[Path, str]], out: Path, srt: Path
     cmd += ["-map", f"{video_input}:v:0"]
     for n in range(len(tracks)):
         cmd += ["-map", f"{n + 1}:a:0"]
-    cmd += ["-map", "0:a:0"]
+    original_stream = audio_stream_index(video, source_lang) if source_lang else 0
+    cmd += ["-map", f"0:a:{original_stream}"]
     sub = 0  # index among the output's subtitle streams
     if srt_input:
         cmd += ["-map", f"{srt_input}:s:0", f"-c:s:{sub}", "srt", f"-metadata:s:s:{sub}", "language=rus",
@@ -952,10 +998,11 @@ def streams(path: Path) -> list[tuple[str, str]]:
 
 
 def mux(video: Path, mixed_wav: Path, out: Path, srt: Path | None, start: float = 0.0,
-        duration: float | None = None, onscreen_ass: Path | None = None, fonts: list[Path] | None = None) -> None:
+        duration: float | None = None, onscreen_ass: Path | None = None, fonts: list[Path] | None = None,
+        source_lang: str | None = None) -> None:
     """Video copy with the mix as the first audio track; a test piece (``start``) is cut and re-encoded."""
     mux_tracks(video, [(mixed_wav, "Russian voice-over")], out, srt, start, duration, onscreen_ass=onscreen_ass,
-               fonts=fonts)
+               fonts=fonts, source_lang=source_lang)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -999,6 +1046,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--onscreen-ass", default=None,
                         help="ASS with translated on-screen text (stt.onscreen_render.write_ass) to add when muxing; "
                              "for a test piece (--start) it must be written with offset_s=start")
+    parser.add_argument("--source-lang", default=None,
+                        help="Language of the original speech (show.source_lang, e.g. en): the audio stream in that "
+                             "language is mixed and kept as the original (default: the first audio stream)")
     parser.add_argument("--extra", action="append", default=[], metavar="WAV[:GAIN_DB]",
                         help="Another layer on the voice timeline, added after ducking (e.g. stt.crowd)")
     args = parser.parse_args(argv)
@@ -1012,8 +1062,9 @@ def main(argv: list[str] | None = None) -> None:
         voice = voice[int(args.start * voice_sr):]
     voice = _resample(voice, voice_sr, args.sample_rate)
     duration = len(voice) / args.sample_rate
+    media_stream = audio_stream_index(args.media, args.source_lang)
     original = load_audio(args.media, start=args.start, duration=None if args.full_duration else duration,
-                          sample_rate=args.sample_rate, channels=2)
+                          sample_rate=args.sample_rate, channels=2, stream=media_stream)
     layers: list[tuple[np.ndarray, float]] = []
     for spec in args.extra:
         path, _, gain = spec.partition(":")
@@ -1024,15 +1075,15 @@ def main(argv: list[str] | None = None) -> None:
     voices = None
     if args.duck_voices_only:
         cache = separation_path(Path(args.separation_cache), Path(args.media), args.start,
-                                None if args.full_duration else duration, args.sample_rate) \
+                                None if args.full_duration else duration, args.sample_rate, media_stream) \
             if args.separation_cache else None
         voices = separated_voices(original, args.sample_rate, cache,
                                   Path(args.vram_peaks) if args.vram_peaks else None,
-                                  start_s=args.start, media_path=Path(args.media))
+                                  start_s=args.start, media_path=Path(args.media), media_stream=media_stream)
     dynamics_reference = None
     if args.match_dynamics and voices is None and args.separation_cache:
         cache = separation_path(Path(args.separation_cache), Path(args.media), args.start,
-                                None if args.full_duration else duration, args.sample_rate)
+                                None if args.full_duration else duration, args.sample_rate, media_stream)
         if cache.exists():
             dynamics_reference = load_stem(cache, original.shape)
             if dynamics_reference is None:
@@ -1098,7 +1149,8 @@ def main(argv: list[str] | None = None) -> None:
             fonts = list(font_files() or [])
         mux(Path(args.media), out_path, Path(args.mux), Path(args.srt) if args.srt else None,
             args.start, duration if args.start else None,
-            onscreen_ass=Path(args.onscreen_ass) if args.onscreen_ass else None, fonts=fonts)
+            onscreen_ass=Path(args.onscreen_ass) if args.onscreen_ass else None, fonts=fonts,
+            source_lang=args.source_lang)
         log.info("Muxed -> %s", args.mux)
 
 

@@ -661,3 +661,61 @@ def test_manual_clip_similarity_uses_only_prints_of_the_embedder_space(tmp_path:
     clip = manual_clip.make_manual_clip(_video(tmp_path), [(10.0, 16.0)], tmp_path / "c.wav", models=FakeModels(),
                                         bank=bank, person="Kim Spradlin")
     assert clip.similarity is None  # nothing comparable: no warning built on another model's prints
+
+
+def test_missing_export_remakes_automatic_clips_of_another_audio_stream(tmp_path: Path, fake_models: None,
+                                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """An automatic clip cut from the dub (stream 0) before the episode was transcribed from the original (stream 1)
+    is searched again by ``--missing``; a clip made by hand is never touched; an unchanged stream keeps the clip."""
+    reads: list[int | None] = []
+
+    def read(m: str, s: float, d: float, r: int, c: int, stream: int | None = None,
+             language: str | None = None) -> np.ndarray:
+        reads.append(stream)
+        return _speech_with_silence(0, d, 0, 0.5 if s < 8 else 0.05)
+
+    monkeypatch.setattr(voice_bank, "_read_media", read)
+    bank, refs = _season(tmp_path)
+    voice_bank.export_references(bank, refs, "cpu")
+    _make_manual(tmp_path, refs, bank)
+    first = {r["name"]: r for r in json.loads((refs / "references.json").read_text(encoding="utf-8"))}
+    assert "audio_stream" not in first["Amy Adams"] and first["Bea Brown"]["source"] == "manual"
+    manual_wav = (refs / "Bea_Brown.manual.wav").read_bytes()
+    # nothing changed: the legacy clip (no field, stream 0) is kept, nothing is read again
+    reads.clear()
+    voice_bank.export_references(bank, refs, "cpu", missing=True)
+    assert reads == []
+    source = bank.path.parent / "ep1" / "source.json"
+    source.write_text(json.dumps({"media": str(_video(tmp_path)), "audio_stream": 1}), encoding="utf-8")
+    assert voice_bank.reference_stream_change(bank.path.parent, first["Amy Adams"]) == "ep1 a:0 -> a:1"
+    assert voice_bank.reference_stream_change(bank.path.parent, first["Bea Brown"]) is None  # manual
+    index = voice_bank.export_references(bank, refs, "cpu", missing=True)
+    assert _names(index) == {"Amy Adams": "auto", "Bea Brown": "manual"}
+    amy = next(r for r in index if r["name"] == "Amy Adams")
+    assert amy["audio_stream"] == 1 and reads and set(reads) == {1}  # cut again from the original's stream
+    assert (refs / "Bea_Brown.manual.wav").read_bytes() == manual_wav
+    reads.clear()
+    voice_bank.export_references(bank, refs, "cpu", missing=True)  # recorded now: kept
+    assert reads == []
+    # an episode folder gone (no source.json): nothing tells the stream, the clip is kept
+    source.unlink()
+    assert voice_bank.reference_stream_change(bank.path.parent, amy) is None
+
+
+def test_reference_stream_fields_of_stitched_clips(tmp_path: Path) -> None:
+    root = tmp_path / "season"
+    for name, stream in (("e1", 1), ("e2", 0), ("e3", 2)):
+        (root / name).mkdir(parents=True)
+        source = {"media": f"{name}.mkv", **({"audio_stream": stream} if stream else {})}
+        (root / name / "source.json").write_text(json.dumps(source), encoding="utf-8")
+    best = {"episode": "e1", "cross_episode": True,
+            "piece_sources": [{"episode": "e1", "start": 1.0, "end": 2.0}, {"episode": "e2", "start": 3.0, "end": 4.0},
+                              {"episode": "e3", "start": 5.0, "end": 6.0}]}
+    fields = voice_bank._stream_fields(root, best)
+    assert fields["audio_stream"] == 1
+    assert [p.get("audio_stream") for p in fields["piece_sources"]] == [1, None, 2]
+    ref = {"episode": "e1", **fields}
+    assert voice_bank.reference_stream_change(root, ref) is None
+    (root / "e3" / "source.json").write_text(json.dumps({"media": "e3.mkv"}), encoding="utf-8")
+    assert voice_bank.reference_stream_change(root, ref) == "e3 a:2 -> a:0"
+    assert voice_bank._stream_fields(root, {"episode": "e2"}) == {}  # the first stream: no new fields

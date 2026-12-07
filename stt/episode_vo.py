@@ -472,11 +472,10 @@ class VoiceoverMixin:
         return english
 
     def _source_lang(self) -> str:
-        """Language of the original speech (``show.source_lang``), lower case (``"EN"`` is English)."""
-        from stt.shows import ShowProfile
+        """Language of the original speech: ``stt.episode_media.MediaMixin.original_language`` (one helper)."""
+        from stt.episode_media import MediaMixin
 
-        profile = self.profile if hasattr(self, "profile") else ShowProfile.from_config(self.config)
-        return str(profile.source_lang or "en").strip().lower() or "en"
+        return MediaMixin.original_language(self)  # type: ignore[arg-type]
 
     def _speaker_voices(self) -> Path:
         """{speaker id: voice} of this episode's people (F5 engine): their own clip, else a season stand-in."""
@@ -486,7 +485,9 @@ class VoiceoverMixin:
 
         merge = (self.profile.merge_identities if hasattr(self, "profile")
                  else ShowProfile.from_config(self.config).merge_identities)
-        if self.voice_bank.exists():  # people new in this episode get a clip; others keep theirs
+        season_bank = bool((self.config.get("voice_bank") or {}).get("enabled", True))
+        index = self.references / "references.json"
+        if season_bank and self.voice_bank.exists():  # people new in this episode get a clip; others keep theirs
             # prints for everyone the final speakers name (subtitles, season voices), not only the LLM-sure first pass
             self._module("voices_refresh", "stt.voice_bank", [str(self.voice_bank), "--refresh-episode", str(self.out)]
                          + ([] if merge else ["--no-merge-identities"]))
@@ -497,7 +498,13 @@ class VoiceoverMixin:
                 export.append("--no-merge-identities")
             self._module("voices", "stt.voice_bank", export)
         language = str(self.config["voiceover"].get("engines", {}).get("f5", {}).get("reference_language", "en"))
-        if language == "ru" and not (_repo_root() / "xvoice_env" / "bin" / "python").exists():
+        if language == "ru" and not season_bank and not index.is_file():
+            # no season voice bank (a movie profile) and no clips made by hand: no clips to make Russian samples of;
+            # the people's own Russian samples come from ``stt.own_voice`` (``_own_voice_mapping``). Clips made by
+            # hand (``references.json``) still get theirs below.
+            log.info("[%s] season voice bank off: no Russian samples of season clips (stt.ru_samples skipped)",
+                     self.media.stem)
+        elif language == "ru" and not (_repo_root() / "xvoice_env" / "bin" / "python").exists():
             log.warning("[%s] xvoice_env is missing (bash scripts/setup_envs.sh xvoice): no Russian samples are made",
                         self.media.stem)
         elif language == "ru":  # makes only the missing / stale samples; a failure leaves English clips for those
@@ -508,7 +515,6 @@ class VoiceoverMixin:
             except (Exception, SystemExit) as error:  # noqa: BLE001 - the episode goes on with the English clips
                 log.warning("[%s] Russian samples not made (%s), see logs/ru_samples.log: English clips are used "
                             "for the missing ones", self.media.stem, error)
-        index = self.references / "references.json"
         refs = _load_json(index) if index.exists() else []
         # read only: the person table resolves person ids, identities and renamed people (a v1 bank is not rewritten)
         bank = VoiceBank.load(self.voice_bank, merge_identities=merge) if self.voice_bank.exists() else None

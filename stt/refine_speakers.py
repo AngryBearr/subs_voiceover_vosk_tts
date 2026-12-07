@@ -551,10 +551,27 @@ def sdh_score(spans: list[tuple[str, float, float]], turns: list[dict[str, Any]]
             "people": len(main), "merged": sum(1 for label in main if owners[main[label]] > 1)}
 
 
+BENCH_STREAM = "audio.stream.json"  # the audio stream an ``sdh_bench`` audio.wav was decoded from
+
+
+def _bench_stream(folder: Path) -> int:
+    """The audio stream of ``folder/audio.wav`` (``BENCH_STREAM``); 0 for a copy from before it was recorded."""
+    try:
+        recorded = json.loads((folder / BENCH_STREAM).read_text(encoding="utf-8"))
+        return int(recorded.get("audio_stream") or 0) if isinstance(recorded, dict) else -1
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError, TypeError):
+        return -1  # unreadable: of unknown audio
+
+
 def sdh_bench(media: list[Path], cache: Path, models: list[str], margins: list[float], device: str,
-              which: str = "turns") -> dict[str, dict[str, int]]:
-    """Per variant, summed over episodes: labelled lines on their person's main speaker, people merged."""
-    from stt.audio import load_audio, read_wav, save_wav
+              which: str = "turns", language: str | None = None) -> dict[str, dict[str, int]]:
+    """Per variant, summed over episodes: labelled lines on their person's main speaker, people merged.
+    ``language``: decode the audio stream in that language (a video with a dub first); the cached ``audio.wav``
+    remembers its stream (``audio.stream.json``; none is the first) and is decoded again, its diarization made
+    again, when the stream changes."""
+    from stt.audio import audio_stream_index, load_audio, read_wav, save_wav
     from stt.diarize import create_diarizer
     from stt.sdh_eval import labelled_spans
 
@@ -566,8 +583,14 @@ def sdh_bench(media: list[Path], cache: Path, models: list[str], margins: list[f
             srt = path.with_suffix(".srt")
         folder = cache / path.stem
         folder.mkdir(parents=True, exist_ok=True)
+        stream = audio_stream_index(path, language)
+        if (folder / "audio.wav").exists() and _bench_stream(folder) != stream:
+            log.info("%s: cached audio is of another audio stream: decoded again (a:%d)", path.stem, stream)
+            (folder / "audio.wav").unlink()
+            (folder / "diarization.json").unlink(missing_ok=True)
         if not (folder / "audio.wav").exists():
-            save_wav(folder / "audio.wav", load_audio(path, sample_rate=RATE, channels=1))
+            save_wav(folder / "audio.wav", load_audio(path, sample_rate=RATE, channels=1, stream=stream))
+            (folder / BENCH_STREAM).write_text(json.dumps({"audio_stream": stream}), encoding="utf-8")
         audio = read_wav(folder / "audio.wav")
         if not (folder / "diarization.json").exists():
             if diarizer is None:
@@ -630,7 +653,7 @@ def main(argv: list[str] | None = None) -> int:
 
         media = sorted(Path(m) for pattern in args.media for m in (glob.glob(pattern) or [pattern]))
         totals = sdh_bench(media, args.cache, args.models.split(","), [float(m) for m in args.margins.split(",")],
-                           args.device, args.turns)
+                           args.device, args.turns, language="en")  # English SDH subtitles
         print(f"{'variant':26} {'lines':>6} {'on own speaker':>15} {'people':>7} {'merged':>7} {'moved':>6}")
         for variant, t in totals.items():
             print(f"{variant:26} {t['lines']:6d} {t['correct'] / t['lines']:14.1%} {t['people']:7d} {t['merged']:7d} "

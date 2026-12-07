@@ -192,8 +192,11 @@ def _join(pieces: list[np.ndarray], rate: int) -> np.ndarray:
 
 def make_manual_clip(media: Path, ranges: list[tuple[float, float]], out_wav: Path, *, device: str = "cuda",
                      bank: VoiceBank | None = None, person: str | None = None, text: str | None = None,
-                     models: ClipModels | None = None) -> ManualClip:
+                     models: ClipModels | None = None, stream: int = 0) -> ManualClip:
     """Cut, clean and join the ranges of ``media`` into ``out_wav`` (24 kHz mono PCM16 reference clip).
+
+    ``stream``: the audio stream to cut from (``0:a:<stream>``; ``source.json["audio_stream"]`` of the episode, the
+    stream in the show's language).
 
     Heavy: loads the vocal separator and Whisper (about 20-30 s on a GPU the first time, a few seconds
     per range later with ``models`` kept); the embedder only when ``bank`` and ``person`` give prints to
@@ -214,7 +217,8 @@ def make_manual_clip(media: Path, ranges: list[tuple[float, float]], out_wav: Pa
     total = 0.0
     for start, end in ranges:
         label = f"{format_time(start)}-{format_time(end)}"
-        stereo = _read_media(str(media), start, end - start, separate.rate, 2)
+        stereo = (_read_media(str(media), start, end - start, separate.rate, 2, stream) if stream
+                  else _read_media(str(media), start, end - start, separate.rate, 2))
         if stereo.shape[1] < separate.rate // 2:
             warnings.append(f"Отрезок {label}: в видео там почти нет звука (видео короче?).")
             continue
@@ -392,12 +396,38 @@ def episode_for_media(bank_path: Path, media: Path) -> str:
     """The bank's episode folder name whose ``source.json`` names this video, else the video's file name."""
     for source in sorted(bank_path.parent.glob("*/source.json")):
         try:
-            found = json.loads(source.read_text(encoding="utf-8")).get("media")
+            found = json.loads(source.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if found and Path(found).resolve() == Path(media).resolve():
+        if not isinstance(found, dict) or not found.get("media"):
+            continue
+        if Path(str(found["media"])).resolve() == Path(media).resolve():
             return source.parent.name
     return Path(media).stem
+
+
+def media_audio_stream(bank_path: Path, media: Path, language: str | None = None) -> int:
+    """The audio stream ``stt.transcribe`` decoded from this video (``audio_stream`` of the bank episode's
+    ``source.json`` naming it). When no episode names it (a video not transcribed yet, or episodes kept in another
+    folder, ``paths.season``): with ``language`` (``show.source_lang``) the stream in that language
+    (``stt.audio.audio_stream_index``), else 0, the first."""
+    source = bank_path.parent / episode_for_media(bank_path, media) / "source.json"
+    try:
+        found = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        found = None
+    if isinstance(found, dict) and found.get("media") \
+            and Path(str(found["media"])).resolve() == Path(media).resolve():
+        return int(found.get("audio_stream") or 0)
+    if not language:
+        return 0
+    from stt.audio import audio_stream_index
+
+    try:
+        return audio_stream_index(media, language)
+    except (OSError, ValueError) as error:  # a missing or unreadable video: the cut itself reports it
+        log.debug("audio stream of %s not chosen: %s", media, error)
+        return 0
 
 
 def clip_json(clip: ManualClip) -> dict[str, Any]:
@@ -438,7 +468,9 @@ def run_cli(args: Any, bank: VoiceBank) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         try:
             clip = make_manual_clip(args.media, ranges, args.preview or Path(tmp) / "clip.wav", device=args.device,
-                                    bank=bank, person=args.person, text=args.text)
+                                    bank=bank, person=args.person, text=args.text,
+                                    stream=media_audio_stream(bank.path, args.media,
+                                                              getattr(args, "source_lang", None)))
         except (ValueError, FileNotFoundError) as exc:
             return fail(exc)
         if as_json:

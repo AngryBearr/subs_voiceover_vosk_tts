@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 
 from stt import ru_samples
 from stt.run import Episode
@@ -234,6 +235,41 @@ def test_speaker_voices_make_samples_only_for_ru_and_survive_failure(tmp_path: P
     run("ru", SystemExit("ru_samples failed"))  # does not fail the episode
     (tmp_path / "xvoice_env" / "bin" / "python").unlink()
     assert run("ru").call_count == 0  # no environment: skipped with a warning
+
+
+def test_speaker_voices_skip_season_samples_without_a_season_bank(tmp_path: Path,
+                                                                  caplog: pytest.LogCaptureFixture) -> None:
+    """A movie profile (``voice_bank.enabled: false``): no season export even when a bank file lies in the folder;
+    without ``references.json`` (no clips made by hand) ``stt.ru_samples`` is not called either, so a forced dub
+    does not warn about a missing index; with one, the hand-made clips still get their Russian samples."""
+    import logging
+    from unittest import mock
+
+    (tmp_path / "xvoice_env" / "bin").mkdir(parents=True)
+    (tmp_path / "xvoice_env" / "bin" / "python").write_text("")
+
+    def run(enabled: bool) -> mock.MagicMock:
+        episode = _episode(tmp_path)
+        episode.config = {"voice_bank": {"enabled": enabled},
+                          "voiceover": {"engines": {"f5": {"reference_language": "ru"}}}}
+        episode.out = tmp_path / "ep"
+        episode.out.mkdir(exist_ok=True)
+        (episode.out / "speakers.json").write_text("[]", encoding="utf-8")
+        with mock.patch("stt.run.REPO_ROOT", tmp_path), mock.patch.object(Episode, "_module") as module:
+            episode._speaker_voices()
+        return module
+
+    (tmp_path / "Season 1.voices.json").write_text('{"schema": "stt-voice-bank-v1", "prints": []}',
+                                                   encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        assert run(False).call_count == 0  # neither the season export nor the samples
+    assert "Russian samples not made" not in caplog.text and "xvoice_env is missing" not in caplog.text
+    # clips made by hand in references.json: still no season export, but their Russian samples are made
+    (tmp_path / "Season 1.references" / "references.json").write_text(
+        json.dumps([{"name": "Amy", "wav": "Amy.wav", "source": "manual"}]), encoding="utf-8")
+    assert [c.args[:2] for c in run(False).call_args_list] == [("ru_samples", "stt.ru_samples")]
+    # the season bank on: the export runs first, as before
+    assert [c.args[0] for c in run(True).call_args_list] == ["voices_refresh", "voices", "ru_samples"]
 
 
 def _season(tmp_path: Path) -> tuple[Path, Path]:
