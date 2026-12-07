@@ -112,24 +112,37 @@ Branch `feat/zero-teratts-wave-1` (from `origin/develop @ b089120`); details and
     -> angry +0.228 / positive +0.154`) with **`0.000` CER, `0%` stress errors (homographs clean), `0%` audio flags,
     `0%` rescue**, and zero retry washout (`washout_ratio = 1.014`). Cross-mood `cos(ener_out, calm_ref) = 0.660`
     reached **87%** of the real human cross-mood ceiling (`0.759`; same-mood fidelity `0.827 -> 0.794`).
-  - **Wave 0B — done (07.12.2026, STRONG GO on transfer / ear check ready, `research/exp_m8_w0b_xvoice.py`,
+  - **Wave 0B — done (07.12.2026, rejected by ear due to distortion, `research/exp_m8_w0b_xvoice.py`,
     `output/exp_m8_w0/w0b/report_0b.md`):** 6 characters (3M/3F across *Superman: Doomsday*, *TAR S01E02*,
     *Survivor S50E02*) with identical neutral RU reference text (`144` X-Voice takes, `0.000` CER, `0` defects).
     - Turning off `denoise_ref` + raising `cfg_strength` to `3.2` boosted X-Voice cross-lingual arousal retention
-      from **48% -> 67%** (`+19 pp`) while *raising* same-mood speaker similarity (`cos_expr_ref` up on 5/6 chars).
-    - End-to-end on held-out expressive lines: `D_best_take` (calm ref, best of 4 seeds) kept only **8%** (too weak
-      alone); `B_default` kept **19%** (`67%` fallback); **`B_tuned`** (tuned X-Voice + same-mood `manner_floor`
-      `cos_expr >= 0.35, cos_calm >= 0.25`) kept **41% overall** (**47%** Superman, **62%** TAR; Survivor dragged to
-      4% only because Cirie's leaked male clip was cleanly rejected at `cos_calm = 0.10`), with **`0.007` CER, `0/3`
-      stress errors, `0` text flags, `0` defects**.
-    - Remaining open gaps motivating Wave 0C: `B_tuned` shifted pitch `+6.3..+8.9 st` (`cos_to_centroid 0.50 -> 0.38`,
-      noisy field clips like Christian down to `0.21–0.24`), and real-clip mining cannot cover missing moods
-      (whisper, sadness, controlled tension) or contaminated clusters.
-  - **Wave 0C (next, gated on ear check / user go-ahead):** short-clip shoot-out & randomized scene-mix blind
-    listening pack on the same 6 characters + whisper/sad lines comparing `M7_calm`, `B_tuned`, `A′/A`
-    (`IndexTeam/IndexTTS-2.5` with `emo_audio_prompt` & tunable `emo_alpha` -> tuned X-Voice -> ESpeech), and
-    `fishaudio/s2-pro` (2-hop RU-ref bypass skipping X-Voice + direct RU ceiling on whispers/shouts), reported per
-    show.
+      from **48% -> 67%** (`+19 pp`), and end-to-end `B_tuned` kept **41% overall** (`47%` Superman, `62%` TAR,
+      `0.007` CER, `0/3` wrong stress), while `D_best_take` (calm ref, 4 seeds) kept only **8%** (closed as standalone).
+    - **Ear verdict & root cause:** audible emotion appeared, but feeding Demucs-separated peak field screams into
+      `X-Voice (denoise_ref=False, cfg=3.2)` pushed male F0 up **+13..+15 st (over an octave)** (`cos_centroid 0.50
+      -> 0.38`), distorting voices strongly. Dropped raw field-scream cloning in favor of clean Wave 0C models.
+  - **Wave 0C — short-clip shoot-out (07.12.2026, 4 chars across *Superman*, *TAR*, *Survivor*; ear check ready):**
+    - **Track 0C-1 — done (`IndexTeam/IndexTTS-2.5` -> clean `X-Voice cfg=2.5` -> `ESpeech`, `research/exp_m8_w0c_indextts.py`,
+      `output/exp_m8_w0/w0c_indextts/report_0c_indextts.md`):** `5.44 GB` VRAM, `0` errors. Eliminated Wave 0B's
+      octave jump (`+1.0 st` mean F0 shift vs `M7_calm`, `cos_centroid = 0.49` identical to `M7_calm`, `0.000` CER,
+      `0/2` wrong stress, `0` defects). Moderate expressive gain at conservative `emo_alpha=0.55` +
+      `normalize_emo_vec=True`: **83%** retention on TAR (Lenny, `Δ+0.246`), `~29–30%` on Superman (Perry/Lois),
+      `-42%` on Survivor (Christian, whose M7 baseline was already `0.755`), overall `23%` (`A_vec`) / `9%` (`A_audio`).
+      Soft lines mixed (Lois `-0.033`, Christian `+0.054`).
+    - **Track 0C-2 — done (`fishaudio/s2-pro` 4B, 3-phase VRAM-isolated worker `research/fish_exp_worker.py`,
+      `research/exp_m8_w0c_fish.py`, `output/exp_m8_w0/w0c_fish/report_0c_fish.md`):** `9.8 GB` peak VRAM, `52/52`
+      takes (`0` errors, `409 s`).
+      - **Strong on soft/whisper (4/4 chars):** `Fish_bypass_ESpeech` (2-hop RU ref -> ESpeech, skipping X-Voice!)
+        achieved **63% soft retention** (`Δ -0.097`, `F0 -2.0 st`, `cos_M7 = 0.73`, `CER 0.005`, `0/12` all-word stress
+        errors, exact ESpeech timing); `Fish_direct_RU` reached **86% soft retention** (`Δ -0.133`, `F0 -4.6 st`).
+      - **Flat on expressive with mild `[excited]` tag only:** cloning the calm M7 RU ref anchored arousal
+        (`-11%` bypass / `-9%` direct, `F0 0.0 st`); stronger tags (`[shouting]` / `[angry]`) not yet tested.
+      - **Direct RU quality vs timing:** surprisingly clean Russian (`0.000` CER on expressive/neutral, **`0/55`
+        all-word stress errors**), but no `fix_duration` caused window overflows on `3/8` expressive & `1/4` neutral
+        lines (`Fish_bypass_ESpeech` had `0/8` expressive overflows).
+    - **Pending user ear check & targeted follow-ups:** listen to `IndexTTS-2.5` vs `Fish S2-Pro` scene mixes; if
+      promising, quick 3–5 min follow-ups available (`IndexTTS` higher `emo_alpha=0.80`; `Fish` stronger tags
+      `[shouting]`/`[angry]`; or backup Track 0C-3 `Step-Audio-EditX-AWQ-4bit`).
   - **Wave 1 (gated on Wave 0):** speaker-relative multimodal delivery detector (`neutral` / `raised` / `shout` /
     `soft` / `whisper`, intensity `0–2`) fusing acoustic baseline deviations + $0 LLM context tag in
     `stt/translate.py` (`>=85%` precision, `<=5%` false triggers on neutral speech).
