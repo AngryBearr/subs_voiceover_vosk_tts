@@ -76,6 +76,54 @@ Branch `feat/zero-teratts-wave-1` (from `origin/develop @ b089120`); details and
 - **Skipped on data:** the pre-translate structural `cluster_split` (0 first-person translation gender errors in
   all 2,988 lines; the remaining 162 donor lines are `<1 s` tails and cameos).
 
+### M8: emotional character voiceover — in progress (branch `feat/emotional-voiceover-research`, started 07.12.2026)
+
+- **Scope & working rule:** add audible, natural delivery variation to English -> Russian character voiceover
+  (reality TV + acted movies; anime deferred). During experimentation and iteration, evaluate on **short,
+  speech-rich representative clips** (mixing expressive/complex moments with ordinary dialogue) so GPU runs stay
+  fast and the user can inspect more samples; reserve **full-episode runs strictly for final long-distance
+  verification** once a design wins. Keep original episode folders strictly read-only.
+- **Consilium & model research verdict (07.12.2026; Sol 6.2 / Astra 6.2 / Opus 5.5 / Fable 5.2 + Neon landscape
+  survey):**
+  - Keep **ESpeech (`ESpeech-TTS-1_RL-V2`)** as the final Russian renderer so `+` stress marks, `fix_duration`
+    timing, zero-accent Russian, GigaAM + TeraAnaly verification, and cache compatibility remain intact.
+  - Before building any 3-hop synthetic English generator (`Hero EN -> EN Emo-TTS -> X-Voice -> ESpeech`), falsify
+    the downstream links first using existing local models (`ESpeech` and `X-Voice`): how much delivery/arousal
+    survives `RU ref -> ESpeech` and `Real EN -> X-Voice -> ESpeech`, and whether our current CER/similarity take
+    selection systematically picks the calmest take (selection washout).
+  - Existing repo leverage: 35 studio Russian donors in `models/espeech_donors` already have paired
+    `calm`/`energetic` clips (manifest shows ~55% arousal transfer in the right direction for 31/35);
+    `stt/voice_profile.py` already runs `audeering` Arousal/Dominance/Valence; `GigaAM-Emo` is installed in
+    `subs_env` and `f5_env`; `stt/acoustic.py` AST already includes `Whispering`, `Sigh`, `Crying, sobbing`,
+    `Laughter`; `voiceover/xvoice_worker.py` currently forces `denoise_ref=True` and `cfg_strength=2.5` (Stage 2
+    drop-text), leaving `denoise_ref=False`, higher `cfg_strength` (3.0–3.5), and `Stage 1` (with `ref_text`) as
+    zero-model levers to test.
+  - Top open-weights candidates (<=16 GB VRAM on RTX 4070 Ti SUPER) if Wave 0A/0B justify Wave 0C:
+    1. `IndexTeam/IndexTTS-2.5` (6–8 GB BF16, EN/ZH, disentangled `spk_audio_prompt` + `emo_audio_prompt` or 8D
+       `emo_vector` + `emo_alpha` or `emo_text`) for Stage 1 (`A′` audio-prompted and `A` text-prompted).
+    2. `fishaudio/s2-pro` (Research/NC, 8–14 GB in FP8/INT8/4-bit, RU+EN inline tags `[whisper]`, `[angry]`,
+       `[shouting]`, `[sigh]`) as both a **2-hop RU-ref bypass** (`S2-Pro RU emo ref -> ESpeech`, skipping X-Voice)
+       and a direct-RU ceiling control on extreme lines.
+    3. `stepfun-ai/Step-Audio-EditX` (Apache-2.0, 8-bit) optional backup for re-coloring real hero audio.
+- **Staged plan & gates:**
+  - **Wave 0A (0 new models):** ESpeech pure RU upper bound on paired `calm`/`energetic` studio donors (plus clean
+    emotional RU test clips if needed); verify audible shift, voice continuity, CER, and stress.
+  - **Wave 0B (0 new models):** X-Voice cross-lingual transfer on 6–8 real characters from short clips of
+    *Survivor*, *TAR*, and *Superman: Doomsday* using **identical neutral Russian reference text** across calm vs
+    expressive EN inputs, testing default vs tuned X-Voice (`denoise_ref=False`, `cfg_strength`, `Stage 1`) ->
+    ESpeech, and auditing selection washout (winning take vs median of 6 takes).
+  - **Wave 0C (gated on 0A/0B):** short-clip shoot-out & randomized scene-mix blind listening pack comparing M7
+    baseline, `D` (zero-bank manner-guided take selection + mild tempo/phrasing), `B` (real emotional ref bank),
+    `A′/A` (`IndexTTS-2.5`), and `Fish S2-Pro` (2-hop RU-ref bypass + direct control), reported per show.
+  - **Wave 1 (gated on Wave 0):** speaker-relative multimodal delivery detector (`neutral` / `raised` / `shout` /
+    `soft` / `whisper`, intensity `0–2`) fusing acoustic baseline deviations + $0 LLM context tag in
+    `stt/translate.py` (`>=85%` precision, `<=5%` false triggers on neutral speech).
+  - **Wave 2–3 (gated on Wave 0–1):** winning synthesis & per-cue routing (`cue_voices.f5.json`, neutral lines
+    byte-for-byte unchanged, `mood_fallback` to neutral M7 take), `corrections.json` `mood` override, UI &
+    `line_preview`.
+  - **Wave 4 (final verification only):** full-episode end-to-end validation, blind ear check, triple cross-review,
+    and merge to `develop`.
+
 ## Remaining generic voices (mostly closed by M7)
 
 M7 (06.12) removed TeraTTS from the `f5` track by default: `0 (0.0%)` of 2,988 lines on the 5 core episodes, and on
