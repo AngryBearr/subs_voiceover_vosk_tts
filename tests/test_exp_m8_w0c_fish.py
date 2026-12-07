@@ -102,6 +102,68 @@ def test_worker_runs_every_item_and_keeps_going_after_a_bad_one() -> None:
     assert [w[0] for w in calls["write"]] == ["/out/1.wav", "/out/3.wav", "/out/5.wav"]
 
 
+def test_worker_staged_runs_three_isolated_phases_and_keeps_going() -> None:
+    events: list[str] = []
+
+    def encode_ref(ref: str) -> str:
+        events.append(f"enc:{ref}")
+        if "broken" in ref:
+            raise RuntimeError("bad wav")
+        return f"codes:{ref}"
+
+    def generate_codes(codes: Any, ref_text: str, text: str, settings: dict[str, Any]) -> tuple[str, int]:
+        events.append(f"gen:{text}")
+        if "oom" in text:
+            raise RuntimeError("CUDA out of memory")
+        frames = settings["max_new_tokens"] if "long" in text else 40
+        return f"out:{text}", frames
+
+    def decode_audio(codes: Any) -> tuple[np.ndarray, int]:
+        events.append(f"dec:{codes}")
+        return np.zeros(0 if "empty" in str(codes) else 44100, np.float32), 44100
+
+    items = [
+        _item(1, ref="/refs/a.wav", text="[angry] Один."),
+        _item(2, ref="/refs/broken.wav", text="[angry] Битый."),
+        _item(3, ref="/refs/a.wav", text="[angry] oom"),
+        {"id": "take4", "text": "нет полей"},
+        _item(5, ref="/refs/b.wav", text="[angry] long", max_new_tokens=64),
+        _item(6, ref="/refs/b.wav", text="[angry] empty"),
+    ]
+    written: list[str] = []
+    results = worker.process_items_staged(
+        items,
+        encode_ref=encode_ref,
+        after_encode=lambda: events.append("after_encode"),
+        before_generate=lambda: events.append("before_generate"),
+        generate_codes=generate_codes,
+        after_generate=lambda: events.append("after_generate"),
+        before_decode=lambda: events.append("before_decode"),
+        decode_audio=decode_audio,
+        seed_all=lambda s: None,
+        write=lambda path, wav, rate: written.append(path),
+        cleanup=lambda: None,
+    )
+    assert [r["id"] for r in results] == ["take1", "take2", "take3", "take4", "take5", "take6"]
+    assert [bool(r["error"]) for r in results] == [False, True, True, True, False, True]
+    assert "bad wav" in results[1]["error"]
+    assert "CUDA out of memory" in results[2]["error"]
+    assert "item without" in results[3]["error"]
+    assert results[4]["truncated"] is True and results[4]["frames"] == 64
+    assert "no audio" in results[5]["error"]
+    assert written == ["/out/1.wav", "/out/5.wav"]
+    # Verify strict 3-phase VRAM barrier ordering
+    assert events.index("after_encode") < events.index("before_generate")
+    assert events.index("after_generate") < events.index("before_decode")
+    assert all(events.index(e) < events.index("after_encode") for e in events if e.startswith("enc:"))
+    assert all(events.index("before_generate") < events.index(e) < events.index("after_generate")
+               for e in events if e.startswith("gen:"))
+    assert all(events.index("before_decode") < events.index(e) for e in events if e.startswith("dec:"))
+    # Verify _short_error keeps the tail of long multi-line errors
+    long_err = worker._short_error(RuntimeError("A" * 500 + "TAIL_CAUSE_OOM"), limit=120)
+    assert long_err.startswith("RuntimeError: A") and long_err.endswith("TAIL_CAUSE_OOM")
+
+
 def test_worker_writes_pcm16_atomically(tmp_path: Path) -> None:
     out = tmp_path / "deep" / "take.wav"
     worker.write_wav_atomic(str(out), np.linspace(-0.5, 0.5, 4410, dtype=np.float32), 44100, sf.write)

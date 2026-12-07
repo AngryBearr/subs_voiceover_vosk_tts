@@ -37,6 +37,7 @@ How this follows upstream (``models/fish-speech`` at 0f8a12e):
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import os
@@ -108,6 +109,16 @@ def write_wav_atomic(path: str, wav: Any, rate: int, writer: Callable[..., Any])
     os.replace(tmp, out)
 
 
+def _short_error(exc: BaseException, limit: int = 800) -> str:
+    """Compact an exception string while keeping the tail of multi-line TorchScript/CUDA tracebacks."""
+    msg = f"{type(exc).__name__}: {exc}"
+    if len(msg) <= limit:
+        return msg
+    head = limit // 3
+    tail = limit - head - 5
+    return f"{msg[:head]} ... {msg[-tail:]}"
+
+
 def process_items(items: list[dict[str, Any]], *, encode_ref: Callable[[str], Any],
                   generate: Callable[[Any, str, str, dict[str, Any]], tuple[Any, int, int]],
                   seed_all: Callable[[int], None], write: Callable[[str, Any, int], None],
@@ -138,13 +149,117 @@ def process_items(items: list[dict[str, Any]], *, encode_ref: Callable[[str], An
             entry.update(sample_rate=int(rate), seconds=round(len(wav) / rate, 3), frames=int(frames),
                          truncated=bool(0 < settings["max_new_tokens"] <= frames))
         except Exception as exc:  # noqa: BLE001 - recorded per item, never hidden
-            entry["error"] = f"{type(exc).__name__}: {exc}"[:500]
+            entry["error"] = _short_error(exc)
         finally:
             cleanup()
         entry["elapsed_s"] = round(time.time() - started, 2)
         results.append(entry)
         log.info("fish exp: %d/%d %s (%.1f s)%s", n, len(items), entry["id"], entry["elapsed_s"],
                  f" ERROR {entry['error']}" if entry["error"] else "")
+    return results
+
+
+def process_items_staged(
+    items: list[dict[str, Any]],
+    *,
+    encode_ref: Callable[[str], Any],
+    after_encode: Callable[[], None],
+    before_generate: Callable[[], None],
+    generate_codes: Callable[[Any, str, str, dict[str, Any]], tuple[Any, int]],
+    after_generate: Callable[[], None],
+    before_decode: Callable[[], None],
+    decode_audio: Callable[[Any], tuple[Any, int]],
+    seed_all: Callable[[int], None],
+    write: Callable[[str, Any, int], None],
+    cleanup: Callable[[], None] = lambda: None,
+) -> list[dict[str, Any]]:
+    """Run items in 3 VRAM-isolated phases so the 4.8 GB float32 codec and the 4B LM never share the GPU:
+    1) encode each unique reference clip and offload the codec,
+    2) load the LM, generate VQ codes for every ready item, and unload the LM,
+    3) move the codec back and decode every item's VQ codes to PCM_16 WAV."""
+    results: list[dict[str, Any]] = [
+        {"id": item.get("id"), "out_wav": item.get("out_wav"), "sample_rate": None, "seconds": None, "error": None,
+         "elapsed_s": 0.0}
+        for item in items
+    ]
+    valid: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+    for idx, item in enumerate(items):
+        try:
+            valid.append((idx, item, item_settings(item)))
+        except Exception as exc:  # noqa: BLE001
+            results[idx]["error"] = _short_error(exc)
+            log.info("fish exp: %d/%d %s invalid: %s", idx + 1, len(items), results[idx]["id"], results[idx]["error"])
+
+    # Phase 1: encode unique reference clips with the codec on device, then offload the codec.
+    refs: dict[str, Any] = {}
+    ref_errors: dict[str, str] = {}
+    try:
+        for _, item, _ in valid:
+            ref_wav = str(item["ref_wav"])
+            if ref_wav in refs or ref_wav in ref_errors:
+                continue
+            try:
+                refs[ref_wav] = encode_ref(ref_wav)
+            except Exception as exc:  # noqa: BLE001
+                ref_errors[ref_wav] = _short_error(exc)
+                log.info("fish exp encode error (%s): %s", ref_wav, ref_errors[ref_wav])
+            finally:
+                cleanup()
+    finally:
+        after_encode()
+
+    ready: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+    for idx, item, settings in valid:
+        ref_wav = str(item["ref_wav"])
+        if ref_wav in ref_errors:
+            results[idx]["error"] = ref_errors[ref_wav]
+        else:
+            ready.append((idx, item, settings))
+
+    # Phase 2: load DualARTransformer alone on device, generate discrete VQ codes for all ready items, unload.
+    generated: list[tuple[int, dict[str, Any], dict[str, Any], Any, int]] = []
+    if ready:
+        before_generate()
+        try:
+            for pos, (idx, item, settings) in enumerate(ready, 1):
+                started = time.time()
+                try:
+                    seed_all(int(item["seed"]))
+                    text = model_text(str(item["text"]), settings["speaker_tag"])
+                    codes, frames = generate_codes(refs[str(item["ref_wav"])], str(item["ref_text"]).strip(),
+                                                   text, settings)
+                    generated.append((idx, item, settings, codes, int(frames)))
+                except Exception as exc:  # noqa: BLE001
+                    results[idx]["error"] = _short_error(exc)
+                finally:
+                    cleanup()
+                results[idx]["elapsed_s"] = round(time.time() - started, 2)
+                log.info("fish exp gen: %d/%d %s (%.1f s)%s", pos, len(ready), results[idx]["id"],
+                         results[idx]["elapsed_s"],
+                         f" ERROR {results[idx]['error']}" if results[idx]["error"] else "")
+        finally:
+            after_generate()
+
+    # Phase 3: bring codec back to device, decode all generated codes to WAV.
+    if generated:
+        before_decode()
+        for pos, (idx, item, settings, codes, frames) in enumerate(generated, 1):
+            started = time.time()
+            try:
+                wav, rate = decode_audio(codes)
+                if len(wav) == 0:
+                    raise RuntimeError("no audio generated")
+                write(str(item["out_wav"]), wav, int(rate))
+                results[idx].update(sample_rate=int(rate), seconds=round(len(wav) / rate, 3), frames=int(frames),
+                                    truncated=bool(0 < settings["max_new_tokens"] <= frames))
+            except Exception as exc:  # noqa: BLE001
+                results[idx]["error"] = _short_error(exc)
+            finally:
+                cleanup()
+            results[idx]["elapsed_s"] = round(results[idx]["elapsed_s"] + (time.time() - started), 2)
+            log.info("fish exp dec: %d/%d %s (%.2f s total, %.2f s audio)%s", pos, len(generated),
+                     results[idx]["id"], results[idx]["elapsed_s"], results[idx]["seconds"] or 0.0,
+                     f" ERROR {results[idx]['error']}" if results[idx]["error"] else "")
     return results
 
 
@@ -178,26 +293,24 @@ def run(job: dict[str, Any]) -> dict[str, Any]:
     checkpoint = Path(job["checkpoint_dir"])
     cuda = device.startswith("cuda") and torch.cuda.is_available()
 
-    started = time.time()
-    own_length = int(BaseModelArgs.from_pretrained(str(checkpoint)).max_seq_len)
-    max_seq_len = context_length(own_length, job.get("max_seq_len"))
-    # fish_speech.models.text2semantic.inference.init_model for S2-Pro, plus the upstream context override
-    model = DualARTransformer.from_pretrained(str(checkpoint), load_weights=True,
-                                              max_length=max_seq_len if max_seq_len != own_length else None)
-    if not isinstance(model, DualARTransformer):
-        raise ValueError(f"{checkpoint} is not an S2-Pro (dual_ar) checkpoint")
-    model = model.to(device=device, dtype=precision).eval()
-    model._cache_setup_done = False
-    with torch.device(device):
-        model.setup_caches(max_batch_size=1, max_seq_len=model.config.max_seq_len,
-                           dtype=next(model.parameters()).dtype)
-    codec = load_codec_model(resolve_codec_path(checkpoint, job.get("codec_path")), device, codec_precision)
-    rate = int(codec.sample_rate)
-    load_s = round(time.time() - started, 1)
-    log.info("fish exp: S2-Pro loaded in %.1f s (context %d of %d, %s; codec %s, %d Hz)", load_s, max_seq_len,
-             own_length, job.get("precision", "bfloat16"), job.get("codec_precision", "float32"), rate)
     if cuda:
         torch.cuda.reset_peak_memory_stats()
+
+    own_length = int(BaseModelArgs.from_pretrained(str(checkpoint)).max_seq_len)
+    max_seq_len = context_length(own_length, job.get("max_seq_len"))
+
+    load_started = time.time()
+    codec = load_codec_model(resolve_codec_path(checkpoint, job.get("codec_path")), device, codec_precision)
+    rate = int(codec.sample_rate)
+    load_s_total = time.time() - load_started
+    log.info("fish exp: codec loaded in %.1f s (%s, %d Hz)", load_s_total,
+             job.get("codec_precision", "float32"), rate)
+
+    model_box: dict[str, Any] = {"model": None}
+
+    def cleanup() -> None:
+        if cuda:
+            torch.cuda.empty_cache()
 
     @torch.inference_mode()
     def encode_ref(ref_wav: str) -> Any:
@@ -210,30 +323,85 @@ def run(job: dict[str, Any]) -> dict[str, Any]:
         indices, feature_lengths = codec.encode(audios, lengths)
         return indices[0, :, : feature_lengths[0]].cpu()
 
+    def after_encode() -> None:
+        if cuda:
+            with torch.inference_mode():
+                codec.to("cpu")
+            gc.collect()
+            torch.cuda.empty_cache()
+            log.info("fish exp: codec offloaded to CPU (allocated %d MB)",
+                     torch.cuda.memory_allocated() // 1_048_576)
+
+    def before_generate() -> None:
+        nonlocal load_s_total
+        started = time.time()
+        # fish_speech.models.text2semantic.inference.init_model for S2-Pro, plus the upstream context override
+        model = DualARTransformer.from_pretrained(str(checkpoint), load_weights=True,
+                                                  max_length=max_seq_len if max_seq_len != own_length else None)
+        if not isinstance(model, DualARTransformer):
+            raise ValueError(f"{checkpoint} is not an S2-Pro (dual_ar) checkpoint")
+        model = model.to(device=device, dtype=precision).eval()
+        model._cache_setup_done = False
+        with torch.device(device):
+            model.setup_caches(max_batch_size=1, max_seq_len=model.config.max_seq_len,
+                               dtype=next(model.parameters()).dtype)
+        model_box["model"] = model
+        dt = time.time() - started
+        load_s_total += dt
+        log.info("fish exp: S2-Pro LM loaded in %.1f s (context %d of %d, %s; allocated %d MB)",
+                 dt, max_seq_len, own_length, job.get("precision", "bfloat16"),
+                 torch.cuda.memory_allocated() // 1_048_576 if cuda else 0)
+
     @torch.inference_mode()
-    def generate(codes: Any, ref_text: str, text: str, settings: dict[str, Any]) -> tuple[Any, int, int]:
+    def generate_codes(codes: Any, ref_text: str, text: str, settings: dict[str, Any]) -> tuple[Any, int]:
         pieces = []
-        for response in generate_long(model=model, device=device, decode_one_token=decode_one_token_ar, text=text,
-                                      num_samples=1, max_new_tokens=settings["max_new_tokens"],
+        for response in generate_long(model=model_box["model"], device=device, decode_one_token=decode_one_token_ar,
+                                      text=text, num_samples=1, max_new_tokens=settings["max_new_tokens"],
                                       top_p=settings["top_p"], top_k=settings["top_k"],
                                       repetition_penalty=settings["repetition_penalty"],
                                       temperature=settings["temperature"], compile=False, prompt_text=[ref_text],
                                       prompt_tokens=[codes]):
             if response.action == "sample" and response.codes is not None:
-                pieces.append(response.codes)
+                pieces.append(response.codes.cpu())
         if not pieces:
             raise RuntimeError("the model produced no audio frames")
         merged = torch.cat(pieces, dim=1)
-        audio = decode_to_audio(merged.to(device), codec)
-        return np.clip(audio.float().cpu().numpy(), -1.0, 1.0), rate, int(merged.shape[1])
+        return merged, int(merged.shape[1])
 
-    def cleanup() -> None:
+    def after_generate() -> None:
+        model_box["model"] = None
+        gc.collect()
         if cuda:
             torch.cuda.empty_cache()
+            log.info("fish exp: S2-Pro LM unloaded (allocated %d MB)",
+                     torch.cuda.memory_allocated() // 1_048_576)
 
-    items = process_items(job["items"], encode_ref=encode_ref, generate=generate, seed_all=set_seed,
-                          write=lambda path, wav, wav_rate: write_wav_atomic(path, wav, wav_rate, sf.write),
-                          cleanup=cleanup)
+    def before_decode() -> None:
+        if cuda:
+            with torch.inference_mode():
+                codec.to(device)
+            log.info("fish exp: codec restored to %s (allocated %d MB)",
+                     device, torch.cuda.memory_allocated() // 1_048_576)
+
+    @torch.inference_mode()
+    def decode_audio(codes: Any) -> tuple[Any, int]:
+        audio = decode_to_audio(codes.to(device), codec)
+        return np.clip(audio.float().cpu().numpy(), -1.0, 1.0), rate
+
+    items = process_items_staged(
+        job["items"],
+        encode_ref=encode_ref,
+        after_encode=after_encode,
+        before_generate=before_generate,
+        generate_codes=generate_codes,
+        after_generate=after_generate,
+        before_decode=before_decode,
+        decode_audio=decode_audio,
+        seed_all=set_seed,
+        write=lambda path, wav, wav_rate: write_wav_atomic(path, wav, wav_rate, sf.write),
+        cleanup=cleanup,
+    )
+    load_s = round(load_s_total, 1)
     vram = {"max_memory_allocated": int(torch.cuda.max_memory_allocated()) if cuda else None,
             "max_memory_reserved": int(torch.cuda.max_memory_reserved()) if cuda else None}
     return {"items": items, "vram": vram, "sample_rate": rate, "load_s": load_s, "max_seq_len": max_seq_len,
