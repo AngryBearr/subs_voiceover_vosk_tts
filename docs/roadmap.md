@@ -106,15 +106,30 @@ Branch `feat/zero-teratts-wave-1` (from `origin/develop @ b089120`); details and
        and a direct-RU ceiling control on extreme lines.
     3. `stepfun-ai/Step-Audio-EditX` (Apache-2.0, 8-bit) optional backup for re-coloring real hero audio.
 - **Staged plan & gates:**
-  - **Wave 0A (0 new models):** ESpeech pure RU upper bound on paired `calm`/`energetic` studio donors (plus clean
-    emotional RU test clips if needed); verify audible shift, voice continuity, CER, and stress.
-  - **Wave 0B (0 new models):** X-Voice cross-lingual transfer on 6–8 real characters from short clips of
-    *Survivor*, *TAR*, and *Superman: Doomsday* using **identical neutral Russian reference text** across calm vs
-    expressive EN inputs, testing default vs tuned X-Voice (`denoise_ref=False`, `cfg_strength`, `Stage 1`) ->
-    ESpeech, and auditing selection washout (winning take vs median of 6 takes).
-  - **Wave 0C (gated on 0A/0B):** short-clip shoot-out & randomized scene-mix blind listening pack comparing M7
-    baseline, `D` (zero-bank manner-guided take selection + mild tempo/phrasing), `B` (real emotional ref bank),
-    `A′/A` (`IndexTTS-2.5`), and `Fish S2-Pro` (2-hop RU-ref bypass + direct control), reported per show.
+  - **Wave 0A — done (07.12.2026, GO, `research/exp_m8_w0a_espeech.py`, `output/exp_m8_w0/w0a/report_0a.md`):**
+    6 balanced studio donors × 4 RU lines (`96 fixed_seed` + `48 prod_retry`). Pure RU->RU ESpeech transferred
+    **60.9%** median arousal (`100%` direction on `fixed_seed`, `61.8%` on `prod_retry`, `GigaAM-Emo` `neutral -0.369
+    -> angry +0.228 / positive +0.154`) with **`0.000` CER, `0%` stress errors (homographs clean), `0%` audio flags,
+    `0%` rescue**, and zero retry washout (`washout_ratio = 1.014`). Cross-mood `cos(ener_out, calm_ref) = 0.660`
+    reached **87%** of the real human cross-mood ceiling (`0.759`; same-mood fidelity `0.827 -> 0.794`).
+  - **Wave 0B — done (07.12.2026, STRONG GO on transfer / ear check ready, `research/exp_m8_w0b_xvoice.py`,
+    `output/exp_m8_w0/w0b/report_0b.md`):** 6 characters (3M/3F across *Superman: Doomsday*, *TAR S01E02*,
+    *Survivor S50E02*) with identical neutral RU reference text (`144` X-Voice takes, `0.000` CER, `0` defects).
+    - Turning off `denoise_ref` + raising `cfg_strength` to `3.2` boosted X-Voice cross-lingual arousal retention
+      from **48% -> 67%** (`+19 pp`) while *raising* same-mood speaker similarity (`cos_expr_ref` up on 5/6 chars).
+    - End-to-end on held-out expressive lines: `D_best_take` (calm ref, best of 4 seeds) kept only **8%** (too weak
+      alone); `B_default` kept **19%** (`67%` fallback); **`B_tuned`** (tuned X-Voice + same-mood `manner_floor`
+      `cos_expr >= 0.35, cos_calm >= 0.25`) kept **41% overall** (**47%** Superman, **62%** TAR; Survivor dragged to
+      4% only because Cirie's leaked male clip was cleanly rejected at `cos_calm = 0.10`), with **`0.007` CER, `0/3`
+      stress errors, `0` text flags, `0` defects**.
+    - Remaining open gaps motivating Wave 0C: `B_tuned` shifted pitch `+6.3..+8.9 st` (`cos_to_centroid 0.50 -> 0.38`,
+      noisy field clips like Christian down to `0.21–0.24`), and real-clip mining cannot cover missing moods
+      (whisper, sadness, controlled tension) or contaminated clusters.
+  - **Wave 0C (next, gated on ear check / user go-ahead):** short-clip shoot-out & randomized scene-mix blind
+    listening pack on the same 6 characters + whisper/sad lines comparing `M7_calm`, `B_tuned`, `A′/A`
+    (`IndexTeam/IndexTTS-2.5` with `emo_audio_prompt` & tunable `emo_alpha` -> tuned X-Voice -> ESpeech), and
+    `fishaudio/s2-pro` (2-hop RU-ref bypass skipping X-Voice + direct RU ceiling on whispers/shouts), reported per
+    show.
   - **Wave 1 (gated on Wave 0):** speaker-relative multimodal delivery detector (`neutral` / `raised` / `shout` /
     `soft` / `whisper`, intensity `0–2`) fusing acoustic baseline deviations + $0 LLM context tag in
     `stt/translate.py` (`>=85%` precision, `<=5%` false triggers on neutral speech).
