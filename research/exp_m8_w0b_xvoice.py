@@ -694,7 +694,7 @@ def export_reference(show: Show, pieces: Sequence[Mapping[str, Any]], source: st
     wav = show.path / ("separation/vocals.16k.wav" if source == "vocals" else "audio.wav")
     parts = [read_span(wav, float(p["start_s"]), float(p["end_s"])) for p in pieces]
     audio = stitch_reference([a for a, _ in parts], parts[0][1])
-    write_wav(path, audio, RATE)
+    write_wav(path, audio, RATE, subtype="PCM_16")  # pydub in X-Voice reads PCM_16 natively without ffprobe
     return audio
 
 
@@ -915,6 +915,9 @@ def stage_xvoice(out_dir: Path, selection: Mapping[str, Any], scorer: Any, force
         started = time.monotonic()
         worker = {r["id"]: r for r in runner(todo, out_dir / "xvoice")}
         log.info("xvoice: %d takes in %d s", len(todo), round(time.monotonic() - started))
+        errors = [r["error"] for r in worker.values() if r.get("error")]
+        if len(errors) == len(todo):
+            raise RuntimeError(f"all {len(todo)} X-Voice takes failed; first error: {errors[0]}")
     characters = {c["id"]: c for c in selection["characters"]}
     takes = []
     for item in items:

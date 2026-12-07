@@ -428,7 +428,7 @@ def test_full_flow_with_fakes(tmp_path: Path) -> None:
         assert character["en_ref_delta"] > 0.1 and character["m7_ref"]["exists"]
         assert len(character["tests"]) == 3 and all("tts_text" in t for t in character["tests"])
         assert sf.info(character["refs"]["calm_en"]["wav"]).samplerate == 24000
-        assert sf.info(character["refs"]["expr_en"]["wav_raw"]).subtype == "FLOAT"
+        assert sf.info(character["refs"]["expr_en"]["wav_raw"]).subtype == "PCM_16"
         assert character["speaker_calm_centroid"]["model"] == "resnet293-ft"
         assert all(t["delta_arousal"] > 0.1 for t in character["tests"] if t["kind"] == "expressive")
     w0b.check_disjoint(selection)
