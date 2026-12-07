@@ -1288,6 +1288,45 @@ its "M5C" (identity layer) was built as M5B and its "M5D" (show capability plumb
   the 8.11 trial logs, so no real TAR replay (team cards, a whole season, the self-clone fallback) was possible; the
   anime profile has no real episode either. Both wait for media.
 
+## 2–7.12 Milestone 6: acoustic hygiene, clean voice selection, speaker/gender robustness
+
+Code merged to `develop @ b089120` on 02.12.2026 (before M7 below, which branched from it); the M6C multi-episode TAR
+benchmark and the closeout ran on 06–07.12.2026, after M7, with the M7 defaults. Driven by the 01.12 listening on
+Death Note v2 (Light's mother cloned from a narrowband TV clip of the mixed cluster `S06`).
+
+- **M6A** (`edb670e`, `4c2d3b5`): acoustic hygiene module `stt/acoustic.py` — track-relative tags for narrowband /
+  radio, reverb / echo, scream / cry, singing and speech over music — plus an optional AST audio tagger
+  (`acoustic.enabled: true` by default; `acoustic.audio_tagger: true` for `anime`).
+- **M6B** (`276ce0a`, `91ee508`): a clean cloning centroid and anti-radio / anti-echo reference scoring in
+  `stt/ref_quality.py`, acoustic hygiene in `stt/voice_bank.py` and `stt/own_voice.py`, a multi-episode `ref_pool`
+  and clean-centroid scoring in `stt/ru_samples.py`.
+- **M6C** (`05ee15a`, `c43b5ed`, `5e610e0`, `e695fcf`..`b089120`): in-band `stt/cluster_split.py`, `mixed_with`,
+  `dissolve_reject`, distorted-speech gender guards in `stt/line_gender.py`, `review.json` hints, prints / voice
+  computed on the refined diarization and the opt-in `speaker_refine.regroup_turns` (off by default after it hurt
+  anime), a compact vocal cache, chunked movie mix, the unified `line_prints` cache, incremental translation by gender
+  signature, the `movie` profile and the `/dub-run` setup.
+- **M6C multi-episode live check, TAR S01 `E01–E05`** (06–07.12.2026, `$0`, subscription; audit
+  `exp_m7_wave5_verify/tar_s01e02_e05_audit.md`). Four consecutive episodes seeded
+  from E01, 3,317 voiced lines; the season bank grew to 24 people / 21 clean season references
+  (`amazing_race.Season 01.references`):
+
+  | Episode | Voiced | Bank | Own | Subcluster | Donor twin | Real voices | TeraTTS | Cos median | Gender mismatch `0.90` |
+  |---|---|---|---|---|---|---|---|---|---|
+  | `S01E02` | 869 | 623 (71.7%) | 150 (17.3%) | 41 | 55 (6.3%) | 93.7% | 0% | 0.473 | 4 (0.5%) |
+  | `S01E03` | 816 | 793 (97.2%) | 13 | 0 | 10 (1.2%) | 98.8% | 0% | 0.439 (own 0.723) | 5 (0.7%) |
+  | `S01E04` | 840 | 820 (97.6%) | 14 | 0 | 6 (0.7%) | 99.3% | 0% | 0.449 | 5 (0.7%) |
+  | `S01E05` | 792 | 770 (97.2%) | 0 | 5 | 17 (2.1%) | 97.9% | 0% | 0.503 (p10 0.230) | 0 (0.0%) |
+
+  - `S01E03`: `3/3` crowd lines native. `S01E05`: the 5 subcluster lines have cos median `0.831`, `0% < 0.45`;
+    gender mismatch at `0.85` is `2 (0.3%)`.
+  - Totals (`E02–E05`): **`0 / 3,317 (0.0%)` TeraTTS** (`4/4` crowd lines native), **`3,006 bank (90.6%)`**,
+    **`97.3%` real voices** (`98.7%` on `E03–E05`), gender mismatch `0.90`: `14 (0.5%)`, one
+    `likely_false_flip_own_speaker` in all 3,317 lines (`0` on `E03–E05`).
+- **`subtitles.short_hint_repair`** checked offline on the unseen TAR `S01E02–E05` (471 pinned SDH lines):
+  `repaired=[]` (`+0` words) on all 4 episodes, so it stays opt-in (`false`).
+- **Left open:** fine-tuning or calibrating `stt/line_gender.py` on distorted speech, crying and voice imitations
+  (`docs/roadmap.md`).
+
 ## 4–6.12 Milestone 7 («Zero-TeraTTS»): no TeraTTS lines in the ESpeech track
 
 Branch `feat/zero-teratts-wave-1` (from `origin/develop @ b089120`), completed 2026-12-06. Benchmark: 5 core episodes,
@@ -1361,4 +1400,17 @@ Branch `feat/zero-teratts-wave-1` (from `origin/develop @ b089120`), completed 2
       Dr. Murphy, `donor_twin` cut `110 -> 63`), cos median `0.633 -> 0.647`, p10 `0.099 -> 0.173`, `<0.45: 26.8% -> 21.2%`,
       gender mismatch `0.85: 3.2% -> 2.6%`, `0.90: 1.5% -> 1.4%`.
   - Noticed there: `Superman.Doomsday.2007.mkv` has a Russian dub as stream `0:a:0` and English as `0:a:1`; choosing
-    the stream by `source_lang` is an open item in `docs/roadmap.md`.
+    the stream by `source_lang` was fixed on 07.12 (below).
+
+## 7.12 After M7: multi-audio MKV stream selection and the documentation overhaul
+
+- **Multi-audio MKVs** (`fe179d5`): the audio stream is chosen by `show.source_lang` instead of taking the first one
+  (`stt/audio.py`, `stt/transcribe.py`, `stt/mix.py`, `stt/run.py`, `stt/own_voice.py`, `stt/voice_bank.py`,
+  `stt/manual_clip.py`, `stt/mix_preview.py`, `stt/refine_speakers.py`, `stt/episode_media.py`, `stt/episode_vo.py`,
+  `stt/selftest.py`), with full cache provenance and invalidation. Verified on the real multi-audio
+  `Superman: Doomsday` MKV: it selects `a:1 eng Оригинал 6ch` instead of `a:0 rus Многоголосый 2ch`. +64 tests in
+  `tests/test_audio_stream_selection.py`.
+- **User documentation overhaul** (`627bbec`): `docs/configuration.md` + `.ru.md`, `docs/ui_guide.md` + `.ru.md`,
+  refreshed `ui/help.md`, `README.md` and `docs/readme.md`; cross-reviewed twice and verified.
+- **Dr. Murphy in `Superman: Doomsday`:** the 6 `own_retain` lines turned out to be an LLM glossary gender error
+  overriding `voice_gender="female"` (`0.981`), not an acoustic misread (open item in `docs/roadmap.md`).
