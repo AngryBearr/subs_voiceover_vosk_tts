@@ -16,9 +16,10 @@ names); accepted and rejected proposals are written to `subs.ru.proofread.json`.
 
 `--incremental` (set by `stt.run` unless the stage is forced): when the English text and timing are the ones the
 existing translation was made from (`input_signature` in `subs.ru.usage.json`), nothing is translated again. A renamed
-speaker only updates the speaker fields (no LLM request); a changed gender re-checks the first-person forms of the
-lines whose gender changed only (`try_incremental_update`). Another glossary, model, style card, duration budget,
-`--extend` or source language means the whole translation again.
+speaker only updates the speaker fields (no LLM request); a line whose own gender changed is re-checked for its
+first-person forms (`try_incremental_update`). An active speaker card that flipped between male and female means the
+whole translation again: other people's lines speak about or to that person. Another glossary, model, style card,
+duration budget, `--extend` or source language means the whole translation again.
 
 Optional character style cards (the season's file given with `--styles`, `character_styles.json` in the episode
 folder, or a `style` object on a card of `speakers.json`: register, ты/вы address, honorifics, notes) are added to
@@ -39,6 +40,7 @@ import statistics
 import sys
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -77,6 +79,9 @@ Rules:
   готова"; a male speaker - "я устал", "я был готов". When a line addresses or describes another
   person, infer who it is from context and the speaker cards and agree with THEIR gender
   ("ты сделала" to a woman). Plural "you" to a group -> "вы".
+- Gender precedence: a line's "g" (when present) is the gender of ITS speaker for first-person forms;
+  the speaker cards give the gender of everyone else the line talks to or about. The glossary is for
+  names and terms only: a glossary note never changes a speaker's or a line's gender.
 - Names: transliterate consistently (use "label_ru" when it is a name). Keep show-specific terms
   from the glossary.
 - Write numbers (ranges too: "три-четыре года"), units and symbols in words as they should be spoken,
@@ -119,7 +124,8 @@ speaker gender ("g") and "max" = the characters that fit its time window. Lines 
 
 Report ONLY lines with a real error:
 - a word that does not exist in Russian or is misspelt ("познаться" instead of "познакомиться");
-- broken grammar or agreement: gender, case, number, tense; first-person forms must agree with "g";
+- broken grammar or agreement: gender, case, number, tense; first-person forms must agree with "g", and
+  references to other characters follow the speaker cards ("gender"), never a contradictory glossary note;
 - wrong meaning: a mistranslation, a lost negation, mixed-up people or numbers;
 - English left untranslated by mistake (names and terms of the glossary may stay as the glossary writes them);
 - a name written differently from the glossary or the speaker cards ("label_ru").
@@ -419,6 +425,14 @@ def for_source(prompt: str, source_lang: str = "en") -> str:
             + f'\n\nThe field "en" holds the {language} original (the field keeps its name); translate from {language}.')
 
 
+def _cue_gender(record: Mapping[str, Any]) -> dict[str, str]:
+    """``{"g": gender}`` of a line whose own gender is known (male/female), else nothing. Sent with every such line,
+    not only when it differs from its speaker card: the line's gender is what its first-person forms follow, and the
+    payload stays the same whatever card the speaker has."""
+    gender = record.get("gender")
+    return {"g": gender} if gender in ("male", "female") else {}
+
+
 def translate_records(
     records: list[dict[str, Any]],
     speakers: list[dict[str, Any]],
@@ -446,7 +460,8 @@ def translate_records(
             lines = [{"ctx": True, "s": c["speaker"], "en": " ".join(c["text"]), "ru": c["ru"]}
                      for c in done[-context_size:]]
             lines += [
-                {"i": r["index"], "s": r.get("speaker"), "en": " ".join(r["text"]), "max": budgets[r["index"]]}
+                {"i": r["index"], "s": r.get("speaker"), **_cue_gender(r), "en": " ".join(r["text"]),
+                 "max": budgets[r["index"]]}
                 for r in pending
             ]
             translated.update(_ask(client, for_source(SYSTEM_PROMPT, source_lang),
@@ -512,7 +527,7 @@ def shorten_pass(
             if pos > 0:  # previous line as context for pronouns and addressees
                 prev = records[pos - 1]
                 lines.append({"ctx": True, "s": prev.get("speaker"), "ru": translated[prev["index"]]})
-            lines.append({"i": idx, "s": rec.get("speaker"), "en": " ".join(rec["text"]),
+            lines.append({"i": idx, "s": rec.get("speaker"), **_cue_gender(rec), "en": " ".join(rec["text"]),
                           "ru": translated[idx], "max": budgets[idx]})
         answers = _ask(client, SHORTEN_PROMPT, build_prompt(cards, "", lines, styles), set(targets[i : i + batch_size]))
         for idx, text in answers.items():
@@ -658,9 +673,13 @@ def try_incremental_update(folder: Path, records: list[dict[str, Any]], speakers
 
     - "metadata_only": no gender changed (a speaker was renamed, or lines moved to another speaker of the same gender):
       the Russian lines are rebuilt from the fresh English lines with their old text, no LLM request;
-    - "gender_fix_only": some lines or speakers changed gender: the lines whose own gender changed are all re-checked
-      (`gender_fix_pass`), the other lines of a changed speaker only when a first-person form looks wrong;
-    - None: there is no translation of this very text under these conditions; the whole translation has to run.
+    - "gender_fix_only": some lines changed gender (or a speaker card changed to/from "unknown"): the lines whose own
+      gender changed are all re-checked (`gender_fix_pass`), the other lines of a changed speaker only when a
+      first-person form looks wrong;
+    - None: there is no translation of this very text under these conditions, or an active speaker card flipped between
+      male and female (mapped by where the majority of that speaker's lines went, so speaker-ID renumbering alone does
+      not trigger it while a real male<->female recast does, even across renumbering, because other people's lines
+      speak to or about that person); the whole translation has to run.
 
     A line is always built from the fresh English line: only the translation itself (`text`, `budget_chars`,
     `window_ms`) comes from the old file, so no stale field of the old line survives.
@@ -697,6 +716,30 @@ def try_incremental_update(folder: Path, records: list[dict[str, Any]], speakers
         if not isinstance(old_cues, dict) or not isinstance(old_speakers, dict):
             return None
         new_cues, new_speakers = new["cue_genders"], new["speaker_genders"]
+        # Map each active old speaker (with known male/female card gender) to the new speaker holding >50% of its
+        # spoken cues: pure ID renumbering keeps the same gender, unknown->known ("Who is this?") stays incremental,
+        # 0-cue cards are ignored, and a real male<->female recast triggers full translation even across renumbering.
+        flows: dict[str, Counter[str]] = {}
+        for e, r in zip(existing, records):
+            if r.get("non_speech"):
+                continue
+            old_sid, new_sid = e.get("speaker"), r.get("speaker")
+            if isinstance(old_sid, str) and isinstance(new_sid, str) \
+                    and old_speakers.get(old_sid) in ("male", "female"):
+                flows.setdefault(old_sid, Counter())[new_sid] += 1
+        recast: list[str] = []
+        for old_sid, counts in sorted(flows.items()):
+            new_sid, top_n = counts.most_common(1)[0]
+            if top_n * 2 <= sum(counts.values()):
+                continue
+            old_g, new_g = old_speakers[old_sid], new_speakers.get(new_sid)
+            if new_g in ("male", "female") and new_g != old_g:
+                tag = old_sid if old_sid == new_sid else f"{old_sid}->{new_sid}"
+                recast.append(f"{tag} {old_g}->{new_g}")
+        if recast:
+            log.info("Speaker card gender flipped (%s): the whole translation runs again for references to them",
+                     ", ".join(recast))
+            return None
         moved = {key for key in set(old_speakers) | set(new_speakers) if old_speakers.get(key) != new_speakers.get(key)}
         own = {r["index"] for r in records if old_cues.get(str(r["index"])) != new_cues[str(r["index"])]}
         changed = [r for e, r in zip(existing, records) if not r.get("non_speech")

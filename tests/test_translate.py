@@ -153,25 +153,24 @@ def test_a_renamed_speaker_updates_the_fields_without_any_llm_request(tmp_path: 
     assert all("person_id" not in r for r in _read(tmp_path / "subs.ru.json"))
 
 
-def test_a_changed_gender_checks_only_its_lines(tmp_path: Path) -> None:
+def test_a_changed_speaker_card_gender_needs_the_whole_translation(tmp_path: Path) -> None:
+    """Other people's lines speak to or about the speaker ("она сказала", "ты готов"): the first-person check cannot
+    see them, so a card that turned male/female means a new translation."""
     _translated(tmp_path)
     records = [{**r, "gender": "female"} if r["speaker"] == "S02" else r for r in _records()]
     speakers = [{**s, "gender": "female"} if s["id"] == "S02" else s for s in _speakers()]
-    assert _update(tmp_path, records, speakers, Client) == "gender_fix_only"
-    assert len(Client.calls) == 1
-    asked = [json.loads(x) for x in Client.calls[0].split("Lines:\n", 1)[1].splitlines()]
-    assert [x["i"] for x in asked] == [2, 4] and {x["g"] for x in asked} == {"female"}
-    out = _read(tmp_path / "subs.ru.json")
-    assert [r["text"][0] for r in out] == [RU[1], "Я так устала.", RU[3], "Я сделала это."]
-    assert [r["gender"] for r in out] == ["female", "female", "female", "female"]
-    assert "Я так устала." in (tmp_path / "subs.ru.srt").read_text(encoding="utf-8")
+    assert _update(tmp_path, records, speakers, _no_client) is None
+    # the same through main --incremental: the whole translation runs, its lines carry their own gender
+    (tmp_path / "subs.en.json").write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+    (tmp_path / "speakers.json").write_text(json.dumps(speakers, ensure_ascii=False), encoding="utf-8")
+    with mock.patch.object(translate, "OpenRouterClient", Client):
+        translate.main([str(tmp_path), "--parallel", "1", "--incremental"])
+    sent = [json.loads(x) for x in Client.calls[0].split("Lines:\n", 1)[1].splitlines()]
+    assert [(x["i"], x["g"]) for x in sent] == [(1, "female"), (2, "female"), (3, "female"), (4, "female")]
     usage = _read(tmp_path / "subs.ru.usage.json")
-    assert usage["incremental"]["mode"] == "gender_fix_only" and usage["incremental"]["changed"] == [2, 4]
-    assert usage["incremental"]["gender_flagged"] == 2 and usage["incremental"]["gender_fixed"] == 2
-    assert usage["input_signature"]["speaker_genders"]["S02"] == "female"
-    # the same inputs again: nothing changed any more
+    assert "incremental" not in usage and usage["input_signature"]["speaker_genders"]["S02"] == "female"
     Client.calls = []
-    assert _update(tmp_path, records, speakers, _no_client) == "metadata_only"
+    assert _update(tmp_path, records, speakers, _no_client) == "metadata_only"  # up to date now
 
 
 def test_one_line_heard_as_another_gender_asks_about_that_line_only(tmp_path: Path) -> None:
@@ -183,13 +182,97 @@ def test_one_line_heard_as_another_gender_asks_about_that_line_only(tmp_path: Pa
     assert [r["text"][0] for r in _read(tmp_path / "subs.ru.json")] == [RU[1], RU[2], RU[3], "Я сделала это."]
 
 
-def test_a_speaker_gender_change_without_wrong_forms_makes_no_request(tmp_path: Path) -> None:
-    """The card of the speaker changed, the lines kept their own gender: only the pattern decides, and it finds nothing."""
+def test_a_speaker_card_that_became_unknown_stays_incremental(tmp_path: Path) -> None:
+    """A card that lost its gender asks no new references; the lines kept their own gender: the pattern finds nothing."""
     _translated(tmp_path)
-    speakers = [{**s, "gender": "male"} if s["id"] == "S01" else s for s in _speakers()]
+    speakers = [{**s, "gender": "unknown"} if s["id"] == "S01" else s for s in _speakers()]
     assert _update(tmp_path, _records(), speakers, _no_client) == "gender_fix_only"
     incremental = _read(tmp_path / "subs.ru.usage.json")["incremental"]
     assert incremental["changed"] == [1, 3] and incremental["gender_flagged"] == 0
+
+
+def test_a_new_speaker_id_does_not_force_the_whole_translation(tmp_path: Path) -> None:
+    """Only a card present before and after counts as a changed card; line 4 moved to a new voice of its gender."""
+    _translated(tmp_path)
+    records = [{**r, "speaker": "S03"} if r["index"] == 4 else r for r in _records()]
+    speakers = [*_speakers(), {"id": "S03", "name": None, "gender": "male", "cues": 1}]
+    assert _update(tmp_path, records, speakers, _no_client) == "gender_fix_only"
+
+
+def test_unknown_to_known_card_stays_incremental(tmp_path: Path) -> None:
+    """Answering 'Who is this?' (unknown -> male/female) updates only that speaker's lines incrementally."""
+    unknown_speakers = [{**s, "gender": "unknown"} if s["id"] == "S02" else s for s in _speakers()]
+    unknown_records = [{**r, "gender": "unknown"} if r["speaker"] == "S02" else r for r in _records()]
+    (tmp_path / "subs.en.json").write_text(json.dumps(unknown_records, ensure_ascii=False), encoding="utf-8")
+    (tmp_path / "speakers.json").write_text(json.dumps(unknown_speakers, ensure_ascii=False), encoding="utf-8")
+    Client.calls = []
+    with mock.patch.object(translate, "OpenRouterClient", Client):
+        translate.main([str(tmp_path), "--parallel", "1"])
+    Client.calls = []
+    female_speakers = [{**s, "gender": "female"} if s["id"] == "S02" else s for s in _speakers()]
+    female_records = [{**r, "gender": "female"} if r["speaker"] == "S02" else r for r in _records()]
+    assert _update(tmp_path, female_records, female_speakers, Client) == "gender_fix_only"
+    asked = [json.loads(x)["i"] for x in Client.calls[0].split("Lines:\n", 1)[1].splitlines()]
+    assert asked == [2, 4]
+
+
+def test_speaker_id_renumbering_stays_incremental_while_renumbered_recast_retranslates(tmp_path: Path) -> None:
+    _translated(tmp_path)
+    # 1. Pure speaker-ID swap (S01 <-> S02 with cues swapped to match) keeps everyone's gender -> stays incremental.
+    swapped_speakers = [
+        {"id": "S01", "name": "Bob", "gender": "male", "cues": 2},
+        {"id": "S02", "name": "Ana", "gender": "female", "cues": 2},
+    ]
+    swapped_records = [{**r, "speaker": "S02" if r["speaker"] == "S01" else "S01"} for r in _records()]
+    assert _update(tmp_path, swapped_records, swapped_speakers, _no_client) == "gender_fix_only"
+
+    # 2. Genuine male -> female recast across renumbering (S02 M -> S03 F) triggers full translation.
+    _translated(tmp_path)
+    recast_speakers = [_speakers()[0], {"id": "S03", "name": "Bob", "gender": "female", "cues": 2}]
+    recast_records = [{**r, "speaker": "S03", "gender": "female"} if r["speaker"] == "S02" else r for r in _records()]
+    assert _update(tmp_path, recast_records, recast_speakers, _no_client) is None
+
+    # 3. A 0-cue speaker card flipping male -> female does NOT trigger full translation.
+    extra_before = [*_speakers(), {"id": "S09", "name": None, "gender": "male", "cues": 0}]
+    (tmp_path / "subs.en.json").write_text(json.dumps(_records(), ensure_ascii=False), encoding="utf-8")
+    (tmp_path / "speakers.json").write_text(json.dumps(extra_before, ensure_ascii=False), encoding="utf-8")
+    with mock.patch.object(translate, "OpenRouterClient", Client):
+        translate.main([str(tmp_path), "--parallel", "1"])
+    extra_after = [*_speakers(), {"id": "S09", "name": None, "gender": "female", "cues": 0}]
+    assert _update(tmp_path, _records(), extra_after, _no_client) == "gender_fix_only"
+
+    # 4. Moving a single cue to an existing opposite-gender speaker stays incremental.
+    _translated(tmp_path)
+    moved_one = [{**r, "speaker": "S01", "gender": "female"} if r["index"] == 4 else r for r in _records()]
+    assert _update(tmp_path, moved_one, _speakers(), Client) == "gender_fix_only"
+
+
+def test_translation_payload_carries_the_line_gender() -> None:
+    """Every line with a known gender of its own carries "g", also when it differs from its speaker card."""
+    records = [{**r, "gender": "female"} if r["index"] == 4 else r for r in _records()]
+    records[0] = {**records[0], "gender": "unknown"}
+    Client.calls = []
+    out = translate.translate_records(records, _speakers(), Client(), budgets={n: 40 for n in RU},  # type: ignore[arg-type]
+                                      batch_size=10, context_size=0)
+    assert out == RU
+    sent = [json.loads(x) for x in Client.calls[0].split("Lines:\n", 1)[1].splitlines()]
+    assert [x.get("g") for x in sent] == [None, "male", "female", "female"]
+    assert "Speaker cards:" in Client.calls[0]
+
+
+def test_system_and_proofread_prompts_put_speaker_gender_above_glossary_notes() -> None:
+    prompt = translate.SYSTEM_PROMPT
+    assert 'a line\'s "g"' in prompt and "speaker cards give the gender of everyone else" in prompt
+    assert "a glossary note never changes a speaker's or a line's gender" in prompt
+    assert "never a contradictory glossary note" in translate.PROOFREAD_PROMPT
+
+    # shorten_pass also passes "g" for lines with a known gender.
+    records = [{**r, "gender": "female"} if r["index"] == 4 else r for r in _records()]
+    Client.calls = []
+    translate.shorten_pass(records, _speakers(), dict(RU), Client(),  # type: ignore[arg-type]
+                           budgets={1: 40, 2: 40, 3: 40, 4: 5}, tolerance=1.0)
+    sent = [json.loads(x) for x in Client.calls[0].split("Lines:\n", 1)[1].splitlines() if not json.loads(x).get("ctx")]
+    assert [(x["i"], x.get("g")) for x in sent] == [(4, "female")]
 
 
 def test_a_line_whose_gender_changed_is_asked_even_when_the_pattern_sees_nothing(tmp_path: Path) -> None:

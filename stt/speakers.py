@@ -22,6 +22,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
+import numbers
 import re
 import sys
 from collections.abc import Collection
@@ -33,6 +35,12 @@ from stt.llm import DEFAULT_MODEL, OpenRouterClient
 from stt.runner import load_json, save_json
 
 log = logging.getLogger("stt.speakers")
+
+# An explicit male/female conflict between the LLM and the acoustic voice estimate goes to the voice only when the
+# voice is this sure, heard this long and not a child (see ``reconcile_voice_gender``).
+VOICE_RECONCILE_MIN_CONF = 0.95
+VOICE_RECONCILE_MIN_CLEAN_S = 5.0
+VOICE_RECONCILE_MAX_P_CHILD = 0.5
 
 SYSTEM_PROMPT = """You analyze a diarized English transcript of a TV show / film to identify its speakers.
 Speaker IDs (S01, S02, ...) come from automatic voice clustering: usually one ID = one person,
@@ -53,6 +61,9 @@ For EVERY speaker ID return:
   Combine the acoustic voice estimate (given with confidence) with textual evidence: pronouns others
   use about them (he/she/him/her), gendered self-references, gendered words (wife, husband, guys),
   the name. Strong textual evidence overrides a low-confidence or conflicting voice estimate.
+  Glossary notes, honorifics and titles ("Dr.", "Officer", "Professor") are NOT gender evidence: they
+  never override a high-confidence voice estimate. Only pronouns in the dialogue, gendered
+  self-references and the cast count as textual evidence against the voice.
 - "gender_evidence": short explanation, e.g. "voice 0.97 + 'she' in S04 line 12".
 - "same_as": ID of another speaker that is very likely the same person, else null.
 - "mixed_with": list of other speaker IDs or names mixed into this cluster (e.g. ["S09"] or ["TV announcer"]),
@@ -121,7 +132,7 @@ def build_prompt(
     table = [
         {
             "id": s["id"],
-            "voice_gender": s.get("gender"),
+            "voice_gender": _voice_gender(s),
             "voice_gender_conf": s.get("gender_conf"),
             "voice_age": s.get("age"),
             "child_prob": s.get("p_child"),
@@ -146,14 +157,112 @@ def build_prompt(
     )
 
 
-def apply_cards(speakers: list[dict[str, Any]], cards: list[dict[str, Any]]) -> None:
-    """Merge LLM cards into speaker dicts, tracking where the final gender came from."""
+def _voice_gender(speaker: dict[str, Any]) -> Any:
+    """The acoustic gender estimate: ``voice_gender`` once ``apply_cards`` preserved it (a rerun, where ``gender`` may
+    already be the LLM's or a reconciled answer), else ``gender`` as ``stt.transcribe`` wrote it. A preserved
+    ``"unknown"`` stays unknown: falling back to ``gender`` would show the LLM's old answer as the voice."""
+    voice = speaker.get("voice_gender")
+    return voice if voice is not None else speaker.get("gender")
+
+
+def _finite(value: Any) -> float | None:
+    """``value`` as a finite float, else None (missing, not a number, NaN or infinite)."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    val = float(value)
+    return val if math.isfinite(val) else None
+
+
+def _cast_confirms(speaker: dict[str, Any], gender: str, cast: dict[str, Any] | None) -> bool:
+    """The one cast member the card's character name matches (``stt.cast.find_member``) has ``gender``."""
+    if not cast or not speaker.get("name"):
+        return False
+    from stt.cast import find_member
+
+    member = find_member(str(speaker["name"]), cast)
+    return member is not None and member.get("gender") == gender
+
+
+def reconcile_voice_gender(speakers: list[dict[str, Any]], *, cast: dict[str, Any] | None = None,
+                           allow_voice_reconcile: bool = True) -> list[str]:
+    """Settle an explicit male/female conflict between the LLM (``llm_gender``) and a sure acoustic estimate
+    (``voice_gender``) in favour of the voice. An invented glossary note ("Мужчина, учёный") once made a woman's voice
+    male (Superman: Doomsday, S08 Dr. Murphy, voice female 0.981 over 22.8 s).
+
+    The voice wins only when it is male/female, ``gender_conf`` >= ``VOICE_RECONCILE_MIN_CONF``, ``clean_s`` >=
+    ``VOICE_RECONCILE_MIN_CLEAN_S`` and ``p_child`` is absent or below ``VOICE_RECONCILE_MAX_P_CHILD`` (NaN in any of
+    them: no decision). It never wins over an LLM "unknown", on a mixed cluster (``_is_mixed``; a named card with a
+    partial ``mixed_with`` is one person and does count), or when the cast member of the card's name confirms the LLM
+    (a man voiced by a woman). The winner gets ``gender_source`` "voice_reconcile" and a ``gender_conflict`` record.
+    Returns one note per reconciled card."""
+    notes: list[str] = []
+    reconciled_ids: set[str] = set()
+    reverted_ids: set[str] = set()
+    by_id = {s["id"]: s for s in speakers}
+    for speaker in speakers:
+        speaker.pop("gender_conflict", None)
+        if speaker.get("gender_source") in ("manual", "cast", "voice_bank"):
+            continue
+        llm_gender, voice_gender = speaker.get("llm_gender"), _voice_gender(speaker)
+        was_reconciled = speaker.get("gender_source") == "voice_reconcile"
+        if was_reconciled and llm_gender in ("male", "female"):
+            # Re-evaluate from the LLM's answer so --no-llm reruns stay reversible when a flag/override changes.
+            speaker["gender"] = llm_gender
+            speaker["gender_source"] = "voice+text" if llm_gender == voice_gender else "text"
+            reverted_ids.add(speaker["id"])
+        if speaker.get("gender_source") == "same_as":
+            target = _same_as_target(speaker, by_id)
+            if target is not None and target.get("gender_source") in ("manual", "cast", "voice_bank"):
+                continue
+        if (not allow_voice_reconcile or llm_gender not in ("male", "female")
+                or voice_gender not in ("male", "female") or llm_gender == voice_gender or _is_mixed(speaker)):
+            continue
+        conf, clean_s = _finite(speaker.get("gender_conf")), _finite(speaker.get("clean_s"))
+        p_child_raw = speaker.get("p_child")
+        p_child = _finite(p_child_raw)
+        if conf is None or conf < VOICE_RECONCILE_MIN_CONF or clean_s is None or clean_s < VOICE_RECONCILE_MIN_CLEAN_S:
+            continue
+        if p_child_raw is not None and (p_child is None or p_child >= VOICE_RECONCILE_MAX_P_CHILD):
+            continue
+        if _cast_confirms(speaker, llm_gender, cast):
+            continue
+        speaker.update({
+            "gender": voice_gender, "gender_source": "voice_reconcile",
+            "gender_conflict": {"llm": llm_gender, "voice": voice_gender, "conf": conf, "clean_s": clean_s,
+                                "p_child": p_child, "resolved": voice_gender, "reason": "high_conf_voice"},
+        })
+        reconciled_ids.add(speaker["id"])
+        reverted_ids.discard(speaker["id"])
+        note = (f"{speaker['id']} {speaker.get('name') or '-'}: LLM {llm_gender} vs voice {voice_gender} "
+                f"(conf {conf:.3f}, clean {clean_s:.1f}s) -> {voice_gender}")
+        log.info("gender reconcile: %s", note)
+        notes.append(note)
+    # Propagate reconciled or reverted target genders to followers linked via same_as (skip manual/mixed cards).
+    changed_targets = reconciled_ids | reverted_ids
+    if changed_targets:
+        for speaker in speakers:
+            if (speaker["id"] in changed_targets or not speaker.get("same_as")
+                    or speaker.get("gender_source") == "manual" or _is_mixed(speaker)):
+                continue
+            target = _same_as_target(speaker, by_id)
+            if target is not None and target["id"] in changed_targets and target.get("gender") in ("male", "female"):
+                speaker.update({"gender": target["gender"], "gender_source": "same_as"})
+                speaker.pop("gender_conflict", None)
+    return notes
+
+
+def apply_cards(speakers: list[dict[str, Any]], cards: list[dict[str, Any]], *, cast: dict[str, Any] | None = None,
+                allow_voice_reconcile: bool = True) -> None:
+    """Merge LLM cards into speaker dicts, tracking where the final gender came from. The LLM's own answer stays in
+    ``llm_gender``; a sure acoustic estimate settles an opposite answer (``reconcile_voice_gender``)."""
     by_id = {c.get("id"): c for c in cards if isinstance(c, dict)}
+    carded: list[dict[str, Any]] = []
     for speaker in speakers:
         card = by_id.get(speaker["id"])
         if not card:
             continue
-        voice_gender = speaker.get("voice_gender", speaker.get("gender"))
+        carded.append(speaker)
+        voice_gender = _voice_gender(speaker)
         speaker["voice_gender"] = voice_gender
         llm_gender = card.get("gender") if card.get("gender") in ("male", "female") else "unknown"
         speaker.update(
@@ -167,6 +276,7 @@ def apply_cards(speakers: list[dict[str, Any]], cards: list[dict[str, Any]]) -> 
                 "llm_confidence": card.get("confidence"),
                 "gender_evidence": card.get("gender_evidence"),
                 "gender": llm_gender,
+                "llm_gender": llm_gender,
                 "gender_source": (
                     "unknown" if llm_gender == "unknown"
                     else "voice+text" if llm_gender == voice_gender
@@ -179,6 +289,7 @@ def apply_cards(speakers: list[dict[str, Any]], cards: list[dict[str, Any]]) -> 
             speaker["mixed_with"] = mixed_with
         else:
             speaker.pop("mixed_with", None)
+    reconcile_voice_gender(carded, cast=cast, allow_voice_reconcile=allow_voice_reconcile)
 
 
 def normalize_mixed_with(value: Any) -> list[str]:
@@ -320,6 +431,7 @@ def apply_cast_host(speakers: list[dict[str, Any]], cast: dict[str, Any] | None,
                         "name_evidence": f"role '{role}': the season host in the cast"})
         if host.get("gender") in ("male", "female"):
             speaker.update({"gender": host["gender"], "gender_source": "cast"})
+            speaker.pop("gender_conflict", None)
         log.info("cast host: %s (%s) is %s", speaker["id"], role, host["name"])
 
 
@@ -357,7 +469,8 @@ def apply_same_as(speakers: list[dict[str, Any]], protected: frozenset[str] = fr
         speaker.update({"name": target["name"], "name_source": "same_as",
                         "name_evidence": f"the LLM marked this voice as the same person as {target['id']}"})
         if theirs in ("male", "female"):
-            speaker.update({"gender": theirs, "gender_source": target.get("gender_source") or "text"})
+            src = target.get("gender_source") or "text"
+            speaker.update({"gender": theirs, "gender_source": "same_as" if src == "manual" else src})
         if sure_name(target):  # the name is as sure as the card it was copied from
             speaker["llm_confidence"] = max(speaker.get("llm_confidence") or 0, target.get("llm_confidence") or 0, 0.9)
         log.info("same_as: %s merged into %s (%s)", speaker["id"], target["id"], target["name"])
@@ -367,9 +480,14 @@ def apply_overrides(speakers: list[dict[str, Any]], overrides: dict[str, dict[st
     for speaker in speakers:
         override = overrides.get(speaker["id"])
         if override:
+            if "gender" in override:
+                speaker.setdefault("voice_gender", speaker.get("gender"))
             speaker.update(override)
             if "gender" in override:
                 speaker["gender_source"] = "manual"
+                speaker.pop("gender_conflict", None)
+            elif "mixed" in override:
+                speaker.pop("gender_conflict", None)
 
 
 def update_records(records: list[dict[str, Any]], speakers: list[dict[str, Any]]) -> None:
@@ -389,11 +507,13 @@ def name_speakers(
     folder: Path, model: str, *, use_llm: bool = True, reasoning: str | None = None, glossary: str = "",
     bank_path: Path | None = None, cast_path: Path | None = None, saved_llm: bool = False,
     identities: bool = True, nonperson_guard: Any = None, merge_identities: bool = True, team_cards: bool = False,
+    allow_voice_reconcile: bool = True,
 ) -> list[dict[str, Any]]:
     """Name the speakers of ``folder`` (see the module doc). ``nonperson_guard``: ``stt.tribes.NonpersonGuard`` (None: no
     guard, names are taken as given). ``merge_identities`` off (anime): the voice bank names nobody by voice and merges
     no names by spelling. Cards the bank knows carry its permanent ``person_id``. ``team_cards`` (``show.card_kind``
-    "team"): the LLM is told about team cards and a team named as one person is undone (``team_names``)."""
+    "team"): the LLM is told about team cards and a team named as one person is undone (``team_names``).
+    ``allow_voice_reconcile`` off: the LLM's gender stays even against a sure voice (``reconcile_voice_gender``)."""
     speakers_path, subs_path = folder / "speakers.json", folder / "subs.en.json"
     speakers, records = load_json(speakers_path), load_json(subs_path)
     bank = voice_bank.VoiceBank.load(bank_path, merge_identities=merge_identities) if bank_path else None
@@ -404,7 +524,7 @@ def name_speakers(
         reject_nonperson_names(speakers, cast, nonpersons)  # the LLM is not shown a tribe as a voice match
     saved_path = folder / "speakers.llm.json"
     if saved_llm and saved_path.exists():  # apply the earlier answer again, no request
-        apply_cards(speakers, load_json(saved_path).get("cards", []))
+        apply_cards(speakers, load_json(saved_path).get("cards", []), cast=cast, allow_voice_reconcile=False)
         log.info("LLM naming: the saved answer %s", saved_path.name)
     elif use_llm:
         client = OpenRouterClient(model, reasoning=reasoning)
@@ -417,7 +537,7 @@ def name_speakers(
         progress.tick(1, 1, "requests")
         cards = answer.get("speakers", []) if isinstance(answer, dict) else answer
         save_json(saved_path, {"model": model, "usage": client.usage.to_dict(), "cards": cards})
-        apply_cards(speakers, cards)
+        apply_cards(speakers, cards, cast=cast, allow_voice_reconcile=False)
         log.info("LLM naming: %s", client.usage.to_dict())
     override_path = folder / "speakers.override.json"
     overrides = load_json(override_path) if override_path.exists() else {}
@@ -434,6 +554,7 @@ def name_speakers(
     apply_cast_host(speakers, cast, protected)
     apply_overrides(speakers, overrides)  # before the merge: a card a person named is the one others point to
     apply_same_as(speakers, protected)
+    reconcile_voice_gender(speakers, cast=cast, allow_voice_reconcile=allow_voice_reconcile)
     if cast:  # cast spellings; names not in the cast and gender conflicts listed
         from stt.cast import check_speakers
 
@@ -476,6 +597,8 @@ def main(argv: list[str] | None = None) -> None:
                         help="Never name a voice by the bank's prints or merge names by spelling (anime)")
     parser.add_argument("--team-cards", action="store_true",
                         help="Name cards of two people are teams: never one speaker named \"A & B\" (show.card_kind team)")
+    parser.add_argument("--no-voice-gender-reconcile", action="store_true",
+                        help="Keep the LLM's gender even when a sure voice estimate says the opposite")
     parser.add_argument("--saved-llm", action="store_true",
                         help="Apply the saved speakers.llm.json instead of asking the LLM again")
     parser.add_argument(
@@ -494,7 +617,7 @@ def main(argv: list[str] | None = None) -> None:
     name_speakers(Path(args.folder), args.model, use_llm=not args.no_llm, reasoning=reasoning, glossary=glossary,
                   bank_path=args.voice_bank, cast_path=args.cast, saved_llm=args.saved_llm,
                   identities=not args.no_identities, merge_identities=not args.no_merge_identities,
-                  team_cards=args.team_cards,
+                  team_cards=args.team_cards, allow_voice_reconcile=not args.no_voice_gender_reconcile,
                   nonperson_guard=NonpersonGuard.from_args(args.nonpersons, args.nonperson_extra))
 
 
