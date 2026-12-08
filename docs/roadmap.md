@@ -143,6 +143,21 @@ Branch `feat/zero-teratts-wave-1` (from `origin/develop @ b089120`); details and
     - **Pending user ear check & targeted follow-ups:** listen to `IndexTTS-2.5` vs `Fish S2-Pro` scene mixes; if
       promising, quick 3–5 min follow-ups available (`IndexTTS` higher `emo_alpha=0.80`; `Fish` stronger tags
       `[shouting]`/`[angry]`; or backup Track 0C-3 `Step-Audio-EditX-AWQ-4bit`).
+  - **Wave 0D — done (07–08.12.2026, 18-scene video-synced blind listening, `research/exp_m8_w0d_blind.py`,
+    `output/exp_m8_w0/w0d_blind/blind_pack/results_decoded.md`):** 18/18 scenes fully rated blind across 6 characters
+    (3M/3F, 3 shows) and 5 emotions (`4 angry`, `4 excited`, `4 sad`, `4 whisper`, `2 neutral`), with synced muted
+    video + English original + randomized A/B/C/D scene mixes (`0` leaks, `0` duplicates).
+    - **Overall blind scores (normalized 0–100% / mean / head-to-head vs `M7_calm`):**
+      1. **`Fish_bypass_ESpeech`**: **81%** (`mean 3.31`, `9` 1st places, `4W / 7T / 5L` vs M7, `1` defect tag).
+      2. **`M7_calm`** *(current prod)*: **81%** (`mean 3.17`, `12` 1st places, `15/18` «Попал в эмоцию», `2` defect tags).
+      3. **`Fish_direct_RU`**: **69%** (`mean 2.83`, `8` 1st places, `5W / 5T / 8L` vs M7, `6` «Ровно», `1` defect tag).
+      4. **`IndexTTS_vec`** (`emo_alpha=0.80` -> X-Voice -> ESpeech): **69%** (`mean 3.08`, `5` 1st places, `2W / 4T / 7L` vs M7, `4` defect tags).
+    - **By emotion:** `angry` -> `Fish_bypass_ESpeech` **75%** / `Fish_direct_RU` **75%** (`2W/1T/1L`) vs `M7` 71% (`IndexTTS` 33%); `whisper` -> `Fish_direct_RU` **92%** (`2W/1T/1L`, 4/4 emotion hits) vs `M7` 83% / `Fish_bypass` 83% (`IndexTTS` 58%); `excited` -> `M7` **92%** (`IndexTTS` 89%, `Fish_bypass` 83%, `Fish_direct` 62%); `sad` -> `M7` **92%** (`Fish_bypass` 83%, `IndexTTS` 83%, `Fish_direct` 58%).
+    - **Diagnostic verdict (pre-registered gate NOT met yet):**
+      - **3-hop `IndexTTS -> X-Voice -> ESpeech` eliminated:** listener repeatedly praised emotion capture (`g02`, `g05`, `g13`, `g18`) but rejected cumulative muffled/echo/robotic audio degradation across 3 cloning hops.
+      - **`Fish_direct_RU`** impressed on real whispers (`92%`), angry shouts (`g08`, `g11`), and audible sighs (`g03`, `g13`), but was too inconsistent (`6` flat takes, occasional robotic tone & cutoff/overflow) for general use.
+      - **`Fish_bypass_ESpeech`** preserved clean ESpeech audio and led on Survivor (`80% vs 67%`), Lois (`100%`), and Rick (`83% vs 44%`), yet tied `M7_calm` overall (`4W / 7T / 5L`) because ESpeech smooths out subtle Fish details (breaths/whispers) and calm-ref cloning limits high-energy range.
+      - **Key takeaway:** current `M7_calm` already scores `81%` (`15/18` emotion hits) because clean Russian timbre + punctuation + `-12 dB` English original carries most scenes; adding an 11 GB model is not justified without a clearer win (options: test `Step-Audio-EditX` in-place audio editing / narrow `whisper`+`angry` polish, or pause M8 and return to higher-ROI backlog).
   - **Wave 1 (gated on Wave 0):** speaker-relative multimodal delivery detector (`neutral` / `raised` / `shout` /
     `soft` / `whisper`, intensity `0–2`) fusing acoustic baseline deviations + $0 LLM context tag in
     `stt/translate.py` (`>=85%` precision, `<=5%` false triggers on neutral speech).
