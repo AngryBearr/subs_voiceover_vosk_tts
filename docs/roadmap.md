@@ -46,8 +46,9 @@ number in `docs/history.md`.
 - **Multi-episode check (TAR `S01E02–E05` seeded from E01, `$0`):** `0 / 3,317 (0.0%)` TeraTTS, `90.6%` of lines from
   the season bank, `97.3%` real voices (`98.7%` on `E03–E05`), gender mismatch `0.5%` at `0.90`, one likely false
   gender flip in all 3,317 lines.
-- **Still open from M6C:** fine-tuning or calibrating the gender classifier (`stt/line_gender.py`) on distorted
-  speech, crying and voice imitations (see "Remaining generic voices" below).
+- **M6C follow-up (08.12.2026):** false per-line gender flips on shouts / voice imitations of a speaker's own voice
+  are now guarded at the source by `line_gender.own_voice_guard` (`stt/line_gender.py`, `docs/history.md`). Fine-tuning
+  the gender classifier itself remains deferred unless new false flips surface.
 
 ### M7: «Zero-TeraTTS» — done (06.12.2026)
 
@@ -113,16 +114,27 @@ handled as follows:
 - unnamed recurring voices across episodes — the existing cross-episode `ref_pool` (`stt/voice_bank.py`,
   `POOL_IDENTITY_STRONG = 0.78`), `identity_pool` cards stay out of `SeasonVoices`.
 
+- source-gender fixes (08.12.2026, `docs/history.md`):
+  - **LLM glossary vs acoustic voice gender (`speakers.voice_gender_reconcile: true`, `stt/speakers.py`,
+    `stt/translate.py`):** high-confidence non-child acoustic voice estimates (`gender_conf >= 0.95`,
+    `clean_s >= 5.0 s`, `p_child < 0.5`) now settle explicit male/female LLM conflicts on non-mixed cards unless
+    confirmed by the season `cast`, `manual` override, or anime/Japanese opt-out; `stt/translate.py` puts cue `"g"` and
+    speaker cards above glossary notes and re-translates full episodes on genuine male↔female card recasts.
+    Offline check across 10 saved episodes (207 cards): reconciles **1/207** — *Dr. Murphy* (`S08` in *Superman:
+    Doomsday*, `male -> female`, all 17 cues updated), 0 false reconciliations;
+  - **own-voice guard against false per-line flips (`line_gender.own_voice_guard: true`, `stt/line_gender.py`,
+    `stt/review.py`):** cancels clean flip candidates whose `resnet293-ft` voice print matches their own card-agreeing
+    speaker (`agree >= 0.75` over `>= 5` scored clean lines including raw flips, `own_cos >= 0.25`, rank-#1 across
+    people, margin `>= 0.05` over best opposite-gender centroid) and records a manual-check `own_voice_hint`.
+    Read-only replay (`research/line_gender_guard_replay.py`, 10 saved episodes): cancels **4/60** saved flips
+    (including *Frank* `#109` on TAR `S01E02`, `own_cos=0.541`, margin `+0.174`, `agree=0.936`), preserves **8/8**
+    *Dr. Murphy* wrong-card flips.
+
 Still open:
 
 - the remaining donor-twin lines are not the person's own voice (162 of 2,988 on the core set, `<1 s` tails and
   cameos; 55 of 869 on TAR `S01E02`, then `6–17` per episode (`0.7%–2.1%`) on `S01E03–E05` as the season bank
   fills; 63 of 670 on `Superman: Doomsday`);
-- known false gender flips that are kept in the own voice rather than fixed at the source:
-  - Frank `#109` on TAR `S01E02` — a false flip by the gender classifier; the fix is the open M6C piece,
-    fine-tuning or calibrating `stt/line_gender.py` on distorted speech, crying and voice imitations;
-  - the 6 `own_retain` lines of Dr. Murphy in `Superman: Doomsday` — not an acoustic misread: the LLM glossary
-    gender was wrong and overrode `voice_gender="female"` (`0.981`);
 - subtitle labels as hints where they exist.
 
 ## Listening and reference follow-ups

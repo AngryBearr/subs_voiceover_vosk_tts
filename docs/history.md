@@ -9,6 +9,57 @@ What comes after the current pipeline (`docs/stt_local.md`). Numbers are from S2
 The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `models/fireredtts3`,
 ...) were deleted on 29.10.2026; what each showed is summed up in `docs/experiments.md`.
 
+## Source-gender quality fixes: voice-vs-LLM reconciliation & own-voice flip guard (08.12.2026)
+
+Closed both source-gender backlog items from M6C/M7 (branch `fix/source-gender-quality`):
+
+- **1. High-confidence acoustic voice vs LLM gender reconciliation (`stt/speakers.py`, `stt/translate.py`, `stt/run.py`,
+  `stt/config.py`, `stt_config.json`):**
+  - *Root cause:* hallucinated glossary notes (e.g. `"Мужчина, учёный"` for *Dr. Murphy* `S08` in *Superman: Doomsday*)
+    made `stt/speakers.py` override an unambiguous acoustic estimate (`voice_gender="female"`, `conf=0.981`,
+    `clean_s=22.76 s`, `p_child=0.002`) with `"male"`, and poisoned both first-person and third-person Russian pronouns.
+  - *Fix:* `reconcile_voice_gender()` runs in `name_speakers()` **after** `team_names`, `reject_nonperson_names`,
+    `apply_subtitle_names`, `voice_bank.resolve`, `apply_cast_host`, first `apply_overrides`, and `apply_same_as`.
+    When LLM and acoustic voice give opposite `male`/`female` genders on a non-mixed card (skipping `manual`, `cast`,
+    `voice_bank`, cast-confirmed characters, and anime/Japanese profiles) with `gender_conf >= 0.95`,
+    `clean_s >= 5.0 s`, and `p_child < 0.5`, the voice wins (`gender_source="voice_reconcile"`, `gender_conflict`
+    recorded, `llm_gender` and `voice_gender` preserved for idempotent reruns, and reconciled/reverted genders synced
+    to `same_as` followers). Prompts in `stt/speakers.py` and `stt/translate.py` (including `PROOFREAD_PROMPT` and
+    `shorten_pass` `"g"`) state that honorifics and glossary notes never override speaker/line gender.
+    `try_incremental_update` maps active male/female speakers by dominant (`>50%`) cue flow so a genuine
+    `male <-> female` card recast triggers a full re-translation (even across ID renumbering), while `unknown -> known`
+    ("Who is this?"), pure ID renumbering, and 0-cue card edits stay incremental.
+  - *Config:* `speakers.voice_gender_reconcile: true` by default (`false` in `presets.previous` and `shows.anime`;
+    CLI `--no-voice-gender-reconcile`, validated bool in `stt/config.py`).
+  - *Offline check (read-only across 10 saved M6/M7 episodes, 207 cards):* reconciles **1/207** — *Dr. Murphy* `S08`
+    (`male -> female`, all 17 cues updated in temp copy end-to-end `name_speakers --saved-llm`), 0 other cards changed.
+
+- **2. Own-voice guard against false per-line gender flips (`stt/line_gender.py`, `stt/review.py`, `stt/run.py`,
+  `stt/config.py`, `stt_config.json`, `research/line_gender_guard_replay.py`):**
+  - *Root cause:* acoustic distortion tags did not fire on 5/5 false flips (e.g. *Frank* `#109` in *TAR S01E02*, voice
+    imitation / loud delivery); only the speaker's own `resnet293-ft` voice print separated false flips from genuine
+    diarization bleed.
+  - *Fix:* `own_voice_guard()` reuses the existing `audit.resnet293-ft` print cache (`stt/line_prints.py`), embedding
+    only clean flip candidates plus up to 24 longest clean lines per known speaker (degrading cleanly without crashing if
+    local `resnet293-ft` weights are absent). Distorted flips keep first priority (`distorted_hints`), and manually
+    gendered cards (`gender_source="manual"`) are never flipped. A clean flip candidate is cancelled only when:
+    (a) the speaker has `>= 5` scored clean lines (including `raw` flip candidates so wrong-card speakers cannot look
+    unanimously agreeing) with `>= 75%` card-gender agreement; (b) `own_cos >= 0.25`; (c) own centroid ranks #1 among
+    distinct people (`person_key` allies split clusters of the same person); (d) an opposite-gender centroid exists and
+    `own_cos - best_opposite_cos >= 0.05`. Cancelled lines are saved as `own_voice_hints` in `line_gender.json` and
+    merged into `review.json` / `review.srt` as manual-check notes (stripping any conflicting automatic `fix["gender"]`
+    while keeping unrelated fixes and never clobbering `distorted_gender_hint`).
+  - *Config:* `line_gender.own_voice_guard: true` by default (`false` in `presets.previous`; CLI `--no-own-voice-guard`,
+    validated bool in `stt/config.py`).
+  - *Read-only replay (`research/line_gender_guard_replay.py` -> `output/exp_m9_gender/replay_report.md`, 10 saved
+    episodes):* **60 -> 56** flips, cancelling **4/60** (*TAR S01E01* `#524` Emily, *S20E02* `#150` Russell Hantz,
+    *S50E02* `#466` Cirie Fields, and *TAR S01E02* `#109` Frank: `own_cos=0.5408`, `best_opp=0.3672`,
+    `agree=0.9355` over 31 lines), while preserving **8/8** *Dr. Murphy* wrong-card flips (`0` lost). *Caveat:* saved
+    episodes do not store non-candidate ensemble probabilities, so clean-line agreement in the offline replay uses cached
+    ResNet gender scores as a proxy; the 3 cancelled flips besides Frank have not been independently blind-listened.
+- **Verification:** triple independent cross-review (`Opus 5.5 high`, `Sol 6.1 high`, `Neon high`; all P0/P1/P2
+  findings fixed and regression-tested); full test suite `pytest tests` passed **3,225 passed, 3 skipped**.
+
 ## M8 emotional voiceover research — paused after Wave 0A–0E (07–08.12.2026)
 
 - Investigated adding natural delivery variation (`angry`, `excited`, `sad`, `whisper`) to EN -> RU character voiceover
