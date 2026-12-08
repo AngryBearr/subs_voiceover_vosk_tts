@@ -12,6 +12,8 @@
                               "on_screen": {"voice": "hero", "track": false},
                               "dub": {"interjections": "dense"}, "crowd": {"enabled": false, "f5_native": false},
                               "fill": {"enabled": false},
+                              "speakers": {"voice_gender_reconcile": false},
+                              "line_gender": {"own_voice_guard": false},
                               "voiceover": {"engines": {"f5": {"fallback": "teratts", "own_voice": {"split_mixed": false},
                                                                "resolve_gender_by_voice": false}}},
                               "mix": {"rest_duck_db": 3.0, "voice_gain_db": 0.0, "loudness_lufs": null},
@@ -54,6 +56,7 @@
                  "core_roles": ["character", "main", "supporting"], "preserve_non_speech": true, "skip_op_ed": true},
         "modes": {"accurate": {"asr": "whisper-large-v3", "fuse": []}, "fast": {"asr": "whisper-large-v3", "fuse": []}},
         "season_voices": {"enabled": false},
+        "speakers": {"voice_gender_reconcile": false},
         "line_gender": {"override": false},
         "acoustic": {"audio_tagger": true},
         "voice_bank": {"identities": false, "stitch": false, "merge_identities": false},
@@ -97,7 +100,8 @@
     "parallel": 4,
     "proofread": true
   },
-  "line_gender": {"enabled": true, "override": true, "voice_override": 0.9},
+  "speakers": {"voice_gender_reconcile": true},
+  "line_gender": {"enabled": true, "override": true, "voice_override": 0.9, "own_voice_guard": true},
   "dub": {
     "interjections": "overlap"
   },

@@ -111,3 +111,52 @@ def test_dump_config_help_names_the_layers(capsys: pytest.CaptureFixture[str]) -
 
 def test_logger_name_constant() -> None:
     assert logging.getLogger("stt.run") is run.log
+
+
+def test_speakers_and_line_gender_flag_forwarding(tmp_path: Path) -> None:
+    from stt import season_voices, shows, speakers
+
+    (tmp_path / "audio.wav").write_bytes(b"RIFF")
+
+    def make_episode(profile: shows.ShowProfile, lg_cfg: dict[str, Any]) -> run.Episode:
+        ep = run.Episode.__new__(run.Episode)
+        ep.out, ep.media, ep.profile = tmp_path, Path("ep.mkv"), profile
+        ep.config = {"voice_bank": {"enabled": False}, "llm": {"model": "m"}, "line_gender": lg_cfg}
+        ep._find_cast = lambda: False  # type: ignore[method-assign]
+        ep.nonperson_argv = lambda: []  # type: ignore[method-assign]
+        ep._host_speakers = lambda: []  # type: ignore[method-assign]
+        return ep
+
+    # 1. Voice-gender reconciliation opt-out for anime/ja/no-merge or speakers.voice_gender_reconcile=false.
+    for profile, sp_cfg, expect_opt_out in (
+        (shows.ShowProfile(cast_kind="generic", source_lang="en", merge_identities=True), {}, False),
+        (shows.ShowProfile(cast_kind="generic", source_lang="en", merge_identities=True),
+         {"voice_gender_reconcile": False}, True),
+        (shows.ShowProfile(cast_kind="anime", source_lang="en", merge_identities=True), {}, True),
+        (shows.ShowProfile(cast_kind="generic", source_lang="ja", merge_identities=True), {}, True),
+        (shows.ShowProfile(cast_kind="generic", source_lang="en", merge_identities=False), {}, True),
+    ):
+        ep = make_episode(profile, {"enabled": True, "own_voice_guard": True})
+        ep.config["speakers"] = sp_cfg
+        captured: list[list[str]] = []
+        with mock.patch.object(season_voices, "restore_first_pass", return_value=False), \
+                mock.patch.object(speakers, "main", side_effect=lambda argv: captured.append(list(argv))), \
+                mock.patch.object(ep, "run_line_gender"):
+            ep.speakers()
+        assert ("--no-voice-gender-reconcile" in captured[0]) is expect_opt_out
+
+    # 2. own_voice_guard forwarding in run_line_gender.
+    for guard_enabled, expect_flag in ((True, False), (False, True)):
+        ep = make_episode(shows.ShowProfile(), {"enabled": True, "override": True, "own_voice_guard": guard_enabled})
+        lg_argv: list[list[str]] = []
+        with mock.patch.object(ep, "_module", side_effect=lambda _stage, _mod, argv: lg_argv.append(list(argv))):
+            ep.run_line_gender()
+        assert ("--no-own-voice-guard" in lg_argv[0]) is expect_flag
+
+    # 3. Config defaults, presets.previous pin, and shows.anime pin.
+    cfg = run.load_json(run.REPO_ROOT / "stt_config.json")
+    assert cfg["line_gender"]["own_voice_guard"] is True
+    assert cfg["speakers"]["voice_gender_reconcile"] is True
+    assert cfg["presets"]["previous"]["settings"]["line_gender"]["own_voice_guard"] is False
+    assert cfg["presets"]["previous"]["settings"]["speakers"]["voice_gender_reconcile"] is False
+    assert cfg["shows"]["anime"]["settings"]["speakers"]["voice_gender_reconcile"] is False

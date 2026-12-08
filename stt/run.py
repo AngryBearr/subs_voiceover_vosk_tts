@@ -638,6 +638,11 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
             argv.append("--no-identities")
         if not self.profile.merge_identities:
             argv.append("--no-merge-identities")
+        speakers_cfg = self.config.get("speakers") or {}
+        if (not speakers_cfg.get("voice_gender_reconcile", True)
+                or self.profile.cast_kind == "anime" or self.profile.source_lang == "ja"
+                or not self.profile.merge_identities):
+            argv.append("--no-voice-gender-reconcile")
         if self._find_cast():
             argv += ["--cast", str(self.cast)]
         if self.profile.card_kind == "team":
@@ -658,6 +663,8 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
         # unknown speakers: their lines' own voices; known: sure-of-other-gender lines
         argv = [str(self.out), "--skip-speakers", ",".join(self._host_speakers())]
         argv += ["--voice-override", str(gender.get("voice_override", 0.9) if gender.get("override", True) else 0)]
+        if not gender.get("own_voice_guard", True):
+            argv.append("--no-own-voice-guard")
         self._module("line_gender", "stt.line_gender", argv)  # GPU, own process
 
     def _styles_file(self) -> Path:

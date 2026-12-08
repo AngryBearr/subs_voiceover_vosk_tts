@@ -481,3 +481,67 @@ def test_own_voice_report_leaves_out_the_parts_of_split_speakers(tmp_path: Path)
                                     encoding="utf-8")
     (own / "S06.json").write_text(json.dumps({"subcluster": "S06@0", "total_speech_s": 2.0}), encoding="utf-8")
     assert set(load_own_voice_report(tmp_path)["speakers"]) == {"S05"}
+
+
+def test_own_voice_guard_hints_load_format_and_merge(tmp_path: Path) -> None:
+    from stt.acoustic import cues_fingerprint
+    from stt.review import load_own_voice_hints
+
+    records = [_rec(1, 0, 2, "S01", "male")]
+    data = {"cues_sha1": cues_fingerprint(records),
+            "voice_override": {"own_voice_hints": [_hint(1)], "distorted_hints": [_hint(2)]}}
+    path = tmp_path / "line_gender.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert load_distorted_hints(tmp_path, records) == [_hint(2)]
+    loaded = load_own_voice_hints(tmp_path, records)
+    assert loaded == [_hint(1)]
+    hints = review_hints(records, SPEAKERS, own_voice_hints=loaded)
+    assert hints[0]["own_voice_hint"] is True and "fix" not in hints[0]
+    assert "Похоже на своего говорящего, пол оставлен" in hints[0]["note"]
+    merged = merge_review_hints([{**hints[0], "note": "Проверка", "fix": {"speaker": "Julie"}}], hints)
+    assert merged[0]["own_voice_hint"] is True and merged[0]["fix"] == {"speaker": "Julie"}
+    write_review(tmp_path, merged)
+    assert "пол оставлен" in (tmp_path / "review.srt").read_text(encoding="utf-8")
+    assert load_own_voice_hints(tmp_path, [dict(records[0], end=2500)]) == []
+    assert review_hints(records, SPEAKERS, own_voice_hints=loaded, fixed_gender={"1"}) == []
+    assert review_hints(records, SPEAKERS, own_voice_hints=loaded, skip={1}) == []
+    assert review_hints([dict(records[0], speaker="S02")], SPEAKERS, own_voice_hints=loaded) == []
+    assert review_hints([dict(records[0], gender="female")], SPEAKERS, own_voice_hints=loaded) == []
+
+
+@pytest.mark.parametrize("contents", ["oops", "[]", '{"voice_override": []}',
+                                    '{"voice_override":{"own_voice_hints":42}}'])
+def test_own_voice_hints_missing_or_malformed(tmp_path: Path, contents: str) -> None:
+    from stt.review import load_own_voice_hints
+
+    assert load_own_voice_hints(tmp_path) == []
+    (tmp_path / "line_gender.json").write_text(contents, encoding="utf-8")
+    assert load_own_voice_hints(tmp_path) == []
+
+
+def test_own_voice_hint_strips_conflicting_gender_fix_keeps_speaker_and_protects_distorted(tmp_path: Path) -> None:
+    from stt.acoustic import cues_fingerprint
+    from stt.review import load_gender_hints
+
+    records = [_rec(1, 0, 2, "S01", "male"), _rec(2, 3, 5, "S01", "male")]
+    data = {"cues_sha1": cues_fingerprint(records),
+            "voice_override": {"own_voice_hints": [_hint(1)], "distorted_hints": [_hint(2)]}}
+    (tmp_path / "line_gender.json").write_text(json.dumps(data), encoding="utf-8")
+    distorted, own = load_gender_hints(tmp_path, records)
+    assert distorted == [_hint(2)] and own == [_hint(1)]
+
+    hints = review_hints(records, SPEAKERS, own_voice_hints=own)
+    assert hints[0]["own_voice_hint"] is True and hints[0]["heard"] == "female (0.94)" and "fix" not in hints[0]
+
+    # Conflicting auto fix["gender"] is stripped while unrelated fix["speaker"] survives.
+    merged_both = merge_review_hints([{**hints[0], "fix": {"gender": "female", "speaker": "Julie"}}], hints)
+    assert merged_both[0]["own_voice_hint"] is True and merged_both[0]["fix"] == {"speaker": "Julie"}
+
+    # When only fix["gender"] was present, "fix" is removed completely.
+    merged_only_gender = merge_review_hints([{**hints[0], "fix": {"gender": "female"}}], hints)
+    assert merged_only_gender[0]["own_voice_hint"] is True and "fix" not in merged_only_gender[0]
+
+    # An existing distorted_gender_hint on the same line is never clobbered by an own_voice_hint.
+    dist_item = {**hints[0], "distorted_gender_hint": True, "own_voice_hint": False, "fix": {"gender": "female"}}
+    merged_dist = merge_review_hints([dist_item], hints)
+    assert merged_dist[0]["distorted_gender_hint"] is True and merged_dist[0]["fix"] == {"gender": "female"}

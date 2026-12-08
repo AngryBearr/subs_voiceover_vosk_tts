@@ -21,6 +21,8 @@ fix. Writes:
 - lines ``stt.line_gender`` did not re-gender because the sound is distorted (``voice_override.distorted_hints`` of
   ``line_gender.json``: radio, shouting, echo) get a note and a ``fix`` with the heard gender
   (``distorted_gender_hint``);
+- lines its own-speaker guard kept unchanged (``voice_override.own_voice_hints``) get a matching Russian note
+  (``own_voice_hint``), not a suggested opposite-gender correction;
 - a speaker that looks like a mixed cluster (``own_voice/report.json``: mixed voices or more than
   ``MIXED_DROPPED_SHARE`` of the speech dropped as another voice; a card with ``mixed_with``) gets one entry on its
   longest line (``speaker_check``);
@@ -244,12 +246,13 @@ def _mixed_note(speaker: dict[str, Any], own_voice: dict[str, Any] | None) -> st
 
 def review_hints(records: list[dict[str, Any]], speakers: list[dict[str, Any]], *,
                  distorted_hints: list[dict[str, Any]] | None = None,
+                 own_voice_hints: list[dict[str, Any]] | None = None,
                  own_voice_report: dict[str, Any] | None = None, fixed_gender: Collection[str] = frozenset(),
                  skip: Collection[int] = frozenset()) -> list[dict[str, Any]]:
-    """Entries for lines whose gender was left alone because the sound is distorted (``distorted_hints`` of
-    ``line_gender.json``) and for speakers that look like a mixed cluster (``own_voice_report``: the ``speakers`` of
-    ``own_voice/report.json``; a card's ``mixed_with``). ``fixed_gender``: line numbers a person already gave a
-    gender.
+    """Entries for lines whose gender was left alone because the sound is distorted or matches their own speaker
+    (``distorted_hints`` / ``own_voice_hints`` of ``line_gender.json``), and for mixed clusters (``own_voice_report``:
+    the ``speakers`` of ``own_voice/report.json``; a card's ``mixed_with``). ``fixed_gender``: line numbers a person
+    already gave a gender.
 
     Both sources may be older than the subtitles, so a hint is used only when it still fits the line: the line has
     text, belongs to the speaker the hint names and is not voiced in the heard gender already. An ``own_voice`` entry
@@ -260,7 +263,8 @@ def review_hints(records: list[dict[str, Any]], speakers: list[dict[str, Any]], 
     cards = {s["id"]: s for s in speakers}
     by_index = {r["index"]: r for r in records}
     out: dict[int, dict[str, Any]] = {}
-    for hint in distorted_hints or []:
+    for hint, own_guard in ([(h, False) for h in distorted_hints or []]
+                            + [(h, True) for h in own_voice_hints or []]):
         try:
             index = int(hint["index"])
         except (KeyError, TypeError, ValueError):
@@ -275,9 +279,18 @@ def review_hints(records: list[dict[str, Any]], speakers: list[dict[str, Any]], 
             continue
         if r.get("gender") == heard:  # nothing to fix
             continue
+        if own_guard and (r.get("gender") not in ("male", "female") or r.get("gender") != hint.get("speaker_gender")):
+            continue
         sure = _confidence(hint.get("p_female"), heard)
-        flags = hint.get("acoustic_flags")
+        if own_guard:
+            if index in out and out[index].get("distorted_gender_hint"):
+                continue  # keep the distorted-line suggestion intact rather than overwriting its note
+            entry = out.setdefault(index, _base_entry(r, cards))
+            entry.update(own_voice_hint=True, heard=heard if sure is None else f"{heard} ({sure:.2f})",
+                         note="Похоже на своего говорящего, пол оставлен; проверьте вручную")
+            continue
         entry = out.setdefault(index, _base_entry(r, cards))
+        flags = hint.get("acoustic_flags")
         entry.update(distorted_gender_hint=True, acoustic_flags=list(flags) if isinstance(flags, list) else [],
                      heard=heard if sure is None else f"{heard} ({sure:.2f})", fix={"gender": heard},
                      note=("Пол по голосу не изменён автоматически из-за искажения звука (радио/крик/эхо); похоже на "
@@ -314,19 +327,48 @@ def merge_review_hints(items: list[dict[str, Any]], hints: list[dict[str, Any]])
         if item is None:
             by_line[hint["line"]] = dict(hint)
             continue
-        for key in ("distorted_gender_hint", "acoustic_flags", "speaker_check"):
+        for key in ("distorted_gender_hint", "own_voice_hint", "acoustic_flags", "speaker_check"):
             if key in hint:
                 item[key] = hint[key]
         if "heard" not in item and "heard" in hint:
             item["heard"] = hint["heard"]
         fixes = [dict(f) for f in (hint.get("fix"), item.get("fix")) if isinstance(f, dict)]
         if fixes:
-            item["fix"] = {k: v for fix in fixes for k, v in fix.items()}
+            merged_fix = {k: v for fix in fixes for k, v in fix.items()}
+            if hint.get("own_voice_hint") and not item.get("distorted_gender_hint"):
+                merged_fix.pop("gender", None)
+            if merged_fix:
+                item["fix"] = merged_fix
+            else:
+                item.pop("fix", None)
         else:
             item.pop("fix", None)
         if hint.get("note") and hint["note"] not in str(item.get("note") or ""):
             item["note"] = f"{item['note']}; {hint['note']}" if item.get("note") else hint["note"]
     return [by_line[k] for k in sorted(by_line)]
+
+
+def load_gender_hints(folder: Path, cues: Sequence[Mapping[str, Any]] | None = None
+                      ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read ``distorted_hints`` and ``own_voice_hints`` from ``<folder>/line_gender.json`` in one pass."""
+    path = folder / "line_gender.json"
+    try:
+        data = load_json(path) if path.exists() else {}
+    except (OSError, ValueError):
+        return [], []
+    if isinstance(data, dict) and data.get("cues_sha1") and cues is not None:
+        from stt.acoustic import cues_fingerprint
+
+        if data["cues_sha1"] != cues_fingerprint(cues):
+            log.warning("review: %s was made for other subtitles; its line-gender hints are skipped", path)
+            return [], []
+    override = data.get("voice_override") if isinstance(data, dict) else None
+    if not isinstance(override, dict):
+        return [], []
+    distorted = override.get("distorted_hints")
+    own_voice = override.get("own_voice_hints")
+    return ([h for h in distorted if isinstance(h, dict)] if isinstance(distorted, list) else [],
+            [h for h in own_voice if isinstance(h, dict)] if isinstance(own_voice, list) else [])
 
 
 def load_distorted_hints(folder: Path, cues: Sequence[Mapping[str, Any]] | None = None) -> list[dict[str, Any]]:
@@ -335,19 +377,12 @@ def load_distorted_hints(folder: Path, cues: Sequence[Mapping[str, Any]] | None 
     With ``cues`` (the current subtitles) a file whose ``cues_sha1`` (``stt.acoustic.cues_fingerprint``: line numbers
     and times, not the text, so English and Russian subtitles give the same one) is of other subtitles gives no
     hints: its line numbers point at other lines. A file of an older version without ``cues_sha1`` is not checked."""
-    path = folder / "line_gender.json"
-    try:
-        data = load_json(path) if path.exists() else {}
-    except (OSError, ValueError):
-        return []
-    if isinstance(data, dict) and data.get("cues_sha1") and cues is not None:
-        from stt.acoustic import cues_fingerprint
+    return load_gender_hints(folder, cues)[0]
 
-        if data["cues_sha1"] != cues_fingerprint(cues):
-            log.warning("review: %s was made for other subtitles; its distorted-line hints are skipped", path)
-            return []
-    hints = ((data.get("voice_override") or {}).get("distorted_hints") if isinstance(data, dict) else None) or []
-    return [h for h in hints if isinstance(h, dict)] if isinstance(hints, list) else []
+
+def load_own_voice_hints(folder: Path, cues: Sequence[Mapping[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Own-speaker guard hints, with the same subtitle-fingerprint check as distorted hints."""
+    return load_gender_hints(folder, cues)[1]
 
 
 def load_own_voice_report(folder: Path) -> dict[str, Any]:
@@ -485,8 +520,10 @@ def review(folder: Path, device: str = "cuda") -> list[dict[str, Any]]:
                      voices, fixed_gender, line_prints=line_prints)
     english = folder / "subs.en.json"  # what stt.line_gender numbered its hints by; the same lines as the Russian
     current = load_json(english) if english.exists() else records
+    distorted_hints, own_voice_hints = load_gender_hints(folder, current)
     items = merge_review_hints(items, review_hints(records, speakers,
-                                                   distorted_hints=load_distorted_hints(folder, current),
+                                                   distorted_hints=distorted_hints,
+                                                   own_voice_hints=own_voice_hints,
                                                    own_voice_report=load_own_voice_report(folder),
                                                    fixed_gender=fixed_gender, skip=skip))
     write_review(folder, items)

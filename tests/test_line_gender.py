@@ -408,6 +408,7 @@ def _episode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, voice_p: dict[int,
              profiles: dict[int, dict[str, Any]] | None, cues: list[dict[str, Any]]) -> Path:
     import stt.audio
     import stt.voice
+    import stt.voice_audit
 
     folder = tmp_path / "ep"
     folder.mkdir()
@@ -423,6 +424,7 @@ def _episode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, voice_p: dict[int,
     monkeypatch.setattr(line_gender, "voice_p_female", lambda *args, **kwargs: dict(voice_p))
     monkeypatch.setattr(stt.audio, "read_wav", lambda path: np.zeros(16000, dtype=np.float32))
     monkeypatch.setattr(stt.voice, "AgeGenderEstimator", _FakeEstimator)
+    monkeypatch.setattr(stt.voice_audit, "span_prints", lambda *args, **kwargs: {})
     return folder
 
 
@@ -556,3 +558,303 @@ def test_voice_p_female_passes_bucket_s_to_the_cache(tmp_path: Path, monkeypatch
     audio = np.zeros(60 * 16000, dtype=np.float32)
     line_gender.voice_p_female([_cue(1, "S02", "female")], audio, 0.0, _FakeEstimator(), "cpu", cache_folder=folder)
     assert seen["bucket_s"] == pytest.approx(0.75)
+
+
+def _guard_data(n: int = 8) -> tuple[list[dict[str, Any]], list[dict[str, Any]],
+                                    dict[int, float], dict[int, np.ndarray]]:
+    cards = [{"id": "M", "gender": "male"}, {"id": "F", "gender": "female"}]
+    cues = [_cue(i, "M", "male") for i in range(1, n + 1)]
+    cues += [_cue(i, "F", "female") for i in range(20, 25)] + [_cue(99, "M", "male")]
+    p = {c["index"]: 0.2 if c["speaker"] == "M" else 0.8 for c in cues}
+    p[99] = 0.99
+    prints = {c["index"]: np.array([2., 0., 0.]) if c["speaker"] == "M" else np.array([0., 0., 3.])
+              for c in cues}
+    prints[99] = np.array([0.8, 0.6, 0.])
+    return cues, cards, p, prints
+
+
+def test_raw_flips_is_pure_and_manual_cards_are_protected() -> None:
+    import copy
+
+    cues, cards, p, _ = _guard_data()
+    before = copy.deepcopy(cues)
+    assert line_gender.raw_flips(cues, cards, p) == {99: ("female", 0.99)}
+    assert cues == before
+    cards[0]["gender_source"] = "manual"
+    assert line_gender.raw_flips(cues, cards, p) == {}
+    cues[-1].update(gender="female", gender_by_voice={"p_female": 0.99})
+    assert override(cues, cards, p) == []
+    assert cues[-1]["gender"] == "male" and "gender_by_voice" not in cues[-1]
+
+
+def test_own_voice_cancels_and_legacy_default_still_flips() -> None:
+    import copy
+
+    cues, cards, p, prints = _guard_data()
+    before = copy.deepcopy(cues)
+    hints = line_gender.own_voice_guard(cues, cards, p, line_gender.raw_flips(cues, cards, p), prints)
+    assert cues == before
+    assert hints[99] == {"index": 99, "speaker": "M", "speaker_gender": "male", "heard_gender": "female",
+                         "p_female": 0.99, "own_cos": pytest.approx(0.8), "best_new_cos": 0.,
+                         "best_new_speaker": "F", "best_card_gender_cos": pytest.approx(0.8),
+                         "agree_share": pytest.approx(8 / 9), "agree_n": 9}
+    own: list[dict[str, Any]] = []
+    assert override(cues, cards, p, line_prints=prints, own_hints_out=own) == []
+    assert own == [hints[99]] and cues[-1]["gender"] == "male" and "gender_by_voice" not in cues[-1]
+    assert [c["index"] for c in override(cues, cards, p)] == [99]
+    assert override(cues, cards, p, line_prints=prints) == []
+    assert cues[-1]["gender"] == "male" and "gender_by_voice" not in cues[-1]
+
+
+@pytest.mark.parametrize("reason", ["closer_opposite", "closer_same", "murphy", "few_lines", "few_prints",
+                                   "missing_candidate", "bad_candidate", "bad_centroid", "mixed_widths",
+                                   "no_opposite"])
+def test_guard_abstains_without_each_required_piece(reason: str) -> None:
+    cues, cards, p, prints = _guard_data(3 if reason == "few_lines" else 8)
+    if reason == "closer_opposite":
+        prints[99] = np.array([0.6, 0., 0.8])
+    elif reason == "closer_same":
+        cards[1]["gender"] = "male"
+        p.update({i: 0.2 for i in range(20, 25)})
+        prints[99] = np.array([0.6, 0., 0.8])
+    elif reason == "murphy":
+        p.update({i: 0.6 for i in range(1, 4)})  # 5/9 < .75; wrong card, even though the prints agree
+        for i in range(4, 9):
+            prints.pop(i)  # agreement must not be measured on just the prints
+    elif reason == "few_prints":
+        for i in range(3, 9):
+            prints.pop(i)
+    elif reason == "missing_candidate":
+        prints.pop(99)
+    elif reason == "bad_candidate":
+        prints[99] = np.array([np.nan, 0., 0.])
+    elif reason == "bad_centroid":
+        for i in range(1, 9):
+            prints[i] = np.zeros(3)
+    elif reason == "mixed_widths":
+        prints[1] = np.ones(2)
+    elif reason == "no_opposite":
+        for i in range(20, 25):
+            prints.pop(i)
+    assert line_gender.own_voice_guard(cues, cards, p, line_gender.raw_flips(cues, cards, p), prints) == {}
+    assert 99 in {c["index"] for c in override(cues, cards, p, line_prints=prints)}
+
+
+@pytest.mark.parametrize(("own_cos", "opposite_cos", "cancel"),
+                         [(0.25, 0.20, True), (0.249, 0.1, False), (0.8, 0.751, False),
+                          (0.8, 0.75, True), (0.8, None, False)])
+def test_guard_exact_cosine_and_margin_boundaries(own_cos: float, opposite_cos: float | None, cancel: bool) -> None:
+    cues, cards, p, prints = _guard_data()
+    prints[99] = np.array([1., 0., 0.])
+    for i in range(1, 9):
+        prints[i] = np.array([own_cos, np.sqrt(1 - own_cos ** 2), 0.])
+    for i in range(20, 25):
+        if opposite_cos is None:
+            prints.pop(i)
+        else:
+            prints[i] = np.array([opposite_cos, 0., np.sqrt(1 - opposite_cos ** 2)])
+    assert bool(line_gender.own_voice_guard(cues, cards, p, line_gender.raw_flips(cues, cards, p), prints)) == cancel
+
+
+def test_guard_agreement_threshold_all_clean_lines_and_gender_tie() -> None:
+    # 7 non-flip clean lines + 1 flip candidate (#99) = 8 scored clean lines total.
+    cues, cards, p, prints = _guard_data(7)
+    p[1] = 0.5  # male requires < .5 (6/8 = 0.75); female includes .5 (7/8 = 0.875)
+    for i in range(4, 8):
+        prints.pop(i)  # agreement still spans all 8 scored clean lines, not only the 3 with prints
+    hints = line_gender.own_voice_guard(cues, cards, p, line_gender.raw_flips(cues, cards, p), prints)
+    assert hints[99]["agree_share"] == pytest.approx(0.75) and hints[99]["agree_n"] == 8
+    p_below = {**p, 2: 0.5}  # 5/8 = 0.625 < 0.75 -> abstains
+    assert line_gender.own_voice_guard(cues, cards, p_below, line_gender.raw_flips(cues, cards, p_below), prints) == {}
+    cards[0]["gender"], cards[1]["gender"] = "female", "male"
+    p_inv = {idx: 1 - value for idx, value in p.items()}
+    flipped = line_gender.own_voice_guard(cues, cards, p_inv, line_gender.raw_flips(cues, cards, p_inv), prints)
+    assert flipped[99]["agree_share"] == pytest.approx(7 / 8) and flipped[99]["agree_n"] == 8
+
+
+@pytest.mark.parametrize("excluded", ["ocr", "on_screen", "fill", "non_speech", "empty", "short", "distorted", "unscored"])
+def test_guard_ignores_unclean_lines(excluded: str) -> None:
+    # 4 non-flip clean lines + #99 = 5 scored clean lines (cancels before cue 0 is excluded, abstains after).
+    cues, cards, p, prints = _guard_data(4)
+    assert 99 in line_gender.own_voice_guard(cues, cards, p, line_gender.raw_flips(cues, cards, p), prints)
+    if excluded == "empty":
+        cues[0]["text"] = [" "]
+    elif excluded == "short":
+        cues[0]["duration"] = 499
+    elif excluded == "unscored":
+        p.pop(1)
+    elif excluded != "distorted":
+        cues[0][excluded] = True
+    acoustic = _acoustic({1: RADIO}) if excluded == "distorted" else None
+    assert line_gender.own_voice_guard(cues, cards, p, line_gender.raw_flips(cues, cards, p), prints, acoustic) == {}
+
+
+def test_guard_centroid_uses_longest_24_prints_and_ties_are_own_first() -> None:
+    cards = [{"id": "M", "gender": "male"}, {"id": "F", "gender": "female"}]
+    cues = [_cue(i, "M", "male") for i in range(1, 26)] + [_cue(99, "M", "male")]
+    cues += [_cue(i, "F", "female") for i in range(200, 205)]
+    prints = {c["index"]: np.array([1., 0., 0.]) if c["speaker"] == "M" else np.array([0., 0., 1.]) for c in cues}
+    prints[1] = np.array([-1., 0., 0.])
+    cues[0]["duration"] = 500  # shortest line of M: dropped from the 24-line centroid
+    p = {c["index"]: 0.2 if c["speaker"] == "M" else 0.8 for c in cues}
+    p[99] = 0.99
+    hints = line_gender.own_voice_guard(cues, cards, p, {99: ("female", 0.99)}, prints)
+    assert hints[99]["own_cos"] == pytest.approx(1.)
+    cards.append({"id": "T", "gender": "male"})
+    for idx in range(40, 45):
+        cues.append(_cue(idx, "T", "male"))
+        p[idx], prints[idx] = 0.2, np.array([1., 0., 0.])
+    assert 99 in line_gender.own_voice_guard(cues, cards, p, {99: ("female", 0.99)}, prints)
+
+
+def test_guard_counts_raw_flips_against_card_agreement() -> None:
+    """Wrong-card speaker with 20 strong flips and 5 weak agreeing lines must NOT appear 100% agreeing."""
+    cards = [{"id": "M", "gender": "male"}, {"id": "F", "gender": "female"}]
+    cues = [_cue(i, "M", "male") for i in range(1, 26)] + [_cue(i, "F", "female") for i in range(100, 105)]
+    p = {i: 0.2 if i <= 5 else 0.96 for i in range(1, 26)}  # 5 agree, 20 strong female flips -> 20% agreement
+    p.update({i: 0.8 for i in range(100, 105)})
+    prints = {c["index"]: np.array([1., 0., 0.]) if c["speaker"] == "M" else np.array([0., 0., 1.]) for c in cues}
+    raw = line_gender.raw_flips(cues, cards, p)
+    assert len(raw) == 20
+    assert line_gender.own_voice_guard(cues, cards, p, raw, prints) == {}
+    changes = override(cues, cards, p, line_prints=prints, smooth_monologue=False)
+    assert len(changes) == 20
+
+
+def test_guard_treats_split_clusters_of_same_person_as_allies() -> None:
+    cues, cards, p, prints = _guard_data()
+    cards[0]["person_id"] = "p_frank"
+    cards.append({"id": "M2", "gender": "male", "person_id": "p_frank"})
+    for idx in range(40, 45):
+        cues.append(_cue(idx, "M2", "male"))
+        p[idx] = 0.2
+        prints[idx] = np.array([0.8, 0.6, 0.])  # closer to #99 (cos=1.0) than M's centroid (cos=0.8)
+    raw = line_gender.raw_flips(cues, cards, p)
+    assert 99 in line_gender.own_voice_guard(cues, cards, p, raw, prints)
+    # Different person_id: M2 is now a rival male speaker, so guard abstains.
+    cards[-1]["person_id"] = "p_other"
+    assert line_gender.own_voice_guard(cues, cards, p, raw, prints) == {}
+
+
+def test_distorted_flip_takes_priority_over_own_voice_guard() -> None:
+    cues, cards, p, prints = _guard_data()
+    distorted: list[dict[str, Any]] = []
+    own: list[dict[str, Any]] = []
+    changes = override(cues, cards, p, acoustic_data=_acoustic({99: RADIO}), hints_out=distorted,
+                       line_prints=prints, own_hints_out=own)
+    assert changes == [] and own == []
+    assert [h["index"] for h in distorted] == [99]
+    assert cues[-1]["gender"] == "male"
+
+
+@pytest.mark.parametrize("bad_p", [float("nan"), float("inf"), float("-inf")])
+def test_raw_flips_ignores_non_finite_p_female(bad_p: float) -> None:
+    cues, cards, p, prints = _guard_data()
+    p[99] = bad_p
+    assert line_gender.raw_flips(cues, cards, p) == {}
+    p[1] = bad_p
+    p[99] = 0.99
+    hints = line_gender.own_voice_guard(cues, cards, p, line_gender.raw_flips(cues, cards, p), prints)
+    assert hints[99]["agree_n"] == 8  # cue 1 with non-finite p is excluded from scored_clean
+
+
+def test_main_degrades_gracefully_when_guard_weights_are_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt import voice_audit
+
+    cues, cards, p, _ = _guard_data()
+    folder = _episode(tmp_path, monkeypatch, p, None, cues)
+    (folder / "speakers.json").write_text(json.dumps(cards), encoding="utf-8")
+    monkeypatch.setattr(voice_audit, "model_sha256", lambda: "missing:/nonexistent/avg_model.pt")
+    monkeypatch.setattr(voice_audit, "span_prints", lambda *a, **k: pytest.fail("should not embed without weights"))
+    assert line_gender.main([str(folder), "--device", "cpu"]) == 0
+    report = _load(folder / "line_gender.json")["voice_override"]
+    assert report["changed"] == 1 and report["own_voice_hints"] == []
+    assert _load(folder / "subs.en.json")[-1]["gender"] == "female"
+
+
+def test_main_embeds_only_candidates_and_top_24_clean_lines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt import voice_audit
+    from stt.line_prints import LinePrintCache
+
+    cards = [{"id": "M", "gender": "male"}, {"id": "F", "gender": "female"}]
+    cues = [_cue(i, "M", "male", duration=1000 + i * 10, end=i * 10_000 + 1000 + i * 10) for i in range(1, 31)]
+    cues.append(_cue(31, "M", "male", ocr=True))
+    cues.append(_cue(32, "M", "male", duration=400, end=32 * 10_000 + 400))
+    cues += [_cue(i, "F", "female") for i in range(100, 105)] + [_cue(99, "M", "male")]
+    p = {c["index"]: 0.2 if c["speaker"] == "M" else 0.8 for c in cues}
+    p[99] = 0.99
+    folder = _episode(tmp_path, monkeypatch, p, None, cues)
+    (folder / "speakers.json").write_text(json.dumps(cards), encoding="utf-8")
+    requested_spans: list[tuple[int, int]] = []
+
+    monkeypatch.setattr(LinePrintCache, "open", staticmethod(lambda *a, **k: object()))
+    monkeypatch.setattr(voice_audit, "model_sha256", lambda: "hash")
+
+    def fake_span_prints(spans: list[tuple[int, int]], *_: Any) -> dict[tuple[int, int], np.ndarray]:
+        requested_spans.extend(spans)
+        by_span = {(c["start"], c["end"]): c for c in cues}
+        return {s: np.array([1., 0., 0.]) if by_span[s]["speaker"] == "M" else np.array([0., 0., 1.]) for s in spans}
+
+    monkeypatch.setattr(voice_audit, "span_prints", fake_span_prints)
+    assert line_gender.main([str(folder), "--device", "cpu"]) == 0
+    by_span = {(c["start"], c["end"]): c["index"] for c in cues}
+    embedded_ids = {by_span[s] for s in requested_spans}
+    # 1 candidate (#99) + top 24 longest clean lines of M (7..30) + 5 clean lines of F (100..104) = 30 spans.
+    assert 99 in embedded_ids and 31 not in embedded_ids and 32 not in embedded_ids
+    assert {1, 2, 3, 4, 5, 6}.isdisjoint(embedded_ids)
+    assert embedded_ids == ({99} | set(range(7, 31)) | set(range(100, 105)))
+
+
+def test_cancelled_flip_cannot_shield_neighbor_from_smoothing() -> None:
+    cues, cards, p, prints = _guard_data()
+    nearby = [dict(_cue(i, "M", "male"), start=i * 2000, end=i * 2000 + 1500) for i in (90, 91, 92, 93)]
+    cues = cues[:-1] + nearby
+    p.update({90: 0.2, 91: 0.99, 92: 0.99, 93: 0.2})
+    prints[91], prints[92] = np.array([0.8, 0.6, 0.]), np.array([0., 0., 1.])
+    hints: list[dict[str, Any]] = []
+    assert override(cues, cards, p, line_prints=prints, own_hints_out=hints) == []
+    assert [h["index"] for h in hints] == [91]
+    assert all("gender_by_voice" not in c for c in cues)
+
+
+def test_main_guard_uses_shared_audit_cache_and_saves_hints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt import voice_audit
+    from stt.line_prints import LinePrintCache
+
+    cues, cards, p, prints = _guard_data()
+    folder = _episode(tmp_path, monkeypatch, p, None, cues)
+    (folder / "speakers.json").write_text(json.dumps(cards), encoding="utf-8")
+    (folder / "source.json").write_text('{"start": 12.5}', encoding="utf-8")
+    seen: dict[str, Any] = {}
+
+    def open_cache(folder_: Path, key: str, **kwargs: Any) -> Any:
+        seen.update(folder=folder_, key=key, **kwargs)
+        return object()
+
+    def span_prints(spans: list[tuple[int, int]], audio: np.ndarray, embed: Any, cache: Any,
+                    offset: float) -> dict[tuple[int, int], np.ndarray]:
+        assert isinstance(embed, voice_audit.LazyEmbedder) and embed.device == "cpu" and offset == 12.5
+        return {(c["start"], c["end"]): prints[c["index"]] for c in cues}
+
+    monkeypatch.setattr(LinePrintCache, "open", staticmethod(open_cache))
+    monkeypatch.setattr(voice_audit, "model_sha256", lambda: "hash")
+    monkeypatch.setattr(voice_audit, "span_prints", span_prints)
+    assert line_gender.main([str(folder), "--device", "cpu"]) == 0
+    assert seen == {"folder": folder, "key": voice_audit.CACHE_KEY, "audio_path": folder / "audio.wav",
+                    "offset_ms": 12500., "model_sha256": "hash", "max_s": 6., "min_s": 0.5}
+    report = _load(folder / "line_gender.json")["voice_override"]
+    assert report["changed"] == 0 and report["own_voice_hints"][0]["index"] == 99
+    assert report["distorted_hints"] == [] and _load(folder / "subs.en.json")[-1]["gender"] == "male"
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_main_no_candidates_or_disabled_guard_never_loads_embedder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                 disabled: bool) -> None:
+    from stt import voice_audit
+
+    folder = _episode(tmp_path, monkeypatch, {1: 0.02 if disabled else 0.8}, None, [_cue(1, "S02", "female")])
+    monkeypatch.setattr(voice_audit, "LazyEmbedder", lambda *a: pytest.fail("guard embedder loaded"))
+    monkeypatch.setattr(voice_audit, "model_sha256", lambda: pytest.fail("guard weights read"))
+    assert line_gender.main([str(folder), "--device", "cpu"] + (["--no-own-voice-guard"] if disabled else [])) == 0
+    report = _load(folder / "line_gender.json")["voice_override"]
+    assert report["own_voice_hints"] == [] and report["changed"] == int(disabled)

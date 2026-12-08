@@ -254,3 +254,15 @@ def test_nonperson_guard_is_on_for_survivor_and_short_repair_off() -> None:
     race = config.apply_show(resolved, "amazing race")
     assert NonpersonGuard.from_config(race) == NonpersonGuard(tribes=False)  # no season tribes outside Survivor
     assert NonpersonGuard.from_config(resolved) == NonpersonGuard()  # the overlay does not touch the base
+
+
+@pytest.mark.parametrize(("section", "key"), [("line_gender", "own_voice_guard"),
+                                             ("speakers", "voice_gender_reconcile")])
+def test_gender_guard_and_reconcile_flags_require_bools(section: str, key: str) -> None:
+    base = json.loads((ROOT / "stt_config.json").read_text(encoding="utf-8"))
+    resolved, _ = config.resolve_config_layers([("base", base)])
+    config.validate_config(resolved)
+    for bad in ("false", 0, 1, []):
+        broken = {**resolved, section: {**resolved.get(section, {}), key: bad}}
+        with pytest.raises(ValueError, match=f"{section}\\.{key}"):
+            config.validate_config(broken)

@@ -29,6 +29,11 @@ the override never changes such a line of a known speaker by itself (it is kept 
 default, not measured yet) additionally pulls p(female) of short and distorted lines towards 0.5
 (``calibrate_p_female``).
 
+The own-voice guard (R1) cancels a known-card flip when the line is closest to its own speaker's
+clean-line centroid and that speaker's clean scored lines mostly agree with the card. It uses the
+audit's original ``resnet293-ft`` prints, not the gender classifier's fine-tuned print space. Cancelled
+lines keep their card gender before translation and are saved as ``voice_override.own_voice_hints``.
+
     subs_env/bin/python -m stt.line_gender <episode folder> [--device cuda] [--voice-override 0.9] [--skip-speakers S01,S02]
 """
 
@@ -62,6 +67,12 @@ DISTORTED_TAGS = ("band_limited_radio", "scream_cry")  # stt.acoustic tags that 
 STRONG_REVERB_SCORE = 0.70  # reverb_proxy counts only from this score: a strongly echoing hall, not a light reverb
 DISTORTED_VOTE_WEIGHT = 0.35  # weight of a distorted line in the gender vote of an unknown speaker (a clean one: 1)
 DISTORTED_UNKNOWN_LINE_P = 0.95  # a distorted line of a speaker left unknown keeps its own gender only this sure
+OWN_GUARD_MIN_COS = 0.25
+OWN_GUARD_MARGIN = 0.05
+SPEAKER_AGREE_SHARE = 0.75
+SPEAKER_MIN_LINES = 5
+CENTROID_LINES = 24
+CENTROID_MIN_LINES = 3
 MODELS = Path(__file__).resolve().parents[1] / "models"
 CLASSIFIER = MODELS / "gender" / "resnet293-ft-gender.npz"  # the older local pair, used when the download fails
 VOICE_WEIGHTS = MODELS / "speaker" / "resnet293-ft" / "avg_model.pt"
@@ -287,17 +298,111 @@ def _duration_ms(cue: Mapping[str, Any]) -> int:
         return 0
 
 
+def raw_flips(cues: Sequence[Mapping[str, Any]], speakers: Sequence[Mapping[str, Any]],
+              p_female: Mapping[int, float], threshold: float = OVERRIDE_P,
+              skip_speakers: Collection[str] = frozenset(), *,
+              acoustic_data: Mapping[str, Any] | None = None, calibrate: bool = False,
+              ) -> dict[int, tuple[str, float]]:
+    """Known-card override candidates, before distortion, own-voice and monologue guards; no mutations."""
+    known = {s["id"]: s["gender"] for s in speakers
+             if s.get("gender") in ("male", "female") and s.get("gender_source") != "manual"}
+    out: dict[int, tuple[str, float]] = {}
+    for pos, cue in enumerate(cues):
+        sid = cue.get("speaker")
+        p = p_female.get(cue["index"])
+        if sid not in known or p is None or not math.isfinite(p) or sid in skip_speakers or cue.get("ocr"):
+            continue
+        if calibrate:
+            p = calibrate_p_female(p, _duration_ms(cue),
+                                   acoustic_flags=cue_distortion_flags(acoustic_data, cue, pos))
+        gender = "female" if p >= threshold - 1e-9 else "male" if p <= 1 - threshold + 1e-9 else None
+        if gender and gender != known[sid]:
+            out[cue["index"]] = (gender, p)
+    return out
+
+
+def own_voice_guard(cues: Sequence[dict[str, Any]], speakers: Sequence[Mapping[str, Any]],
+                    p_female: Mapping[int, float], raw: Mapping[int, tuple[str, float]],
+                    prints: Mapping[int, np.ndarray], acoustic_data: Mapping[str, Any] | None = None,
+                    ) -> dict[int, dict[str, Any]]:
+    """Candidates clearly closest to their own, mostly card-agreeing speaker; no input is changed.
+
+    Centroids exclude flip candidates (``raw``) so misattributed lines do not pollute the speaker vector, while
+    card-agreement share counts *every* clean scored line of the speaker (including ``raw``) so a wrong-card
+    speaker cannot look unanimously agreeing by dropping all its strong disagreements. When an episode has no
+    opposite-gender centroid to compare against, the guard abstains."""
+    from stt.own_voice import is_plain_cue
+    from stt.voice_audit import _cos, _unit, person_key
+
+    by_id = {s["id"]: s for s in speakers}
+    known = {s["id"]: s["gender"] for s in speakers if s.get("gender") in ("male", "female")}
+    person_keys = {sid: person_key(sid, by_id[sid]) for sid in known}
+    scored_clean: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    centroid_clean: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for pos, cue in enumerate(cues):
+        idx, sid = cue["index"], cue.get("speaker")
+        if sid in known and idx in p_female and math.isfinite(p_female[idx]) \
+                and _duration_ms(cue) >= OVERRIDE_MIN_MS and is_plain_cue(cue) and not cue.get("on_screen") \
+                and " ".join(cue.get("text") or []).strip() and not cue_distortion_flags(acoustic_data, cue, pos):
+            scored_clean[sid].append(cue)
+            if idx not in raw:
+                centroid_clean[sid].append(cue)
+    centroids: dict[str, np.ndarray] = {}
+    for sid, lines in centroid_clean.items():
+        vectors = [unit for cue in sorted(lines, key=lambda c: -_duration_ms(c))
+                   if cue["index"] in prints and (unit := _unit(prints[cue["index"]])) is not None][:CENTROID_LINES]
+        if len(vectors) >= CENTROID_MIN_LINES and all(v.shape == vectors[0].shape for v in vectors):
+            centroid = _unit(np.mean(np.stack(vectors), axis=0))
+            if centroid is not None:
+                centroids[sid] = centroid
+    out: dict[int, dict[str, Any]] = {}
+    for cue in cues:
+        idx, sid = cue["index"], cue.get("speaker")
+        if idx not in raw or idx not in prints or sid not in centroids:
+            continue
+        vector = _unit(prints[idx])
+        sims = {other: cos for other, centroid in centroids.items() if (cos := _cos(vector, centroid)) is not None}
+        own = sims.get(sid)
+        if own is None:
+            continue
+        lines = scored_clean[sid]
+        if len(lines) < SPEAKER_MIN_LINES:
+            continue
+        agree = sum((p_female[c["index"]] >= 0.5) == (known[sid] == "female") for c in lines) / len(lines)
+        opposite = {other: cos for other, cos in sims.items() if known[other] != known[sid]}
+        if not opposite:  # no opposite-gender centroid to compare against: abstain rather than blanket-cancel
+            continue
+        best = max(opposite, key=lambda other: opposite[other])
+        best_cos = opposite[best]
+        # Split clusters of the same person are allies, not competitors for rank #1.
+        other_people = [cos for other, cos in sims.items() if person_keys[other] != person_keys[sid]]
+        best_other_person = max(other_people) if other_people else own
+        if own >= best_other_person - 1e-9 and own >= OWN_GUARD_MIN_COS - 1e-9 \
+                and own - best_cos >= OWN_GUARD_MARGIN - 1e-9 \
+                and agree >= SPEAKER_AGREE_SHARE:
+            out[idx] = {"index": idx, "speaker": sid, "speaker_gender": known[sid],
+                        "heard_gender": raw[idx][0], "p_female": raw[idx][1], "own_cos": own,
+                        "best_new_cos": best_cos, "best_new_speaker": best,
+                        "best_card_gender_cos": max(cos for other, cos in sims.items() if known[other] == known[sid]),
+                        "agree_share": agree, "agree_n": len(lines)}
+    return out
+
+
 def override(cues: list[dict[str, Any]], speakers: list[dict[str, Any]], p_female: dict[int, float],
              threshold: float = OVERRIDE_P, skip_speakers: set[str] | frozenset[str] = frozenset(),
              *, smooth_monologue: bool = True,
              acoustic_data: Mapping[str, Any] | None = None,
              hints_out: list[dict[str, Any]] | None = None,
              calibrate: bool = False,
+             line_prints: Mapping[int, np.ndarray] | None = None,
+             own_hints_out: list[dict[str, Any]] | None = None,
              ) -> list[dict[str, Any]]:
     """Give a cue of a speaker of known gender the other gender when ``p_female`` is sure of it; returns the changes.
 
     Cues changed before are put back to their speaker's gender first, so a rerun decides afresh. Speakers of unknown
-    gender (``decide`` handles them), ``skip_speakers`` (the host) and caption-only (ocr) cues keep their gender.
+    gender (``decide`` handles them), manually gendered cards, ``skip_speakers`` (the host) and caption-only (ocr)
+    cues keep their gender. With ``line_prints``, ``own_voice_guard`` cancels likely false flips before smoothing
+    and appends them to ``own_hints_out``. Without prints, the legacy decisions are unchanged.
     With ``smooth_monologue`` (default), a single isolated gender flip sandwiched between two non-flipped lines of the
     same speaker (within ``_MONOLOGUE_GAP_MS``) or continuing an unfinished non-flipped sentence of the same speaker
     (within ``_CONT_GAP_MS``) is suppressed, preventing mid-monologue male/female jumps on loudspeakers, crying, or
@@ -312,33 +417,28 @@ def override(cues: list[dict[str, Any]], speakers: list[dict[str, Any]], p_femal
     through ``calibrate_p_female`` (the cue's duration and flags). Without both, the result is the same as before.
     """
     known = {s["id"]: s["gender"] for s in speakers if s.get("gender") in ("male", "female")}
-    raw_flips: dict[int, tuple[str, float]] = {}
-    flip_flags: dict[int, list[str]] = {}
-    for pos, cue in enumerate(cues):
+    for cue in cues:
         sid = cue.get("speaker")
         if sid not in known:
             continue
         if cue.pop("gender_by_voice", None):
             cue["gender"] = known[sid]
-        p = p_female.get(cue["index"])
-        if p is None or sid in skip_speakers or cue.get("ocr"):
-            continue
-        flags: list[str] | None = None
-        if calibrate:
-            flags = cue_distortion_flags(acoustic_data, cue, pos)
-            p = calibrate_p_female(p, _duration_ms(cue), acoustic_flags=flags)
-        heard_g = "female" if p >= threshold - 1e-9 else "male" if p <= 1 - threshold + 1e-9 else None
-        if heard_g and heard_g != known[sid]:
-            raw_flips[cue["index"]] = (heard_g, p)
-            flip_flags[cue["index"]] = cue_distortion_flags(acoustic_data, cue, pos) if flags is None else flags
-
-    active_flips = {idx for idx in raw_flips if not flip_flags[idx]}  # the lines allowed to change their gender
+    raw = raw_flips(cues, speakers, p_female, threshold, skip_speakers,
+                    acoustic_data=acoustic_data, calibrate=calibrate)
+    flip_flags = {c["index"]: cue_distortion_flags(acoustic_data, c, pos)
+                  for pos, c in enumerate(cues) if c["index"] in raw}
+    clean_raw = {idx: val for idx, val in raw.items() if not flip_flags[idx]}
+    cancelled = own_voice_guard(cues, speakers, p_female, clean_raw, line_prints, acoustic_data) \
+        if line_prints is not None and clean_raw else {}
+    if own_hints_out is not None:
+        own_hints_out.extend(cancelled.values())
+    active_flips = {idx for idx in raw if not flip_flags[idx] and idx not in cancelled}
     suppressed: set[int] = set()
-    if smooth_monologue and raw_flips:
+    if smooth_monologue and raw:
         n = len(cues)
         for i, cue in enumerate(cues):
             idx = cue["index"]
-            if idx not in raw_flips:
+            if idx not in raw or idx in cancelled:
                 continue
             sid = cue.get("speaker")
             if not sid:
@@ -348,7 +448,7 @@ def override(cues: list[dict[str, Any]], speakers: list[dict[str, Any]], p_femal
             prev_same = prev_gap is not None and prev_gap <= _MONOLOGUE_GAP_MS
             next_same = next_gap is not None and next_gap <= _MONOLOGUE_GAP_MS
             # a clean flip looks only at neighbours that really change; a blocked one at every flip heard
-            flipped: Collection[int] = active_flips if idx in active_flips else raw_flips
+            flipped: Collection[int] = active_flips if idx in active_flips else raw.keys() - cancelled.keys()
             prev_flip = prev_same and cues[i - 1]["index"] in flipped
             next_flip = next_same and cues[i + 1]["index"] in flipped
             sandwiched = (prev_same and not prev_flip) and (next_same and not next_flip)
@@ -367,10 +467,10 @@ def override(cues: list[dict[str, Any]], speakers: list[dict[str, Any]], p_femal
     changes = []
     for cue in cues:
         idx = cue["index"]
-        if idx not in raw_flips or idx in suppressed:
+        if idx not in raw or idx in suppressed or idx in cancelled:
             continue
         sid = cue["speaker"]
-        heard_g, p = raw_flips[idx]
+        heard_g, p = raw[idx]
         if flip_flags[idx]:  # a distorted voice misleads the classifiers: leave the decision to a person
             if hints_out is not None:
                 hints_out.append({"index": idx, "speaker": sid, "speaker_gender": known[sid], "heard_gender": heard_g,
@@ -480,6 +580,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--calibrate", action="store_true",
                         help="Pull p_female of short and distorted lines towards 0.5 before the override "
                              "(calibrate_p_female; off by default until measured)")
+    parser.add_argument("--no-own-voice-guard", action="store_true",
+                        help="Disable the own-speaker voice-print guard of known-gender overrides")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
     subs_path, speakers_path = args.folder / "subs.en.json", args.folder / "speakers.json"
@@ -528,8 +630,52 @@ def main(argv: list[str] | None = None) -> int:
     changed = apply(cues, speakers, voted, lines)
     hosts = set(args.skip_speakers.split(",")) if args.skip_speakers else host_speakers(speakers)
     distorted_hints: list[dict[str, Any]] = []
+    own_hints: list[dict[str, Any]] = []
+    line_prints: dict[int, np.ndarray] | None = None
+    raw_candidates = raw_flips(cues, speakers, voice_p, threshold or 2.0, hosts,
+                               acoustic_data=acoustic_data, calibrate=args.calibrate)
+    clean_candidates = {
+        c["index"] for pos, c in enumerate(cues)
+        if c["index"] in raw_candidates and not cue_distortion_flags(acoustic_data, c, pos)
+    }
+    if not args.no_own_voice_guard and clean_candidates:
+        from stt import voice_audit
+        from stt.line_prints import LinePrintCache
+        from stt.own_voice import is_plain_cue
+
+        model_sha = voice_audit.model_sha256()
+        if model_sha.startswith("missing:"):
+            log.warning("line gender: %s weights missing (%s); own-voice guard skipped", voice_audit.MODEL, model_sha)
+        else:
+            try:
+                cache = LinePrintCache.open(args.folder, voice_audit.CACHE_KEY, audio_path=args.folder / "audio.wav",
+                                            offset_ms=offset_ms, model_sha256=model_sha,
+                                            max_s=voice_audit.MAX_S, min_s=voice_audit.MIN_S)
+                known_ids = {s["id"] for s in speakers if s.get("gender") in ("male", "female")}
+                by_speaker: dict[str, list[dict[str, Any]]] = defaultdict(list)
+                needed_ids: set[int] = set(clean_candidates)
+                for pos, cue in enumerate(cues):
+                    idx, sid = cue["index"], cue.get("speaker")
+                    if sid in known_ids and idx in voice_p and math.isfinite(voice_p[idx]) \
+                            and idx not in raw_candidates and _duration_ms(cue) >= OVERRIDE_MIN_MS \
+                            and is_plain_cue(cue) and not cue.get("on_screen") \
+                            and " ".join(cue.get("text") or []).strip() \
+                            and not cue_distortion_flags(acoustic_data, cue, pos):
+                        by_speaker[sid].append(cue)
+                for lines_of_sid in by_speaker.values():
+                    for cue in sorted(lines_of_sid, key=lambda c: -_duration_ms(c))[:CENTROID_LINES]:
+                        needed_ids.add(cue["index"])
+                printable = [c for c in cues if c["index"] in needed_ids and _duration_ms(c) >= OVERRIDE_MIN_MS]
+                spans = [(int(c["start"]), int(c["end"])) for c in printable]
+                found = voice_audit.span_prints(spans, audio, voice_audit.LazyEmbedder(args.device), cache,
+                                                offset_ms / 1000)
+                line_prints = {c["index"]: found[span] for c, span in zip(printable, spans) if span in found}
+            except Exception as exc:  # noqa: BLE001 - guard degrades cleanly if voice embedder cannot run
+                log.warning("line gender: own-voice guard skipped (%s)", exc)
+                line_prints = None
     swapped = override(cues, speakers, voice_p, threshold or 2.0, hosts,  # 2.0: never sure, only clears old marks
-                       acoustic_data=acoustic_data, hints_out=distorted_hints, calibrate=args.calibrate)
+                       acoustic_data=acoustic_data, hints_out=distorted_hints, calibrate=args.calibrate,
+                       line_prints=line_prints, own_hints_out=own_hints)
     save_json(speakers_path, speakers)
     save_json(subs_path, cues)
     # cues_sha1: stt.review checks that the hints below belong to the subtitles it reads
@@ -540,7 +686,8 @@ def main(argv: list[str] | None = None) -> int:
                                                  "voice_override": {"threshold": threshold, "hosts": sorted(hosts),
                                                                     "judged": len(voice_p), "changed": len(swapped),
                                                                     "cues": swapped,
-                                                                    "distorted_hints": distorted_hints}})
+                                                                    "distorted_hints": distorted_hints,
+                                                                    "own_voice_hints": own_hints}})
     log.info("line gender: %d unknown speakers, %d voted %s, %d more lines from their own voice, %d cues changed; "
              "known speakers: %d lines judged by voice, %d changed", len(unknown), len(voted), voted, len(lines),
              changed, len(voice_p), len(swapped))

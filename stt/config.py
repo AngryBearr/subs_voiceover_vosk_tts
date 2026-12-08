@@ -93,6 +93,16 @@ def validate_config(config: dict[str, Any]) -> None:
         crowd = settings.get("crowd")
         if isinstance(crowd, dict) and crowd.get("f5_native") is not None and not isinstance(crowd["f5_native"], bool):
             raise ValueError(f"{where}crowd.f5_native must be true or false, got {crowd['f5_native']!r}")
+        line_gender = settings.get("line_gender")
+        if isinstance(line_gender, dict) and line_gender.get("own_voice_guard") is not None \
+                and not isinstance(line_gender["own_voice_guard"], bool):
+            raise ValueError(f"{where}line_gender.own_voice_guard must be true or false, "
+                             f"got {line_gender['own_voice_guard']!r}")
+        speakers_cfg = settings.get("speakers")
+        if isinstance(speakers_cfg, dict) and speakers_cfg.get("voice_gender_reconcile") is not None \
+                and not isinstance(speakers_cfg["voice_gender_reconcile"], bool):
+            raise ValueError(f"{where}speakers.voice_gender_reconcile must be true or false, "
+                             f"got {speakers_cfg['voice_gender_reconcile']!r}")
 
     check(config, "")
     for group in ("presets", "shows"):
