@@ -9,6 +9,46 @@ What comes after the current pipeline (`docs/stt_local.md`). Numbers are from S2
 The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `models/fireredtts3`,
 ...) were deleted on 29.10.2026; what each showed is summed up in `docs/experiments.md`.
 
+## SDH subtitle speaker hints & cast-safe name resolution (08.12.2026)
+
+Audited the existing word-level SDH label pinning pipeline across 9 saved episodes (*TAR S01E02–E05*, *Survivor
+S51E01–E05*) and fixed five concrete bugs (branch `feat/sdh-label-hints`):
+
+- **1. Cast-aware anti-collision (`stt/cast.py`, `stt/voice_bank.py`, `stt/season_voices.py`):**
+  - *Root cause:* `same_person` fuzzy matching (0.75) merged distinct cast members whenever one side was missing from the
+    current voice set (*Margaretta → Margarita* on 13+ TAR lines, *Brenda → Brennan* cross-gender on TAR E03, *Kristin
+    → Cristian*, *Mitchell → Michael*, *Sophie → Sophi*, *Jeff Probst ↔ Jeff Varner* via shared alias `"Jeff"`), and
+    short uncast SDH labels (*ERIN* → *Eric Macksoud*).
+  - *Fix:* `find_member()` checks exact name, exact alias, and exact single-token first name (across names and aliases)
+    before fuzzy fallback, preserving legitimate spelling variants (`Jon`/`John Misch`, `Zach`/`Zack`, `Sarah`/`Sara`,
+    `Steven`/`Stephen`, `Spencer`/`Spenser`, `Kristin`/`Kristen`, `Carolyn`/`Caroline`). Added
+    `distinct_cast_members()` guarding `group_names()`, `SeasonVoices.person_of()`, `SeasonVoices.by_first_name()`
+    (still supporting anime `merge_identities=False` exact first-name lookups like `Light Yagami` → `Light`), and
+    `VoiceBank.find_person()` / `register_person()` / `card_person()` (including exact-alias collisions). Guarded
+    `member_for_label()` against short (`<5` chars) low-ratio fuzzy hijacks (`ERIN` vs `Eric`). Bumped
+    `season_voices.SCHEMA` to `season-voices-v3` so stale cached season voice banks rebuild cleanly.
+- **2. Sequential pinning & interleaved exact-block precedence (`stt/subtitles.py`, `stt/subtitle_hints.py`):**
+  - `pin_pieces()` tries matching after `prev_last` first per shift (median shift before cut extremes) and rejects full
+    duplicate re-pins of already-claimed exact words, separating repeated consecutive lines (*S51E03* `ORI` + `ERIC`
+    `"Thanks, Jeff."`) and adjacent shouts (*S51E02* `_HOST` + `DEVIN` `"Kilby."`).
+  - `build_hints()` lets exact matched `blocks` beat unmatched intervening gap words (*S51E01* `THIEN AN` `"Whoa. Wow."`
+    wrapping `DEVIN` `"You're here."`), leaving words contested by two people unpinned.
+  - Added occupational non-person labels (`MANAGER`, `RECEPTIONIST`, `DISPATCHER`, etc.) and `\bVOTE\b` (`FIRST VOTE`)
+    to `stt/subtitles.py`.
+- **3. Local named cards & centroid-free pinned-only `P:<NAME>` states (`stt/boundaries.py`, `stt/season_voices.py`):**
+  - `plan_states()` never locks a `<10`-word SDH speaker into another person's claimed cluster (`DREW` in `PAUL`, `JOE`
+    in `ROB`) and assigns unclaimed clusters by descending hinted seconds; `relabel_words()` keeps pinned-only `P:`
+    states centroid-free even across `passes > 1` so they steal 0 unlabelled words.
+  - `season_voices.apply_episode()` resolves SDH labels against unique non-mixed local named cards (`_local_card_for_label`,
+    fixing *TAR E02* `JOE` `"We're set. Let's bolt."`) and keeps `<10`-word cast members (`KIM` in *TAR E02*) as
+    pinned-only `P:<NAME>` states with cast gender instead of dropping them (without creating `unknown` cards for uncast
+    caption noise).
+- **Verification:** dual independent cross-review (`Opus 5.5 high`, `Sol 6.1 high`; P1 and all P2s resolved and
+  regression-tested); full test suite `pytest tests` passed **3,231 passed, 3 skipped**; read-only temp-copy
+  `season_voices.apply_episode` across 9 saved episodes reduced wrong pinned SDH lines from **39 → 5 of 1,433**
+  (`97.3% → 99.65%`; *TAR S01E02–E05*: `27 → 2` of 486, *S51E01–E05*: `12 → 3` of 947) with only 1 `<10`-word `P:`
+  card (`Kim`, female, 5 words).
+
 ## Source-gender quality fixes: voice-vs-LLM reconciliation & own-voice flip guard (08.12.2026)
 
 Closed both source-gender backlog items from M6C/M7 (branch `fix/source-gender-quality`):

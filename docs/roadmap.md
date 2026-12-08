@@ -130,12 +130,21 @@ handled as follows:
     (including *Frank* `#109` on TAR `S01E02`, `own_cos=0.541`, margin `+0.174`, `agree=0.936`), preserves **8/8**
     *Dr. Murphy* wrong-card flips.
 
+- **SDH subtitle speaker hints & cast-safe name resolution (08.12.2026, `docs/history.md`):** fixed five real-world
+  gaps in per-cue SDH label pinning (`stt/subtitles.py`, `stt/subtitle_hints.py`, `stt/cast.py`, `stt/voice_bank.py`,
+  `stt/boundaries.py`, `stt/season_voices.py`): sequential `pin_pieces` preference for repeated/adjacent shouts,
+  exact-block precedence over interleaved gap words, cast-aware `distinct_cast_members` anti-collision (fixing
+  `Margaretta`/`Margarita`, `Brenda`/`Brennan`, `Kristin`/`Cristian`, `Sophie`/`Sophi`, `Jeff Probst`/`Jeff Varner`),
+  local named-card matching and centroid-free pinned-only `P:<NAME>` states for short (`<10` words) cast SDH labels,
+  plus occupational/event non-person labels (`MANAGER`, `VOTE`). Verified on temp copies of 9 episodes (`TAR S01E02–E05`,
+  `Survivor S51E01–E05`): wrong pinned SDH lines dropped **39 → 5 of 1,433** (`97.3% → 99.65%`), `SCHEMA` bumped to
+  `season-voices-v3`.
+
 Still open:
 
-- the remaining donor-twin lines are not the person's own voice (162 of 2,988 on the core set, `<1 s` tails and
-  cameos; 55 of 869 on TAR `S01E02`, then `6–17` per episode (`0.7%–2.1%`) on `S01E03–E05` as the season bank
-  fills; 63 of 670 on `Superman: Doomsday`);
-- subtitle labels as hints where they exist.
+- the remaining donor-twin lines are not the person's own voice (162 of 2,988 on the core set; M7 Wave 5 breakdown across
+  3,987 lines: 151 donor lines total, 67% mixed-cluster tails, 19% cross-gender flips, 7% unassigned, only 7 lines = 0.18%
+  under 1 s of clean speech).
 
 ## Listening and reference follow-ups
 
@@ -147,16 +156,16 @@ Still open:
 
 ## Smaller open items
 
-- Shouts: an OpenRouter speech-to-text backend in `stt.asr` (MAI-Transcribe-2, Scribe v2) for the fill /
-  fusion, if the user wants it (`docs/history.md`, plan of 10.11).
-- Re-grouping the turns with a bonus for DiariZen's clusters (B-cubed on S51 0.569 -> 0.613, not run through
-  the pipeline); remaining stress errors of other kinds (`docs/history.md`, plan of 1.11).
-- Old-season speakers: the card persons as extra Viterbi states (about one point; `docs/history.md`, plan of
-  31.10); a LavaSR fine-tune for narrowband seasons (plan of 7.11).
-- S20E02 / E03 in cloned voices: re-voice with `--engine f5` so Courtney and Danielle get their clips.
+- Remaining stress errors audit (text-only check + optional `RuVoice` comparison on homographs/names, `docs/history.md`).
+- Shouts: blind text/audio check of `MAI-Transcribe-2` vs Whisper on hard shout clips before deciding on an optional
+  OpenRouter ASR backend in `stt.asr` (`docs/history.md`, plan of 10.11).
+- Periodic check of newer open-weights diarization / speaker-embedding models on GitHub/HF against `DiariZen Large MD v2`
+  and `resnet293-ft` (`stt.refine_speakers sdh` on S10).
 - Tips from Telegram and 4pda still untested: `docs/history.md` §6.
 
-## Not planned
+## Not planned / deferred
 
+- Old-season non-SDH speaker micro-tweaks (re-grouping turns with DiariZen cluster bonus, card persons as extra Viterbi
+  states `+0.5–1 pp`, LavaSR fine-tune): dropped by user on 08.12.2026 (too small gain for complexity; old seasons sound fine).
 - MOSS-Transcribe-Diarize as a third ASR fusion input (not better than Cohere + Whisper: 9.6% vs 9.1% WER).
 - Nemotron-3-Diarization: at most 8 speakers; episodes have 16-21.
