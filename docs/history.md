@@ -9,6 +9,28 @@ What comes after the current pipeline (`docs/stt_local.md`). Numbers are from S2
 The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `models/fireredtts3`,
 ...) were deleted on 29.10.2026; what each showed is summed up in `docs/experiments.md`.
 
+## M8 emotional voiceover research — paused after Wave 0A–0E (07–08.12.2026)
+
+- Investigated adding natural delivery variation (`angry`, `excited`, `sad`, `whisper`) to EN -> RU character voiceover
+  on short representative clips across *Superman: Doomsday*, *TAR S01E02*, and *Survivor S50E02* (branch
+  `feat/emotional-voiceover-research`, zero production code touched; full table in `docs/experiments.md`):
+  - **Wave 0A (`RU studio -> ESpeech`):** confirmed ESpeech transfers `60.9%` arousal cleanly (`0.000` CER, `0%` stress
+    errors, zero retry washout).
+  - **Wave 0B (`real EN clips -> X-Voice -> ESpeech` + `D_best_take`):** `D_best_take` alone kept only `8%` arousal;
+    raw Demucs screams + `X-Voice (denoise_ref=False, cfg=3.2)` kept `41%` arousal (`47%` Superman, `62%` TAR) but
+    pushed male F0 up `+13..+15 st` and was rejected by ear for heavy distortion.
+  - **Wave 0C–0D (18-scene video-synced blind listening, `ui.blind_listen`, 18/18 rated):** compared current `M7_calm`,
+    3-hop `IndexTTS-2.5 (emo_alpha=0.80) -> X-Voice -> ESpeech`, 2-hop `Fish S2-Pro RU-ref -> ESpeech` (3-phase VRAM
+    offload, `9.8 GB` peak), and 1-hop `Fish_direct_RU`. Scores: `Fish_bypass_ESpeech` **81%** (`4W/7T/5L` vs M7),
+    `M7_calm` **81%** (`15/18` emotion hits), `Fish_direct_RU` **69%** (`#1` on `whisper` 92% & audible sighs/shouts,
+    but flat/inconsistent & no `fix_duration`), `IndexTTS_vec` **69%** (`2W/4T/7L`, emotion praised but rejected for
+    muffled/echo/robotic 3-hop audio artifacts).
+  - **Wave 0E (`Step-Audio-EditX` in-place RU editing):** verified working on English (`cos 0.75`, `Δ+0.13`), hard
+    **NO-GO** on Russian (`CER 0.00 -> 0.20–0.44`, phonemes garbled, `1.2–1.6×` longer; upstream does not support RU).
+- **Decision (08.12.2026):** paused M8 until native Russian open-weights emotional TTS or Russian-capable audio editing
+  models emerge; recorded full findings in `docs/experiments.md` and `docs/roadmap.md`, moving next to open source
+  gender/glossary backlog items.
+
 ## Live multi-show tests & timing/music/gender guards (01.12.2026)
 
 - **First live end-to-end tests of Milestone 5 profiles (`output/stt_demo_m5/`):**

@@ -76,96 +76,27 @@ Branch `feat/zero-teratts-wave-1` (from `origin/develop @ b089120`); details and
 - **Skipped on data:** the pre-translate structural `cluster_split` (0 first-person translation gender errors in
   all 2,988 lines; the remaining 162 donor lines are `<1 s` tails and cameos).
 
-### M8: emotional character voiceover — in progress (branch `feat/emotional-voiceover-research`, started 07.12.2026)
+### M8: emotional character voiceover — paused after Wave 0A–0E (08.12.2026)
 
-- **Scope & working rule:** add audible, natural delivery variation to English -> Russian character voiceover
-  (reality TV + acted movies; anime deferred). During experimentation and iteration, evaluate on **short,
-  speech-rich representative clips** (mixing expressive/complex moments with ordinary dialogue) so GPU runs stay
-  fast and the user can inspect more samples; reserve **full-episode runs strictly for final long-distance
-  verification** once a design wins. Keep original episode folders strictly read-only.
-- **Consilium & model research verdict (07.12.2026; Sol 6.2 / Astra 6.2 / Opus 5.5 / Fable 5.2 + Neon landscape
-  survey):**
-  - Keep **ESpeech (`ESpeech-TTS-1_RL-V2`)** as the final Russian renderer so `+` stress marks, `fix_duration`
-    timing, zero-accent Russian, GigaAM + TeraAnaly verification, and cache compatibility remain intact.
-  - Before building any 3-hop synthetic English generator (`Hero EN -> EN Emo-TTS -> X-Voice -> ESpeech`), falsify
-    the downstream links first using existing local models (`ESpeech` and `X-Voice`): how much delivery/arousal
-    survives `RU ref -> ESpeech` and `Real EN -> X-Voice -> ESpeech`, and whether our current CER/similarity take
-    selection systematically picks the calmest take (selection washout).
-  - Existing repo leverage: 35 studio Russian donors in `models/espeech_donors` already have paired
-    `calm`/`energetic` clips (manifest shows ~55% arousal transfer in the right direction for 31/35);
-    `stt/voice_profile.py` already runs `audeering` Arousal/Dominance/Valence; `GigaAM-Emo` is installed in
-    `subs_env` and `f5_env`; `stt/acoustic.py` AST already includes `Whispering`, `Sigh`, `Crying, sobbing`,
-    `Laughter`; `voiceover/xvoice_worker.py` currently forces `denoise_ref=True` and `cfg_strength=2.5` (Stage 2
-    drop-text), leaving `denoise_ref=False`, higher `cfg_strength` (3.0–3.5), and `Stage 1` (with `ref_text`) as
-    zero-model levers to test.
-  - Top open-weights candidates (<=16 GB VRAM on RTX 4070 Ti SUPER) if Wave 0A/0B justify Wave 0C:
-    1. `IndexTeam/IndexTTS-2.5` (6–8 GB BF16, EN/ZH, disentangled `spk_audio_prompt` + `emo_audio_prompt` or 8D
-       `emo_vector` + `emo_alpha` or `emo_text`) for Stage 1 (`A′` audio-prompted and `A` text-prompted).
-    2. `fishaudio/s2-pro` (Research/NC, 8–14 GB in FP8/INT8/4-bit, RU+EN inline tags `[whisper]`, `[angry]`,
-       `[shouting]`, `[sigh]`) as both a **2-hop RU-ref bypass** (`S2-Pro RU emo ref -> ESpeech`, skipping X-Voice)
-       and a direct-RU ceiling control on extreme lines.
-    3. `stepfun-ai/Step-Audio-EditX` (Apache-2.0, 8-bit) optional backup for re-coloring real hero audio.
-- **Staged plan & gates:**
-  - **Wave 0A — done (07.12.2026, GO, `research/exp_m8_w0a_espeech.py`, `output/exp_m8_w0/w0a/report_0a.md`):**
-    6 balanced studio donors × 4 RU lines (`96 fixed_seed` + `48 prod_retry`). Pure RU->RU ESpeech transferred
-    **60.9%** median arousal (`100%` direction on `fixed_seed`, `61.8%` on `prod_retry`, `GigaAM-Emo` `neutral -0.369
-    -> angry +0.228 / positive +0.154`) with **`0.000` CER, `0%` stress errors (homographs clean), `0%` audio flags,
-    `0%` rescue**, and zero retry washout (`washout_ratio = 1.014`). Cross-mood `cos(ener_out, calm_ref) = 0.660`
-    reached **87%** of the real human cross-mood ceiling (`0.759`; same-mood fidelity `0.827 -> 0.794`).
-  - **Wave 0B — done (07.12.2026, rejected by ear due to distortion, `research/exp_m8_w0b_xvoice.py`,
-    `output/exp_m8_w0/w0b/report_0b.md`):** 6 characters (3M/3F across *Superman: Doomsday*, *TAR S01E02*,
-    *Survivor S50E02*) with identical neutral RU reference text (`144` X-Voice takes, `0.000` CER, `0` defects).
-    - Turning off `denoise_ref` + raising `cfg_strength` to `3.2` boosted X-Voice cross-lingual arousal retention
-      from **48% -> 67%** (`+19 pp`), and end-to-end `B_tuned` kept **41% overall** (`47%` Superman, `62%` TAR,
-      `0.007` CER, `0/3` wrong stress), while `D_best_take` (calm ref, 4 seeds) kept only **8%** (closed as standalone).
-    - **Ear verdict & root cause:** audible emotion appeared, but feeding Demucs-separated peak field screams into
-      `X-Voice (denoise_ref=False, cfg=3.2)` pushed male F0 up **+13..+15 st (over an octave)** (`cos_centroid 0.50
-      -> 0.38`), distorting voices strongly. Dropped raw field-scream cloning in favor of clean Wave 0C models.
-  - **Wave 0C — short-clip shoot-out (07.12.2026, 4 chars across *Superman*, *TAR*, *Survivor*; ear check ready):**
-    - **Track 0C-1 — done (`IndexTeam/IndexTTS-2.5` -> clean `X-Voice cfg=2.5` -> `ESpeech`, `research/exp_m8_w0c_indextts.py`,
-      `output/exp_m8_w0/w0c_indextts/report_0c_indextts.md`):** `5.44 GB` VRAM, `0` errors. Eliminated Wave 0B's
-      octave jump (`+1.0 st` mean F0 shift vs `M7_calm`, `cos_centroid = 0.49` identical to `M7_calm`, `0.000` CER,
-      `0/2` wrong stress, `0` defects). Moderate expressive gain at conservative `emo_alpha=0.55` +
-      `normalize_emo_vec=True`: **83%** retention on TAR (Lenny, `Δ+0.246`), `~29–30%` on Superman (Perry/Lois),
-      `-42%` on Survivor (Christian, whose M7 baseline was already `0.755`), overall `23%` (`A_vec`) / `9%` (`A_audio`).
-      Soft lines mixed (Lois `-0.033`, Christian `+0.054`).
-    - **Track 0C-2 — done (`fishaudio/s2-pro` 4B, 3-phase VRAM-isolated worker `research/fish_exp_worker.py`,
-      `research/exp_m8_w0c_fish.py`, `output/exp_m8_w0/w0c_fish/report_0c_fish.md`):** `9.8 GB` peak VRAM, `52/52`
-      takes (`0` errors, `409 s`).
-      - **Strong on soft/whisper (4/4 chars):** `Fish_bypass_ESpeech` (2-hop RU ref -> ESpeech, skipping X-Voice!)
-        achieved **63% soft retention** (`Δ -0.097`, `F0 -2.0 st`, `cos_M7 = 0.73`, `CER 0.005`, `0/12` all-word stress
-        errors, exact ESpeech timing); `Fish_direct_RU` reached **86% soft retention** (`Δ -0.133`, `F0 -4.6 st`).
-      - **Flat on expressive with mild `[excited]` tag only:** cloning the calm M7 RU ref anchored arousal
-        (`-11%` bypass / `-9%` direct, `F0 0.0 st`); stronger tags (`[shouting]` / `[angry]`) not yet tested.
-      - **Direct RU quality vs timing:** surprisingly clean Russian (`0.000` CER on expressive/neutral, **`0/55`
-        all-word stress errors**), but no `fix_duration` caused window overflows on `3/8` expressive & `1/4` neutral
-        lines (`Fish_bypass_ESpeech` had `0/8` expressive overflows).
-    - **Pending user ear check & targeted follow-ups:** listen to `IndexTTS-2.5` vs `Fish S2-Pro` scene mixes; if
-      promising, quick 3–5 min follow-ups available (`IndexTTS` higher `emo_alpha=0.80`; `Fish` stronger tags
-      `[shouting]`/`[angry]`; or backup Track 0C-3 `Step-Audio-EditX-AWQ-4bit`).
-  - **Wave 0D — done (07–08.12.2026, 18-scene video-synced blind listening, `research/exp_m8_w0d_blind.py`,
-    `output/exp_m8_w0/w0d_blind/blind_pack/results_decoded.md`):** 18/18 scenes fully rated blind across 6 characters
-    (3M/3F, 3 shows) and 5 emotions (`4 angry`, `4 excited`, `4 sad`, `4 whisper`, `2 neutral`), with synced muted
-    video + English original + randomized A/B/C/D scene mixes (`0` leaks, `0` duplicates).
-    - **Overall blind scores (normalized 0–100% / mean / head-to-head vs `M7_calm`):**
-      1. **`Fish_bypass_ESpeech`**: **81%** (`mean 3.31`, `9` 1st places, `4W / 7T / 5L` vs M7, `1` defect tag).
-      2. **`M7_calm`** *(current prod)*: **81%** (`mean 3.17`, `12` 1st places, `15/18` «Попал в эмоцию», `2` defect tags).
-      3. **`Fish_direct_RU`**: **69%** (`mean 2.83`, `8` 1st places, `5W / 5T / 8L` vs M7, `6` «Ровно», `1` defect tag).
-      4. **`IndexTTS_vec`** (`emo_alpha=0.80` -> X-Voice -> ESpeech): **69%** (`mean 3.08`, `5` 1st places, `2W / 4T / 7L` vs M7, `4` defect tags).
-    - **By emotion:** `angry` -> `Fish_bypass_ESpeech` **75%** / `Fish_direct_RU` **75%** (`2W/1T/1L`) vs `M7` 71% (`IndexTTS` 33%); `whisper` -> `Fish_direct_RU` **92%** (`2W/1T/1L`, 4/4 emotion hits) vs `M7` 83% / `Fish_bypass` 83% (`IndexTTS` 58%); `excited` -> `M7` **92%** (`IndexTTS` 89%, `Fish_bypass` 83%, `Fish_direct` 62%); `sad` -> `M7` **92%** (`Fish_bypass` 83%, `IndexTTS` 83%, `Fish_direct` 58%).
-    - **Diagnostic verdict (pre-registered gate NOT met yet):**
-      - **3-hop `IndexTTS -> X-Voice -> ESpeech` eliminated:** listener repeatedly praised emotion capture (`g02`, `g05`, `g13`, `g18`) but rejected cumulative muffled/echo/robotic audio degradation across 3 cloning hops.
-      - **`Fish_direct_RU`** impressed on real whispers (`92%`), angry shouts (`g08`, `g11`), and audible sighs (`g03`, `g13`), but was too inconsistent (`6` flat takes, occasional robotic tone & cutoff/overflow) for general use.
-      - **`Fish_bypass_ESpeech`** preserved clean ESpeech audio and led on Survivor (`80% vs 67%`), Lois (`100%`), and Rick (`83% vs 44%`), yet tied `M7_calm` overall (`4W / 7T / 5L`) because ESpeech smooths out subtle Fish details (breaths/whispers) and calm-ref cloning limits high-energy range.
-      - **Key takeaway:** current `M7_calm` already scores `81%` (`15/18` emotion hits) because clean Russian timbre + punctuation + `-12 dB` English original carries most scenes; adding an 11 GB model is not justified without a clearer win (options: test `Step-Audio-EditX` in-place audio editing / narrow `whisper`+`angry` polish, or pause M8 and return to higher-ROI backlog).
-  - **Wave 1 (gated on Wave 0):** speaker-relative multimodal delivery detector (`neutral` / `raised` / `shout` /
-    `soft` / `whisper`, intensity `0–2`) fusing acoustic baseline deviations + $0 LLM context tag in
-    `stt/translate.py` (`>=85%` precision, `<=5%` false triggers on neutral speech).
-  - **Wave 2–3 (gated on Wave 0–1):** winning synthesis & per-cue routing (`cue_voices.f5.json`, neutral lines
-    byte-for-byte unchanged, `mood_fallback` to neutral M7 take), `corrections.json` `mood` override, UI &
-    `line_preview`.
-  - **Wave 4 (final verification only):** full-episode end-to-end validation, blind ear check, triple cross-review,
-    and merge to `develop`.
+Full measurements, failure modes, and blind-listening breakdown are recorded in `docs/experiments.md` (section
+"Emotional character voiceover (M8 Wave 0A–0E, 07–08.12.2026)") and `docs/history.md`; research harnesses live in
+`research/exp_m8_w0*.py` (zero production code modified).
+
+- **Summary verdict:**
+  - **0A (`RU studio -> ESpeech`)**: ESpeech transfers `60.9%` arousal cleanly with `0.000` CER and `0%` stress errors.
+  - **0B (`real EN screams -> X-Voice cfg=3.2 -> ESpeech`)**: rejected by ear (`+13..+15 st` octave distortion);
+    `D_best_take` (calm ref, 4 seeds) kept only `8%` arousal.
+  - **0C–0D (18-scene video-synced blind listening, 6 chars / 5 emotions, `output/exp_m8_w0/w0d_blind/blind_pack/results_decoded.md`)**:
+    `Fish_bypass_ESpeech` **81%** (`4W/7T/5L` vs M7), current prod **`M7_calm` 81%** (`15/18` «Попал в эмоцию»),
+    `Fish_direct_RU` **69%** (`#1` on `whisper` 92% & real sighs/shouts, but inconsistent/flat & no `fix_duration`),
+    3-hop `IndexTTS_vec -> X-Voice -> ESpeech` **69%** (`2W/4T/7L`, emotion praised but rejected for muffled/echo/robotic
+    3-hop artifacts). Pre-registered shipping bar (`>=60%` wins over M7) was not met.
+  - **0E (`Step-Audio-EditX` in-place Russian audio editing, `output/exp_m8_w0/w0e_step_editx/smoke/smoke_report.md`)**:
+    **hard NO-GO** — English control worked cleanly (`cos 0.75`, `Δ+0.13`), but Russian was garbled (`CER 0.00 -> 0.20–0.44`,
+    `1.2–1.6×` longer; upstream does not support Russian yet).
+- **Reopen condition:** revisit M8 only when an open-weights **native Russian** emotional TTS (with stress & duration
+  control) or a **Russian-capable** in-place audio editor becomes available locally on <=16 GB VRAM. Waves 1–4 remain
+  designed (`m8_emotions_roadmap` / `docs/experiments.md`) and deferred until then.
 
 ## Remaining generic voices (mostly closed by M7)
 

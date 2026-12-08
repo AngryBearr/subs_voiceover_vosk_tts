@@ -353,3 +353,31 @@ but on the hard words it is 10-13 of 126 behind the jury, about 1-2 more wrong s
 breaks 6 others and is ~5x slower. RUAccent 1.5.8.3 and silero-stress 1.5 are the latest releases. The pipeline's
 own proofread (sol reads every line) already covers the ordinary-word errors. Not tested: Argon placing everything
 (OpenCode Go was out of its limit).
+
+## Emotional character voiceover (M8 Wave 0A–0E, 07–08.12.2026)
+
+Goal: test whether open-weights local models (<=16 GB VRAM on RTX 4070 Ti SUPER) can add audible, natural delivery
+variation (`angry`, `excited`, `sad`, `whisper`) to English -> Russian character voiceover on reality TV (*Survivor
+S50E02*, *TAR S01E02*) and acted movies (*Superman: Doomsday*) without breaking ESpeech's `+` stress marks, timing fit,
+or Russian voice clarity. Pre-registered shipping bar: `>=60–65%` blind preference over current `M7_calm` in real
+10–14 s scene mixes (`-12 dB` English original) with `<=10–15%` losses and zero quality regression on neutral speech.
+Harnesses: `research/exp_m8_w0a_espeech.py`, `w0b_xvoice.py`, `w0c_indextts.py`, `w0c_fish.py`, `w0d_blind.py`; outputs
+in `output/exp_m8_w0/`.
+
+| Stage & approach | Setup & footprint | Objective findings | Ear / blind verdict |
+|---|---|---|---|
+| **0A — Pure RU->RU ESpeech upper bound** (`models/espeech_donors` paired `calm`/`energetic`) | 6 studio donors × 4 RU lines (`96` fixed seed + `48` prod retry), `0` new weights | **GO on ESpeech link:** `60.9%` median arousal transfer (`100%` direction fixed seed, `61.8%` prod retry; `GigaAM-Emo` neutral `-0.369` -> angry `+0.228`), `0.000` CER, `0%` stress errors (homographs clean), `0` defects, `0%` retry washout (`1.014`); cross-mood `cos=0.660` = `87%` of real human cross-mood ceiling (`0.759`); healthy F0 shift `+1.2..+6.6 st` | Clean studio Russian references transfer emotion well through ESpeech |
+| **0B — Real EN emotional clips -> X-Voice -> ESpeech** + `D_best_take` (calm ref, best of 4 seeds) | 6 chars (3M/3F, 3 shows), `144` X-Voice takes, `0` new weights | `D_best_take` kept only `8%` arousal (dropped alone). `X-Voice (denoise_ref=False, cfg_strength=3.2)` raised hop-1 transfer `48% -> 67%` and end-to-end `B_tuned` to `41%` (`47%` Superman, `62%` TAR, `0.007` CER, `0/3` wrong stress), **but** feeding Demucs-separated peak field screams into `cfg=3.2` pushed male F0 up **+13..+15 st (over an octave)** (`cos_centroid 0.50 -> 0.38`) | **Rejected by ear:** emotion appeared, but sound heavily distorted/shrill |
+| **0C-1 — `IndexTTS-2.5` (EN vector/audio) -> clean `X-Voice (cfg=2.5)` -> `ESpeech`** | 4 chars, `5.44 GB` VRAM (`19 GB` disk), `emo_alpha=0.55`, `normalize_emo_vec=True` | Eliminated Wave 0B octave jump (`+1.0 st` mean F0, `cos_centroid=0.49` = M7, `0.000` CER, `0` defects). Moderate expressive gain (`23%` `A_vec`, `83%` TAR Lenny, `~29%` Superman, `9%` `A_audio`); soft mixed | Tested stronger (`emo_alpha=0.80`) in 0D blind pack |
+| **0C-2 — `Fish Audio S2-Pro` (4B, RU-ref bypass & direct RU)** | 4 chars, `9.8 GB` peak VRAM after 3-phase codec offload (`18 GB` disk), `[excited]` / `[whisper]` | **Soft/whisper strong (4/4 chars):** `Fish_bypass_ESpeech` `63%` retention (`cos_M7 0.73`, `0.005` CER, exact timing), `Fish_direct_RU` `86%`. Mild `[excited]` stayed flat (`-11%` / `-9%`). `Fish_direct_RU` had `0/55` stress errors, `0.000` expressive CER, but overflowed `3/8` expressive & `1/4` neutral windows (no `fix_duration`) | Tested stronger tags (`[shouting]`, `[angry]`, `[sad]`, `[sigh]`, `[whisper]`) in 0D blind pack |
+| **0D — 18-scene video-synced blind listening** (`output/exp_m8_w0/w0d_blind/blind_pack/results_decoded.md`) | 18/18 scenes rated blind (6 chars 3M/3F, 3 shows; `4 angry`, `4 excited`, `4 sad`, `4 whisper`, `2 neutral`), synced 480p video + English original + randomized A/B/C/D mixes | Overall normalized scores & head-to-head vs `M7_calm`: **`Fish_bypass_ESpeech` 81%** (mean `3.31`, `4W/7T/5L`, `1` defect), **`M7_calm` 81%** (mean `3.17`, `15/18` «Попал в эмоцию», `2` defects), **`Fish_direct_RU` 69%** (mean `2.83`, `5W/5T/8L`, `6` flat), **`IndexTTS_vec` 69%** (`emo_alpha=0.80`, mean `3.08`, `2W/4T/7L`, `4` defects). By emotion: `whisper` -> `Fish_direct_RU` **92%** (`2W/1T/1L`); `angry` -> `Fish_bypass` / `Fish_direct` **75%** vs `M7` 71%; `excited` -> `M7` **92%**; `sad` -> `M7` **92%** | **Gate NOT met:** 3-hop `IndexTTS` praised for emotion but rejected for muffled/echo/robotic artifacts; `Fish_direct_RU` gave real whispers/sighs/shouts (`g03`, `g04`, `g08`, `g11`, `g18`) but too inconsistent/flat/robotic overall; `Fish_bypass_ESpeech` clean (`80%` Survivor) but ESpeech smoothed nuances and tied `M7_calm` |
+| **0E — `Step-Audio-EditX` in-place Russian audio editor** (`output/exp_m8_w0/w0e_step_editx/smoke/smoke_report.md`) | `stepfun-ai/Step-Audio-EditX` 3B bf16 + vLLM (`~14.0 GB` VRAM, `16 GB` disk), 4 clean M7 RU lines (`angry`, `sad`, `whisper`) × 2 iters + 1 calm RU ref + 1 EN control | EN control (`calm -> angry`) came back word-for-word (`cos 0.75`, `Δ+0.130`), proving setup works. **Russian completely mangled** (upstream lists RU as not supported yet): clean `0.000` CER -> **`0.20–0.44` CER** (`«не будь девчонкой»` -> `«не будь декинтед ватши»`, `«Ты чего?»` -> `«НИЧЕРО! ЧЕКО! КУЧУКАКИ!»`, whisper `«Береги себя, Лейн.»` -> `«Перекиса, Фей. Лейн.»`, `1.2–1.6×` longer, `sad` arousal `Δ 0.00`, calm RU ref `Δ -0.061`) | **Hard NO-GO for Russian** |
+
+Verdict (08.12.2026): **M8 paused.** Three fundamental findings explain why current open-weights local models miss the
+bar: (1) multi-hop cross-lingual cloning (`EN -> Emo-TTS -> X-Voice -> ESpeech`) accumulates muffled/echo/robotic
+artifacts that listeners penalize more than mild delivery; (2) multilingual tag-based models (`Fish S2-Pro`) lack
+duration control (`fix_duration`) for direct RU and get anchored/smoothed in 2-hop ESpeech bypass; (3) in-place audio
+editors (`Step-Audio-EditX`) do not yet support Russian phonemes; meanwhile clean `M7_calm` ESpeech already scores
+`81%` (`15/18` emotion hits) alongside the `-12 dB` English original. Reopen M8 only when an open-weights **native
+Russian** emotional TTS or Russian-capable audio editor appears that keeps clean timbre, `+` stress accuracy, and
+duration fit.
