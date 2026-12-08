@@ -9,6 +9,44 @@ What comes after the current pipeline (`docs/stt_local.md`). Numbers are from S2
 The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `models/fireredtts3`,
 ...) were deleted on 29.10.2026; what each showed is summed up in `docs/experiments.md`.
 
+## Text-only Russian stress pipeline audit & fixes (08.12.2026)
+
+Audited the Russian stress preparation pipeline across 14 saved `subs.ru.json` episodes (`10,483` cues, `58,944` words)
+and 33 historical `stress.json` files (branch `fix/stress-pipeline-audit`), fixing four systematic deterministic bugs in
+`utils/text_normalizer.py` and `voiceover/engine.py`:
+
+- **1. `fill_dictionary_stress` false `moved`-stress skips & punctuation boundary guard:**
+  - *Root cause:* `moved = "+" in previous and sum(ch in _VOWELS for ch in previous) == 1` treated *any* stressed
+    one-syllable word (even across hyphens or punctuation: `Р+од-Айленда`, `Н+ет, только`, `вл+ез. Сейчас`,
+    `дв+а племени`, `мн+е было`) as a moved-stress preposition, causing `50 / 55` (`91%`) of skips to be false positives.
+  - *Fix:* `fill_dictionary_stress` now skips only genuine whitespace-adjacent `MOVED_STRESS` pairs (`н+е было`,
+    `н+а берег`); `unstress_function_words` also requires a pure-whitespace gap before keeping stress on a function word.
+- **2. Double-`+` and zero-`+` unknown words (`CaseAwareRUAccent.guess_stress`):**
+  - *Root cause:* upstream RUAccent's `AccentModel.render_stress()` marks every vowel with primary-stress probability
+    `>= 0.55`, emitting two `+` marks (`Д+ев+ином`, `с+уперс+ила`, `с+ёрфб+орд`) or zero `+` marks (`батока`, `контакс`,
+    `тофудзи`, `дием`), both of which silently disabled `TeraAnaly` (`stress_listen.py` requires `len(marks) == 1`) and
+    `silero-stress` disagreement detection; unknown words skipped by `stress_usage_predictor == "NO_STRESS"` (`Эртвью`)
+    also stayed unmarked.
+  - *Fix:* added `CaseAwareRUAccent.guess_stress()` (with ONNX primary-stress logit argmax and compound-prefix
+    secondary-stress disambiguation so `с+уперс+ила` → `суперс+ила`, skipping unknown `ё` words), overridden
+    `_process_accent()`, and passed `fallback=guess_stress` (with per-word exception isolation) into
+    `fill_dictionary_stress()` from `VoskEngine.prepare()`.
+- **3. Upstream RUAccent dictionary / homograph table patches (`_patch_ruaccent_tables`):**
+  - Patched 7 words whose upstream `omographs` table omitted their only standard stress (`поняла`, `подняла`, `налила`,
+    `долила`, `наняла`, `принялась`, `принялось`), unambiguous non-homograph orthoepy traps polluted with colloquial
+    variants (`добрались`/`собрались`/`разобрались`, feminine past `-ла`, `звонит`/`позвонит`, `красивее`, `торты`,
+    `договор`, `баловать`, `братаны`, etc.), 11 inflected forms of `тонущий` wrongly stressed as `тон+ущ*`, and two
+    corrupted true-homograph variant lists (`велики: ["в+елики", "велик+и"]`, `начала: ["нач+ала", "начал+а"]`), preserving
+    all true homographs (`спала`, `драла`, `начал`, `лазанья`/`лазанье`/`лазанью`) and `custom_dict` precedence.
+- **4. Cache invalidation:** bumped `prepare_version` `4 -> 5` in `voiceover/engine.py` (`synth_identity_sha` unchanged,
+  so cached WAVs for untouched lines remain valid).
+- **Verification:** dual independent cross-review (`Opus 5.5 high`, `Sol 6.1 high`; P1 on `начала` noun variant and all
+  P2s resolved and verified on the real RUAccent model); 14-episode SSD audit (`10,483` cues, `58,944` words): double-`+`
+  words **`10 → 0`**, unstressed multi-vowel words **`87 → 5`** (leaving only the 5 genuine `н+е было` moved-stress pairs,
+  `0` accidental skips), `11/11` `понял+а`, `8/8` `добрал+ись`, `суперс+ила`, `т+онущих`; `pytest tests` passed
+  **3,236 passed, 3 skipped** before the final review adjustments, followed by **416 passed, 1 skipped** across the
+  full stress/voiceover/engine test suites plus real-model RUAccent checks after the review fixes.
+
 ## SDH subtitle speaker hints & cast-safe name resolution (08.12.2026)
 
 Audited the existing word-level SDH label pinning pipeline across 9 saved episodes (*TAR S01E02–E05*, *Survivor

@@ -146,21 +146,52 @@ Still open:
   3,987 lines: 151 donor lines total, 67% mixed-cluster tails, 19% cross-gender flips, 7% unassigned, only 7 lines = 0.18%
   under 1 s of clean speech).
 
+## Approved next queue (09.12.2026)
+
+1. **A — Newer speaker models benchmark (short fair split S51/AU10, Model Radar R1 shortlist):**
+   - Embeddings vs `resnet293-ft`: `AntResearch/AntSpeaker` `MECT-B2` (`mect_b2_vb2.pt`, CC-BY-NC-SA-4.0, 9.57M,
+     Vox1-O/E/H `0.23/0.29/0.54%`), `WeSpeaker SimAM-ResNet100` (`voxblink2_samresnet100_ft`, 50.2M, `0.229/0.458/0.868%`),
+     and optionally `w2v-BERT 2.0 SV` (`zl389/w2v-bert-2.0_SV`, check weights license). If a new embedder beats
+     `resnet293-ft`, test swapping it in place of `ResNet34-LM` inside DiariZen v2's VBx clustering.
+   - Diarization (>8 speakers) vs `DiariZen Large MD v2`: `SUPlime-L` (`rewayai/suplime-large`, CC-BY-NC-4.0, 349M,
+     `pyannote >=4.0.7`, AVA-AVD movies `36.83%` vs `42.62%` DER; isolated env).
+2. **B — Optional `Misha24-10/F5-TTS_RUSSIAN` v2 second-stage rescue fallback:**
+   - Opt-in (`false` by default, CC-BY-NC-4.0), lazy batch-end load inside `f5_worker` strictly for rare lines that stay
+     flagged after ESpeech's rescue ladder, accepted only when `take_rank` strictly beats ESpeech (GigaAM + `TeraAnaly` +
+     `check_audio_quality`).
+3. **C — ASR follow-up (`GigaAM Multilingual v2`):**
+   - Benchmark `ai-sage/GigaAM-Multilingual-v2` (MIT, 776M, dual-head RNNT raw/e2e) in two roles:
+     (1) Russian `voiceover/speech_check.py` (rare-word WER `17.62%` vs `GigaAM3 CTC` `30.55%`, noise `25.71` vs `126.1` —
+     fewer false name flags; verify word-timing support for `stretched_word`), and
+     (2) English ASR (`stt/asr.py` / `stt/fill.py` vs `Whisper large-v3` on S10/S51 + `output/exp_mai_check/` shouts).
+   - Check if `TheStageAI/thewhisper-large-v3-turbo` (`2026-11`) has open weights usable without a gated SDK token; skip
+     if locked behind a private token.
+
 ## Listening and reference follow-ups
 
-- Optional follow-up after M3: `Misha24-10/F5-TTS_RUSSIAN` v2 (CC-BY-NC-4.0, 86% on flagged lines / 87% on
-  stress in the 30.11 blind pack) as an opt-in second-stage fallback only for the rare lines that stay flagged
-  after ESpeech's rescue ladder; optional ear check for M2C reference candidates
-  (`output/exp_m2_20261129/ref_selection/`: Russell, Parvati, Richard Hatch, Brady, Ana, Alexis).
+- Optional ear check for M2C reference candidates (`output/exp_m2_20261129/ref_selection/`: Russell, Parvati, Richard
+  Hatch, Brady, Ana, Alexis).
 - Voiced seasons awaiting listening (see the run-state notes): S51 re-voiced 23.11, S48, S01E01, S20 rebuild.
 
 ## Smaller open items
 
-- Remaining stress errors audit (text-only check + optional `RuVoice` comparison on homographs/names, `docs/history.md`).
-- Shouts: blind text/audio check of `MAI-Transcribe-2` vs Whisper on hard shout clips before deciding on an optional
-  OpenRouter ASR backend in `stt.asr` (`docs/history.md`, plan of 10.11).
-- Periodic check of newer open-weights diarization / speaker-embedding models on GitHub/HF against `DiariZen Large MD v2`
-  and `resnet293-ft` (`stt.refine_speakers sdh` on S10).
+- **Russian stress pipeline audit & fixes (08.12.2026, `docs/history.md`):** fixed `fill_dictionary_stress` false
+  `moved`-stress skips (`50/55` skips across 14 episodes were false positives like `Р+од-Айленда`, `Н+ет, только`),
+  added single-vowel ONNX `guess_stress` normalization + fallback (eliminating double-`+` like `Д+ев+ином`/`с+уперс+ила`
+  and unstressed unknown words like `батока`/`Эртвью` that silently bypassed `TeraAnaly`), and patched broken upstream
+  RUAccent dictionary/homograph tables (`поняла`, `добрались`, `тонущих`, `велики`, `начала`), bumping
+  `prepare_version` `4 -> 5`. Across 14 saved episodes (`58,944` words): double-`+` **`10 → 0`**, accidental unstressed
+  multi-vowel words **`82 → 0`** (only 5 genuine `н+е было` pairs remain). Optional external `RuVoice` comparison
+  remains low-priority (Windows/Android port; `silero-stress` + 3-LLM vote already cover homographs/names).
+- **Shouts — `MAI-Transcribe-2` vs local Whisper check done (08.12.2026, `output/exp_mai_check/report.md`, 17 clips):**
+  parity on 16 hard shouts (both right 5, both garbled 6–7, MAI 2–3 wins, Whisper 2 wins incl. MAI nonsense `"gorge."`
+  on `"Come on!"`); on pure noise both hallucinated, while MAI lacks word confidence scores and hit `HTTP 429` after ~8
+  short requests. Dropped: no OpenRouter ASR backend planned in `stt.asr`.
+- Low-priority / future watch list (09.12.2026): `usunrise88/NormNorm` (fast Rust rule normalizer; not needed now while
+  only `0.02%` of dubbing cues contain digits, useful only for digit-heavy external Russian SRTs), `vovanphuc/HarmoChrono`
+  (48 kHz ONNX speech isolator; possible future alternative to `Demucs` in `own_voice.demucs_recovery`). Skipped:
+  `saarus72/russian_text_normalizer` (820M FRED-T5, slower and weaker on dates/units than `rutextnorm` + `ru-normalizr`)
+  and `suyash-singh101/fast-dpdfnet` (tiny call-denoiser, weaker than Demucs on TV mixes and risks degrading timbre).
 - Tips from Telegram and 4pda still untested: `docs/history.md` §6.
 
 ## Not planned / deferred
