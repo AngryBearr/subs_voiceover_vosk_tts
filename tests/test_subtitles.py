@@ -589,3 +589,36 @@ def test_sidecar_ass_is_found_preserved_and_readable_by_srt_consumers(
     assert is_ass(saved)  # raw ASS kept for subtitles_first (styles and actors intact)
     pieces = subs.read_pieces(out / subs.SOURCE_SRT)
     assert len(pieces) == 22 and all(p.person == "LIGHT" for p in pieces)
+
+
+def test_pin_pieces_prefers_sequential_matches_and_blocks_generic_manager() -> None:
+    from stt.types import Word
+
+    assert not subs.names_person("MANAGER") and not subs.names_person("RECEPTIONIST")
+    assert not subs.names_person("FIRST VOTE") and not subs.names_person("VOTE")
+    # Consecutive identical lines ("Thanks, Jeff." twice) must pin to separate spoken occurrences.
+    words = [
+        Word(10.0, 10.3, "Thanks,"), Word(10.3, 10.6, "Jeff."),
+        Word(10.8, 11.1, "Thanks,"), Word(11.1, 11.4, "Jeff."),
+        Word(20.0, 20.3, "Here"), Word(20.3, 20.6, "comes"), Word(20.6, 20.9, "Kilby"), Word(20.9, 21.2, "now."),
+        Word(21.4, 21.7, "We're"), Word(21.7, 22.0, "close."),
+        Word(22.2, 22.6, "Kilby."),
+    ]
+    pieces = [
+        subs.Piece("ORI", "Thanks, Jeff...", 10.0, 10.7, subs.tokens("Thanks, Jeff...")),
+        subs.Piece("ERIC", "Thanks, Jeff.", 10.7, 11.5, subs.tokens("Thanks, Jeff.")),
+        subs.Piece(subs.HOST, "Here comes Kilby now.", 20.0, 21.2, subs.tokens("Here comes Kilby now.")),
+        subs.Piece("", "We're close.", 21.3, 22.0, subs.tokens("We're close.")),
+        subs.Piece("DEVIN", "Kilby.", 21.6, 22.7, subs.tokens("Kilby.")),
+    ]
+    pinned, _ = subs.pin_pieces(pieces, words)
+    by_person = {p.piece.person: (p.first, p.last) for p in pinned if p.piece.person}
+    assert by_person["ORI"] == (0, 1) and by_person["ERIC"] == (2, 3)
+    assert by_person[subs.HOST] == (4, 7) and by_person["DEVIN"] == (10, 10)
+    # Single spoken occurrence claimed by two pieces: second does not double-pin the exact same words.
+    dup = [
+        subs.Piece("ORI", "Thanks, Jeff.", 10.0, 10.7, subs.tokens("Thanks, Jeff.")),
+        subs.Piece("ERIC", "Thanks, Jeff.", 10.0, 10.7, subs.tokens("Thanks, Jeff.")),
+    ]
+    pinned_dup, _ = subs.pin_pieces(dup, words[:2])
+    assert [(p.piece.person, p.first, p.last) for p in pinned_dup] == [("ORI", 0, 1)]

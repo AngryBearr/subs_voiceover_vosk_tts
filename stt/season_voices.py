@@ -53,7 +53,7 @@ from stt.voice_bank import is_identity
 
 log = logging.getLogger("stt.season_voices")
 
-SCHEMA = "season-voices-v2"  # bumped 20.11: cast aliases fold names (S51 Kilby)
+SCHEMA = "season-voices-v3"  # bumped 08.12: cast-safe grouping and per-word SDH hint fixes
 STATE_PREFIX = "V:"  # state / ``diarizer_label`` of a person: "V:<name>"
 BEFORE = ".before_voices"  # words.before_voices.json, speakers.before_voices.json, subs.en.before_voices.json
 REPORT = "season_voices.json"
@@ -82,8 +82,10 @@ def cast_spellings(name: str, cast: dict[str, Any] | None) -> list[str]:
 def group_names(counts: dict[str, int], cast: dict[str, Any] | None = None, merge: bool = True) -> dict[str, str]:
     """Raw speaker name (or identity) -> person key. Spellings of one name (``voice_bank.same_person``: "Jon"/"John Misch", "Jeff"/"Jeff
     Probst") are one person, keyed by the spelling with most words (the longer one on a tie); so are names the cast
-    lists as one member's name and aliases ("Danny Kilby" / "Kilby", S51). ``merge`` off
-    (``voice_bank.merge_identities``: anime) keeps every spelling apart except the cast's own aliases of one member."""
+    lists as one member's name and aliases ("Danny Kilby" / "Kilby", S51). Two names that resolve to different members
+    of ``cast`` are never merged. ``merge`` off (``voice_bank.merge_identities``: anime) keeps every spelling apart
+    except the cast's own aliases of one member."""
+    from stt.cast import distinct_cast_members
     from stt.voice_bank import same_person
 
     keys: list[str] = []
@@ -94,9 +96,10 @@ def group_names(counts: dict[str, int], cast: dict[str, Any] | None = None, merg
             out[name] = name
             continue
         spellings = cast_spellings(name, cast)
-        key = next((k for k in keys if k == name or (merge and same_person(name, k))), None)
-        if key is None and spellings:
-            key = member_key.get(spellings[0])
+        key = member_key.get(spellings[0]) if spellings else None
+        if key is None:
+            key = next((k for k in keys if k == name
+                        or (merge and same_person(name, k) and not distinct_cast_members(name, k, cast))), None)
         if key is None:
             keys.append(name)
             key = name
@@ -138,9 +141,10 @@ class SeasonVoices:
 
     def person_of(self, name: str | None) -> str | None:
         """The person (key) a speaker name or identity belongs to, or None when the season has no such person.
-        An identity matches exactly only."""
+        An identity matches exactly only; two distinct members of ``self.cast`` never match each other."""
         if not name:
             return None
+        from stt.cast import distinct_cast_members
         from stt.voice_bank import same_person
 
         name = clean_name(name)
@@ -151,18 +155,24 @@ class SeasonVoices:
         if not self.merge_identities:
             same_person = lambda a, b: a.casefold() == b.casefold()  # noqa: E731 - exact names only
         order = sorted(range(len(self.names)), key=lambda j: -(self.counts[j] if self.counts else 0))  # no counts while building
-        found = next((self.names[j] for j in order if same_person(name, self.names[j])), None)
-        if found is None:  # the cast's other spellings of the same member: "Kilby" -> "Danny Kilby"
-            for spelling in cast_spellings(name, self.cast):
+        spellings = cast_spellings(name, self.cast) if self.cast else []
+        if spellings:
+            # Match by the cast member's own canonical name / aliases first, never crossing into another cast member.
+            for spelling in spellings:
                 found = next((self.names[j] for j in order if not is_identity(self.names[j])
-                              and (self.names[j] == spelling or same_person(spelling, self.names[j]))), None)
+                              and (self.names[j].casefold() == spelling.casefold()
+                                   or (same_person(spelling, self.names[j])
+                                       and not distinct_cast_members(spellings[0], self.names[j], self.cast)))), None)
                 if found is not None:
-                    break
-        return found
+                    return found
+            return None
+        return next((self.names[j] for j in order if not is_identity(self.names[j])
+                     and same_person(name, self.names[j])
+                     and not distinct_cast_members(name, self.names[j], self.cast)), None)
 
     def by_first_name(self, label: str) -> str | None:
         """The one person whose first name is ``label``'s (case-insensitive); None when none or several."""
-        from stt.cast import member_for_label
+        from stt.cast import distinct_cast_members, member_for_label
         from stt.subtitles import HOST, HOST_LABELS
 
         member = member_for_label(label, self.cast) if self.cast else None
@@ -181,6 +191,8 @@ class SeasonVoices:
             person = self.aliases.get(wanted)
             found = [person] if person in self.names else [n for n in self.names
                                                            if not is_identity(n) and wanted in n.lower().split()]
+        if member is not None:
+            found = [n for n in found if not distinct_cast_members(member["name"], n, self.cast)]
         return found[0] if len(found) == 1 else None
 
     def own_member(self, label: str) -> dict[str, Any] | None:
@@ -1053,6 +1065,40 @@ def residual_states(emb: np.ndarray, own: list[str | None], sources: list[str | 
     return out
 
 
+def _local_card_for_label(label: str, cards: Sequence[dict[str, Any]], states: Mapping[str, Any],
+                          cast: dict[str, Any] | None = None) -> str | None:
+    """Unique non-mixed first-pass card in ``states`` matching subtitle ``label`` when the person is not yet in
+    ``SeasonVoices`` (e.g. an episodic or first-appearance speaker like Joe in TAR S01E02)."""
+    from stt.cast import find_member, member_for_label
+    from stt.speakers import _is_mixed
+    from stt.subtitles import HOST, HOST_LABELS
+
+    eligible = [c for c in cards if str(c.get("name") or "").strip() and not _is_mixed(c)
+                and str(c.get("diarizer_label")) in states]
+    if not eligible:
+        return None
+    member = member_for_label(label, cast) if cast else None
+    if member is not None:
+        assert cast is not None
+        matched = [str(c["diarizer_label"]) for c in eligible
+                   if (cm := find_member(str(c["name"]), cast)) is not None and cm["name"] == member["name"]]
+        return matched[0] if len(matched) == 1 else None
+    if label == HOST:
+        matched = [str(c["diarizer_label"]) for c in eligible
+                   if str(c["name"]).upper() in HOST_LABELS or str(c["name"]).upper().split()[0] in HOST_LABELS]
+        return matched[0] if len(matched) == 1 else None
+    wanted = label.strip().casefold()
+    if not wanted:
+        return None
+    first = wanted.split()[0]
+    matched = [str(c["diarizer_label"]) for c in eligible
+               if str(c["name"]).strip().casefold() == wanted
+               or str(c["name"]).strip().casefold().split()[0] == first]
+    if not matched:
+        matched = [str(c["diarizer_label"]) for c in eligible if wanted in str(c["name"]).casefold().split()]
+    return matched[0] if len(matched) == 1 else None
+
+
 def apply_episode(folder: Path, voices: SeasonVoices, *, model: str = "resnet293", dry_run: bool = False,
                   options: CueOptions | None = None, caption_bonus: float = TURN_BONUS, tribe_prior: float = 0.0,
                   dissolve: str = "none", guests: str = "everywhere",
@@ -1122,19 +1168,30 @@ def apply_episode(folder: Path, voices: SeasonVoices, *, model: str = "resnet293
                      folder.name, len(dropped), ", ".join(dropped))
     own_lines: dict[str, list[int]] = defaultdict(list)  # a name only the subtitles give -> its words
     own_labels: dict[str, list[str]] = defaultdict(list)  # ... and the first pass's "P:<LABEL>" cards of it
+    own_in_cast: set[str] = set()
     for label, idx in (hints.persons.items() if hints else ()):
         who = voices.by_first_name(label)
         usable = [i for i in idx if old.words[i].source != "ocr"]
+        if not usable:
+            continue
         if who is not None:
             fixed.update({i: STATE_PREFIX + who for i in usable})
+        elif (local := _local_card_for_label(label, old.cards, states, voices.cast)) is not None:
+            fixed.update({i: local for i in usable})
         else:  # spellings of one person ("SUE", "SUSAN") share the state, named by the cast when it knows them
-            name = voices.own_name(label)
+            member = voices.own_member(label)
+            name = member["name"] if member else label.title()
             own_lines[name] += usable
             own_labels[name].append(OWN_STATE + label)
+            if member is not None:
+                own_in_cast.add(name)
     for name, usable in own_lines.items():
         if len(usable) >= WordHints.min_words:  # the subtitles name someone the first pass never did: they keep their lines
             total = old.emb[usable].sum(axis=0)
             states[OWN_STATE + name] = total / (np.linalg.norm(total) + 1e-9)
+            fixed.update({i: OWN_STATE + name for i in usable})
+        elif not voices.cast or name in own_in_cast:
+            # Known cast member (or uncast episode) with < min_words: pinned-only state (no centroid, steals 0 words).
             fixed.update({i: OWN_STATE + name for i in usable})
     # after the guests were dropped and the subtitle-only people added: a stranger is unlike every person still known
     residuals = residual_states(old.emb, own, [w.source for w in old.words], gone,

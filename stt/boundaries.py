@@ -78,21 +78,38 @@ def plan_states(words: list[Word], own: list[str | None], hints: WordHints, avai
     owner = {cluster: votes.most_common(1)[0][0] for cluster, votes in seconds.items()}
     extra: dict[str, np.ndarray] = {}
     hints.state_of, hints.fixed = {}, {}
+    claimed: set[str] = set()
+    remaining: list[str] = []
+    # First assign clusters cleanly owned by one person so shorter hinted people never get locked into them.
     for person in sorted(usable):
-        if person not in of_person:
+        if not usable[person]:
             continue
-        cluster = of_person[person].most_common(1)[0][0]
-        clean = owner.get(cluster) == person and seconds[cluster][person] / sum(seconds[cluster].values()) >= hints.purity
-        if clean and cluster in available:
-            hints.state_of[person] = cluster
-        elif len(usable[person]) >= hints.min_words:
+        if person in of_person:
+            cluster = of_person[person].most_common(1)[0][0]
+            clean = (owner.get(cluster) == person
+                     and seconds[cluster][person] / sum(seconds[cluster].values()) >= hints.purity)
+            if clean and cluster in available:
+                hints.state_of[person] = cluster
+                claimed.add(cluster)
+                continue
+        remaining.append(person)
+    # Remaining people: >= min_words get an own centroid state; shorter ones are ordered by descending seconds in
+    # their main cluster so the strongest claimant gets an unclaimed cluster, and others get a pinned-only own state.
+    remaining.sort(key=lambda p: (-(of_person[p].most_common(1)[0][1] if p in of_person else 0.0), p))
+    for person in remaining:
+        if len(usable[person]) >= hints.min_words:
             state = OWN_STATE + person
             hints.state_of[person] = state
             if emb is not None:
                 mean = emb[usable[person]].sum(axis=0)
                 extra[state] = mean / (np.linalg.norm(mean) + 1e-9)
-        elif cluster in available:
+            continue
+        cluster = of_person[person].most_common(1)[0][0] if person in of_person else None
+        if cluster is not None and cluster in available and cluster not in claimed:
             hints.state_of[person] = cluster
+            claimed.add(cluster)
+        else:
+            hints.state_of[person] = OWN_STATE + person
     hints.fixed = {i: hints.state_of[person] for person, idx in usable.items() if person in hints.state_of for i in idx}
     return extra
 
@@ -176,9 +193,13 @@ def _viterbi(words: list[Word], own: list[str | None], emb: np.ndarray, centroid
     ``turns``: words where the subtitles open another voice; a switch there is rewarded like a diarizer change
     (``params.turn_bonus``, or a bonus per word when ``turns`` maps word index -> bonus). ``bias``: state -> a score
     change per word (``stt.tribes``: the people of another tribe at a camp)."""
-    # states: labels with a centroid, then the other labels seen (they only keep their own words)
+    # states: labels with a centroid, then the other labels seen or pinned-only fixed states (they only keep their own words)
     states: list[str | None] = sorted(centroids)
-    states += [s for s in dict.fromkeys(own) if s not in centroids and s is not None]
+    seen_states = set(states)
+    for s in (*own, *((fixed or {}).values())):
+        if s is not None and s not in seen_states:
+            states.append(s)
+            seen_states.add(s)
     n, k = len(words), len(states)
     index = {s: j for j, s in enumerate(states)}
     cent = np.stack([centroids[s] for s in states if s in centroids])
@@ -256,14 +277,16 @@ def relabel_words(words: list[Word], audio: np.ndarray, embedder: Any, params: R
     labels = list(own)
     centroids: dict[str, np.ndarray] = {}
     extra: dict[str, np.ndarray] = {}
+    pinned_only: set[str] = set()
     for turn in range(max(params.passes, 1)):
-        centroids = _centroids(words, labels, emb, params)
+        centroids = {s: v for s, v in _centroids(words, labels, emb, params).items() if s not in pinned_only}
         stats["speakers_with_centroid"] = len(centroids)
         if not centroids:
             break
         if hints is not None:
             if turn == 0:
                 extra = plan_states(words, own, hints, set(centroids), emb)
+                pinned_only = {s for s in hints.state_of.values() if s.startswith(OWN_STATE) and s not in extra}
                 stats["own_states"] = len(extra)
             centroids = {**centroids, **extra}
         new = _viterbi(words, own, emb, centroids, params, fixed=hints.fixed if hints else None,

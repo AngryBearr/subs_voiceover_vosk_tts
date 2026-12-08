@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import time
 import zipfile
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Collection
 from dataclasses import dataclass, field
@@ -37,7 +37,10 @@ GENERIC_LABELS = {
     "WARNING", "REMINDER", "TIP", "EXAMPLE", "FACT", "RULES", "SCORE", "TIME", "TODAY", "TONIGHT", "TOMORROW",
     "SOMETHING", "LOOK", "LISTEN", "WELL", "DESTINATION", "LOCATION", "CHALLENGE", "REWARD", "IMMUNITY",
     "INSTRUCTOR", "DRIVER", "GUIDE", "WAITRESS", "WAITER", "CLERK", "CASHIER", "MEDIC", "PILOT", "OFFICER",
-    "GUARD", "SECURITY", "OFFICIAL", "GREETER", "HOSTESS",
+    "GUARD", "SECURITY", "OFFICIAL", "GREETER", "HOSTESS", "MANAGER", "RECEPTIONIST", "DISPATCHER", "VENDOR",
+    "CONDUCTOR", "BARTENDER", "TELLER", "SHOPKEEPER", "TICKET AGENT", "GATE AGENT", "TAXI DRIVER", "CAB DRIVER",
+    "SECURITY GUARD", "PARAMEDIC", "REFEREE", "COMMENTATOR", "INTERVIEWER", "NEWSCASTER", "NEWSREADER", "ANCHOR",
+    "INTERCOM", "OPERATOR",
 }
 MIN_SOFT_LABEL_USES = 3  # a mixed or lower case name is a label only when the file uses it at least this often
 HOST_LABELS = {"PROBST", "JEFF PROBST", "JEFF", "JONATHAN LAPAGLIA", "LAPAGLIA", "HOST JEFF"}
@@ -53,7 +56,7 @@ _TOKEN = re.compile(r"[a-z0-9']+")
 _LINE_TAGS = re.compile(r"<[^>]+>|\{[^}]*\}")
 _LEAD_DASH = re.compile(r"^\s*(?:[-–—]|>>+)\s*")
 _TIME = re.compile(r"(\d+):(\d\d):(\d\d)[,.](\d{1,3})")
-_NOT_PERSON = re.compile(r"\b(MAN|WOMAN|VOICE|ANNOUNCER)\b|\d")
+_NOT_PERSON = re.compile(r"\b(MAN|WOMAN|VOICE|ANNOUNCER|VOTE)\b|\d")
 
 
 @dataclass
@@ -343,11 +346,16 @@ def local_offsets(pieces: Sequence[Piece], index: WordIndex, wide_s: float = 120
     return out
 
 
-def pin_piece(piece: Piece, index: WordIndex, offset: float = 0.0, margin: float = 1.5, min_share: float = 0.6) -> PinnedPiece | None:
-    """The run of words of a piece near its cue; None when the audio does not confirm the text."""
+def pin_piece(piece: Piece, index: WordIndex, offset: float = 0.0, margin: float = 1.5, min_share: float = 0.6,
+              *, min_word: int = 0) -> PinnedPiece | None:
+    """The run of words of a piece near its cue; None when the audio does not confirm the text.
+    ``min_word`` restricts matches to word indices >= ``min_word`` (used by ``pin_pieces`` so consecutive identical
+    lines match distinct occurrences)."""
     if not piece.tokens:
         return None
     a, b = index.between(piece.cue_start + offset - margin, piece.cue_end + offset + margin)
+    if min_word > 0:
+        a = max(a, bisect_left(index.index, min_word))
     near = index.toks[a:b]
     if not near:
         return None
@@ -371,15 +379,47 @@ def pin_piece(piece: Piece, index: WordIndex, offset: float = 0.0, margin: float
                        [(x.a, index.index[a + x.b], x.size) for x in blocks], offset)
 
 
+def _exact_block_words(hit: PinnedPiece, index: WordIndex) -> set[int]:
+    """Word indices in ``hit.blocks`` (non-OCR words that actually matched the piece text)."""
+    out: set[int] = set()
+    for _, word_idx, size in hit.blocks:
+        pos = bisect_left(index.index, word_idx)
+        if pos < len(index.index) and index.index[pos] == word_idx:
+            # Fuzzy single-word matches store len(piece.tokens) as size while covering only 1 word [first..last].
+            limit = min(pos + size, len(index.index))
+            out.update(w for w in index.index[pos:limit] if w <= hit.last)
+    return out
+
+
 def pin_pieces(pieces: Sequence[Piece], words: Sequence[Any]) -> tuple[list[PinnedPiece], float]:
-    """Every piece that the words confirm, and the median time shift found."""
+    """Every piece that the words confirm, and the median time shift found.
+
+    Prefers matches after the previous pinned piece so consecutive repeated lines ("Thanks, Jeff." / "Thanks, Jeff.")
+    and adjacent short shouts ("Kilby.") claim distinct spoken words; falls back for simultaneous/reversed captions
+    unless every matched word was already claimed by an earlier piece."""
     index = WordIndex(words)
     tries = local_offsets(pieces, index)
     pinned: list[PinnedPiece] = []
+    claimed_exact: set[int] = set()
+    prev_last = -1
     for piece, shifts in zip(pieces, tries):
-        hit = next((p for p in (pin_piece(piece, index, s) for s in shifts) if p is not None), None)
+        hit: PinnedPiece | None = None
+        for s in shifts:  # median shift first, then cut extremes: never let an extreme shift beat the median
+            if prev_last >= 0:
+                hit = pin_piece(piece, index, s, min_word=prev_last + 1)
+                if hit is not None:
+                    break
+            cand = pin_piece(piece, index, s)
+            if cand is not None:
+                matched = _exact_block_words(cand, index)
+                if not matched or not matched <= claimed_exact:
+                    hit = cand
+                    break
         if hit is not None:
             pinned.append(hit)
+            claimed_exact.update(_exact_block_words(hit, index))
+            if hit.last > prev_last:
+                prev_last = hit.last
     middle = sorted(s[0] for s in tries)
     return pinned, middle[len(middle) // 2] if middle else 0.0
 

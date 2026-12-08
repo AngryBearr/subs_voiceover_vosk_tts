@@ -269,3 +269,33 @@ def test_naming_with_the_guard_leaves_a_tribe_chorus_unnamed_and_out_of_the_bank
     out = name_speakers(folder, "none", use_llm=False, cast_path=cast_path, bank_path=bank_path,
                         nonperson_guard=NonpersonGuard())
     assert out[1]["name"] == "Kalo"
+
+
+def test_find_member_exact_alias_and_distinct_cast_members() -> None:
+    from stt.cast import distinct_cast_members, find_member, member_for_label
+
+    tar_cast = {"cast": [
+        {"name": "Brenda", "aliases": ["Brenda Mehta"], "gender": "female", "role": "Contestant"},
+        {"name": "Brennan", "aliases": ["Brennan Swain"], "gender": "male", "role": "Contestant"},
+        {"name": "Margaretta", "aliases": ["Margaretta Groark"], "gender": "female", "role": "Contestant"},
+        {"name": "Margarita", "aliases": ["Margarita Mesa"], "gender": "female", "role": "Contestant"},
+        {"name": "Sophie Segreti", "gender": "female", "role": "Contestant"},  # no aliases
+        {"name": "Sophi Balerdi", "gender": "female", "role": "Contestant"},
+        {"name": "Eric Macksoud", "gender": "male", "role": "Contestant"},
+        {"name": "John Misch", "gender": "male", "role": "Contestant"},
+    ]}
+    assert find_member("Brenda Mehta", tar_cast)["name"] == "Brenda"
+    assert find_member("Brennan", tar_cast)["name"] == "Brennan"
+    assert find_member("Margaretta", tar_cast)["name"] == "Margaretta"
+    assert find_member("Margarita", tar_cast)["name"] == "Margarita"
+    assert find_member("Sophie", tar_cast)["name"] == "Sophie Segreti"
+    assert find_member("Sophi", tar_cast)["name"] == "Sophi Balerdi"
+    assert find_member("Jon", tar_cast)["name"] == "John Misch"
+    assert distinct_cast_members("Brenda", "Brennan", tar_cast)
+    assert distinct_cast_members("Margaretta", "Margarita", tar_cast)
+    assert distinct_cast_members("Sophie", "Sophi Balerdi", tar_cast)
+    assert not distinct_cast_members("Brenda", "Brenda Mehta", tar_cast)
+    assert not distinct_cast_members("Brenda", "Unknown Person", tar_cast)
+    # Short uncast SDH label ("ERIN") must not fuzzily hijack "Eric Macksoud"; "JON" still finds "John Misch".
+    assert member_for_label("ERIN", tar_cast) is None
+    assert member_for_label("JON", tar_cast)["name"] == "John Misch"

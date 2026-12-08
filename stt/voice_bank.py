@@ -499,12 +499,14 @@ class VoiceBank:
         pid = self.find_person(value)
         return self.registry[pid] if pid else None
 
-    def find_person(self, value: str | None, aliases: Collection[str] = ()) -> str | None:
+    def find_person(self, value: str | None, aliases: Collection[str] = (), *,
+                    cast: dict[str, Any] | None = None) -> str | None:
         """The person id of a person id, identity or name (also of one of ``aliases``: the cast's other spellings).
 
         A person id resolves first, then an identity (exactly), then a name: exact display name or alias first, then a
-        ``same_person`` spelling of the display name when ``merge_identities`` is on. Of several people with one name
-        the first is taken (people sharing a name are told apart by their ids only)."""
+        ``same_person`` spelling of the display name when ``merge_identities`` is on (never across two distinct members
+        of ``cast``). Of several people with one name the first is taken (people sharing a name are told apart by their
+        ids only)."""
         if not value:
             return None
         value = clean(value)
@@ -515,17 +517,23 @@ class VoiceBank:
         if is_identity(value):
             hit = next((k for k, x in people.items() if x.get("identity") == value), None)
             return self.canonical(hit)
+        from stt.cast import distinct_cast_members
+
         spellings = [value, *(clean(a) for a in aliases if clean(a))]
         for spelling in spellings:
             low = spelling.casefold()
-            hit = next((k for k, x in live if (x.get("display_name") or "").casefold() == low
-                        or low in (a.casefold() for a in x.get("aliases", []))), None)
+            hit = next((k for k, x in live
+                        if ((x.get("display_name") or "").casefold() == low
+                            or low in (a.casefold() for a in x.get("aliases", [])))
+                        and not (x.get("display_name") and distinct_cast_members(value, x["display_name"], cast))), None)
             if hit:
                 return hit
         if self.merge_identities:
             for spelling in spellings:
                 # the display name only, as ``people`` always grouped: a short alias ("Jeff") would pull in strangers
-                hit = next((k for k, x in live if x.get("display_name") and same_person(spelling, x["display_name"])),
+                hit = next((k for k, x in live if x.get("display_name") and same_person(spelling, x["display_name"])
+                            and not distinct_cast_members(value, x["display_name"], cast)
+                            and not distinct_cast_members(spelling, x["display_name"], cast)),
                            None)
                 if hit:
                     return hit
@@ -533,7 +541,7 @@ class VoiceBank:
 
     def register_person(self, name: str | None = None, identity: str | None = None, *, gender: str | None = None,
                         label_ru: str | None = None, aliases: Collection[str] = (), person_id: str | None = None,
-                        distinct: bool = False) -> str:
+                        distinct: bool = False, cast: dict[str, Any] | None = None) -> str:
         """The person id of a named person or an anonymous ``V<k>`` voice, allocated once (``P001``, ...).
 
         ``person_id`` (a known id) binds to that person: an anonymous one takes ``name`` (the promotion of ``V01`` to
@@ -549,14 +557,17 @@ class VoiceBank:
         if pid is None and identity and not distinct:
             pid = self.find_person(identity)
         if pid is None and name and not distinct:
-            pid = self.find_person(name, aliases)
+            pid = self.find_person(name, aliases, cast=cast)
         if pid is None:
             pid = self._allocate()
         person = people[pid]
         if name:
+            from stt.cast import distinct_cast_members
+
             if not person.get("display_name"):
                 person["display_name"] = name
             elif (self.merge_identities and same_person(name, person["display_name"])
+                  and not distinct_cast_members(name, person["display_name"], cast)
                   and len(name) > len(person["display_name"]) and not person.get("name_manual")):
                 old = person["display_name"]
                 person["display_name"] = name
@@ -610,7 +621,8 @@ class VoiceBank:
         return dst
 
     def card_person(self, card: dict[str, Any], earlier: dict[str, Any] | None = None, *, allocate: bool = True,
-                    trusted: bool = False, aliases: Collection[str] = ()) -> str | None:
+                    trusted: bool = False, aliases: Collection[str] = (),
+                    cast: dict[str, Any] | None = None) -> str | None:
         """The person id of a speaker card (None: no name or identity, or ``allocate`` off and nobody known).
 
         A ``person_id`` on the card is kept when it fits the card (same identity, a matching name, or an anonymous
@@ -623,6 +635,8 @@ class VoiceBank:
         name = clean(card.get("name")) or None
         identity = None if name else card.get("identity")
         people = self.registry
+        from stt.cast import distinct_cast_members
+
         for hint, trust in ((card.get("person_id"), trusted), ((earlier or {}).get("person_id"), False)):
             pid = self.canonical(hint) if is_person_id(hint) else None
             if pid is None:
@@ -631,16 +645,17 @@ class VoiceBank:
             fits = trust or (identity is not None and person.get("identity") == identity)
             if not fits and name:
                 display = person.get("display_name")
-                fits = bool(display and same_key(name, display, self.merge_identities)) or any(
+                fits = bool(display and same_key(name, display, self.merge_identities)
+                            and not distinct_cast_members(name, display, cast)) or any(
                     same_key(name, a, False) for a in person.get("aliases", [])) or (
-                    not person.get("display_name") and self.find_person(name) in (None, pid))
+                    not person.get("display_name") and self.find_person(name, cast=cast) in (None, pid))
             if fits:
                 return self.register_person(name, identity, gender=card.get("gender"), label_ru=card.get("label_ru"),
-                                            person_id=pid, aliases=aliases) if allocate else pid
+                                            person_id=pid, aliases=aliases, cast=cast) if allocate else pid
         if not allocate:
-            return self.find_person(key, aliases)
+            return self.find_person(key, aliases, cast=cast)
         return self.register_person(name, identity, gender=card.get("gender"), label_ru=card.get("label_ru"),
-                                    aliases=aliases)
+                                    aliases=aliases, cast=cast)
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -758,7 +773,8 @@ class VoiceBank:
                 log.info("voice bank: no print of %s %s: a tribe or a group, not a person", s["id"], s["name"])
                 continue
             s["person_id"] = self.card_person(s, earlier_all.get(s["id"]),
-                                              trusted=s["id"] in keep, aliases=_cast_spellings(s.get("name"), cast))
+                                              trusted=s["id"] in keep, aliases=_cast_spellings(s.get("name"), cast),
+                                              cast=cast)
             card_model = str(s.get("embedding_model") or model)
             if pool:
                 self.ref_pool.append({
@@ -785,7 +801,8 @@ class VoiceBank:
         printed = {p["speaker"] for p in self.prints if p["episode"] == episode} | pooled
         for s in speakers:  # cards without a print of their own: the id of a person the bank already knows
             if s["id"] not in printed:
-                pid = self.card_person(s, None, allocate=False, aliases=_cast_spellings(s.get("name"), cast)) \
+                pid = self.card_person(s, None, allocate=False, aliases=_cast_spellings(s.get("name"), cast),
+                                       cast=cast) \
                     if person_key(s) else None
                 if pid:
                     s["person_id"] = pid

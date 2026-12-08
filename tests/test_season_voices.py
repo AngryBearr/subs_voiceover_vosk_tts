@@ -1105,3 +1105,51 @@ def test_find_diarization_uses_the_active_file(tmp_path: Path) -> None:
     cards = [{"diarizer_label": "A", "cues": 3}, {"diarizer_label": "V:Ann", "cues": 2}]
     found = sv.find_diarization(tmp_path, cards)
     assert found is not None and set(found.speakers) == {"A", "B"}
+
+
+def test_season_voices_does_not_collide_distinct_cast_members() -> None:
+    tar_cast = {"cast": [
+        {"name": "Brenda", "aliases": ["Brenda Mehta"], "gender": "female", "role": "Contestant"},
+        {"name": "Brennan", "aliases": ["Brennan Swain"], "gender": "male", "role": "Contestant"},
+        {"name": "Margaretta", "aliases": ["Margaretta Groark"], "gender": "female", "role": "Contestant"},
+        {"name": "Margarita", "aliases": ["Margarita Mesa"], "gender": "female", "role": "Contestant"},
+        {"name": "Sophie Segreti", "aliases": ["Sophie"], "gender": "female", "role": "Contestant"},
+        {"name": "Sophi Balerdi", "aliases": ["Sophi"], "gender": "female", "role": "Contestant"},
+    ]}
+    grouped = sv.group_names({"Margarita": 100, "Margaretta": 20, "Brennan": 80, "Brenda": 30,
+                              "Sophie Segreti": 60, "Sophi": 40}, cast=tar_cast)
+    assert grouped["Margaretta"] == "Margaretta" and grouped["Margarita"] == "Margarita"
+    assert grouped["Brenda"] == "Brenda" and grouped["Brennan"] == "Brennan"
+    assert grouped["Sophi"] == "Sophi" and grouped["Sophie Segreti"] == "Sophie Segreti"
+
+    voices = sv.SeasonVoices(["Margarita", "Brennan", "Sophie Segreti"], np.eye(3), [50, 50, 50], MODEL, cast=tar_cast)
+    assert voices.person_of("Margaretta") is None and voices.by_first_name("MARGARETTA") is None
+    assert voices.person_of("Brenda") is None and voices.by_first_name("BRENDA") is None
+    assert voices.person_of("Sophi") is None and voices.by_first_name("SOPHI") is None
+    assert voices.by_first_name("MARGARITA") == "Margarita" and voices.by_first_name("BRENNAN") == "Brennan"
+    # Anime (merge_identities=False): Light Yagami in cast (no aliases) still matches season voice "Light".
+    anime_cast = {"cast": [{"name": "Light Yagami", "gender": "male", "role": "Main"}]}
+    anime_v = sv.SeasonVoices(["Light"], np.eye(1), [50], MODEL, cast=anime_cast, merge_identities=False)
+    assert anime_v.by_first_name("LIGHT") == "Light"
+
+
+def test_local_card_and_short_own_state_preserve_sdh_labels_in_apply_episode() -> None:
+    tar_cast = {"cast": [
+        {"name": "Joe", "aliases": ["Joe Baldassare"], "gender": "male", "role": "Contestant"},
+        {"name": "Rob", "aliases": ["Rob Frisbee"], "gender": "male", "role": "Contestant"},
+        {"name": "Kim", "aliases": ["Kim Smith"], "gender": "female", "role": "Contestant"},
+    ]}
+    cards = [
+        {"id": "S08", "diarizer_label": "12", "name": "Joe", "gender": "male"},
+        {"id": "S09", "diarizer_label": "99", "name": "Joe", "gender": "male", "role": "mixed cluster"},
+        {"id": "S10", "diarizer_label": "7", "name": "   ", "gender": "unknown"},
+        {"id": "S12", "diarizer_label": "5", "name": "Rob", "gender": "male"},
+    ]
+    states = {"12": np.array([1.0, 0.0]), "5": np.array([0.0, 1.0]), "7": np.array([0.5, 0.5]),
+              "V:Rob": np.array([0.0, 1.0])}
+    assert sv._local_card_for_label("JOE", cards, states, tar_cast) == "12"
+    assert sv._local_card_for_label("KIM", cards, states, tar_cast) is None
+    # Ambiguous without cast (two non-mixed cards named Joe): returns None.
+    ambiguous = [{"id": "S08", "diarizer_label": "12", "name": "Joe"},
+                 {"id": "S09", "diarizer_label": "5", "name": "Joe"}]
+    assert sv._local_card_for_label("JOE", ambiguous, states, None) is None

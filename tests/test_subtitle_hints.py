@@ -77,15 +77,26 @@ def test_named_line_wins_against_the_audio_and_the_diarizer() -> None:
 
 
 def test_a_person_with_few_words_in_a_shared_cluster_takes_the_main_cluster() -> None:
-    words, _ = scene("A" * 40, "A" * 40)
+    words, audio = scene("A" * 40, "A" * 40)
     own = [w.speaker for w in words]
     hints = WordHints(persons={"NICK": list(range(0, 25)), "BOB": [30, 31, 32]})
+    extra = plan_states(words, own, hints, {"A"})
+    # Nick owns and claims cluster A: Bob gets a pinned-only P:BOB (no centroid) instead of being locked to Nick.
+    assert hints.state_of == {"NICK": "A", "BOB": "P:BOB"} and extra == {}
+    assert all(hints.fixed[i] == "P:BOB" for i in (30, 31, 32))
+    out, stats = relabel_words(words, audio, FakeEmbedder(), RelabelParams(passes=2), hints=hints)
+    assert stats["own_states"] == 0
+    assert _labels(out)[30:33] == ["P:BOB"] * 3
+    assert all(lbl == "A" for i, lbl in enumerate(_labels(out)) if i not in (30, 31, 32))  # steals 0 words even on pass 2
+    # Nobody holds 80% -> Nick gets P:NICK, A stays unclaimed; among Bob (6 words) and Ada (3 words), Bob has more seconds.
+    hints = WordHints(persons={"NICK": list(range(0, 15)), "ADA": [20, 21, 22], "BOB": [30, 31, 32, 33, 34, 35]})
     plan_states(words, own, hints, {"A"})
-    assert hints.state_of == {"NICK": "A", "BOB": "A"}  # Nick holds 89 % of the hinted seconds; Bob has 3 words
-    assert all(hints.fixed[i] == "A" for i in (30, 31, 32))
-    hints = WordHints(persons={"NICK": list(range(0, 15)), "BOB": [30, 31, 32, 33, 34, 35, 36, 37, 38]})
-    plan_states(words, own, hints, {"A"})  # 15 : 9 words: nobody holds 80 %
-    assert hints.state_of == {"NICK": "P:NICK", "BOB": "A"}
+    assert hints.state_of == {"NICK": "P:NICK", "BOB": "A", "ADA": "P:ADA"}
+    # A person whose hinted words all had own=None still gets a pinned-only P:<NAME> state.
+    unlabelled = [Word(w.start, w.end, w.text, speaker=None) if i in (35, 36) else w for i, w in enumerate(words)]
+    hints_none = WordHints(persons={"NICK": list(range(0, 20)), "ANDERSON": [35, 36]})
+    plan_states(unlabelled, [w.speaker for w in unlabelled], hints_none, {"A"})
+    assert hints_none.state_of["ANDERSON"] == "P:ANDERSON" and hints_none.fixed[35] == "P:ANDERSON"
 
 
 def test_without_viterbi_own_states_need_no_centroids() -> None:
@@ -507,3 +518,31 @@ def test_nonperson_guard_and_cast_tribes_invalidate_subtitle_key(monkeypatch, tm
                          encoding="utf-8")
     assert base.subtitle_key() != "labels:abc:0.3" and ":np=" in base.subtitle_key()
     assert base.needed("transcribe", [done])
+
+
+def test_build_hints_exact_blocks_beat_interleaved_gap_words(tmp_path: Path) -> None:
+    """Two interleaved lines in one cue ("THIEN AN: Whoa. Wow." wrapping "DEVIN: You're here.") keep their own words."""
+    # Need >= 20 labelled pieces so subtitle_kind is "labels".
+    filler = [Word(i * 1.0, i * 1.0 + 0.4, f"w{i}", speaker="A") for i in range(40)]
+    words = filler + [
+        Word(50.0, 50.3, "Whoa!"),
+        Word(50.4, 50.6, "You're"),
+        Word(50.6, 50.8, "here."),
+        Word(50.9, 51.2, "Wow."),
+    ]
+    cues = [(i * 2.0, i * 2.0 + 0.9, f"SANDRA: w{i * 2} w{i * 2 + 1}") for i in range(20)]
+    cues.append((50.0, 51.3, "THIEN AN: Whoa. Wow.\nDEVIN: You're here."))
+    srt = _srt(tmp_path / "ep.srt", cues)
+    hints, _ = build_hints(srt, words)
+    assert hints.persons["THIEN AN"] == [40, 43]
+    assert hints.persons["DEVIN"] == [41, 42]
+    # Unmatched gap word covered by two different people stays unpinned for both.
+    words2 = filler + [
+        Word(50.0, 50.2, "Alpha"), Word(50.2, 50.4, "Beta"), Word(50.4, 50.6, "Noise"),
+        Word(50.6, 50.8, "Gamma"), Word(50.8, 51.0, "Delta"),
+    ]
+    cues2 = [(i * 2.0, i * 2.0 + 0.9, f"SANDRA: w{i * 2} w{i * 2 + 1}") for i in range(20)]
+    cues2.append((50.0, 51.1, "ALEX: Alpha Gamma\nBETH: Beta Delta"))
+    hints2, _ = build_hints(_srt(tmp_path / "ep2.srt", cues2), words2)
+    assert 42 not in hints2.persons["ALEX"] and 42 not in hints2.persons["BETH"]
+    assert hints2.persons["ALEX"] == [40, 43] and hints2.persons["BETH"] == [41, 44]

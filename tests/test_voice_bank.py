@@ -29,6 +29,10 @@ def _cue(start: float, end: float, speaker: str, text: str = "words", **extra: A
 def test_same_person_spellings() -> None:
     assert same_person("Jon Misch", "John Misch") and same_person("Kelley Wentworth", "Kelly Wentworth")
     assert same_person("Baylor", "Baylor Wilson")
+    assert same_person("Jon", "John Misch") and same_person("Sarah", "Sara Lacina")
+    assert same_person("Zach", "Zack Smith") and same_person("Steven", "Stephen Fishbach")
+    assert same_person("Spencer", "Spenser Bledsoe") and same_person("Kristin", "Kristen")
+    assert same_person("Carolyn", "Caroline") and same_person("Cristian", "Christian Chavez")
     assert not same_person("Nadiya Anderson", "Natalie Anderson")  # twins
     assert not same_person("Keith Nale", "Wes Nale")
 
@@ -1079,3 +1083,24 @@ def test_other_voice_seconds_reads_the_active_diarization(tmp_path: Path) -> Non
     (folder / "voice.a.json").write_text(json.dumps({"diarization": "diarization.a.refined.r.json"}))
     assert voice_bank.other_voice_seconds(folder, "S01", 0.0, 9.0) == 3.0
     assert voice_bank.other_voice_seconds(folder, {"S01", "S02"}, 0.0, 9.0) == 0.0
+
+
+def test_voice_bank_does_not_merge_distinct_cast_members(tmp_path: Path) -> None:
+    cast = {"cast": [
+        {"name": "Sophie Segreti", "gender": "female", "role": "Contestant"},  # no aliases!
+        {"name": "Sophi Balerdi", "gender": "female", "role": "Contestant"},
+        {"name": "Jeff Probst", "aliases": ["Jeff"], "gender": "male", "role": "Host"},
+        {"name": "Jeff Varner", "aliases": ["Jeff"], "gender": "male", "role": "Contestant"},
+    ]}
+    bank = VoiceBank(tmp_path / "S49.voices.json")
+    p1 = bank.register_person("Sophie Segreti", gender="female", cast=cast)
+    p2 = bank.register_person("Sophi", gender="female", cast=cast)
+    assert p1 != p2
+    assert bank.find_person("Sophi", cast=cast) == p2
+    assert bank.find_person("Sophie", cast=cast) == p1
+    # Shared exact alias ("Jeff") must not collapse two distinct cast members.
+    j1 = bank.register_person("Jeff Probst", gender="male", aliases=["Jeff"], cast=cast)
+    j2 = bank.register_person("Jeff Varner", gender="male", aliases=["Jeff"], cast=cast)
+    assert j1 != j2
+    assert bank.find_person("Jeff Probst", aliases=["Jeff"], cast=cast) == j1
+    assert bank.find_person("Jeff Varner", aliases=["Jeff"], cast=cast) == j2

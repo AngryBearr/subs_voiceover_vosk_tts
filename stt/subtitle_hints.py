@@ -66,10 +66,32 @@ def build_hints(path: Path, words: list[Word], start_s: float = 0.0, *, nonperso
                       if names_person(p.person) and not names_person(p.person, nonpersons, cast)})
     repaired: list[dict[str, Any]] | None = None
     if kind == "labels":
-        persons: dict[str, list[int]] = defaultdict(list)
+        from stt.subtitles import _exact_block_words
+
+        word_index = WordIndex(words)
+        exact_owners: dict[int, set[str]] = defaultdict(set)
+        gap_owners: dict[int, set[str]] = defaultdict(set)
+        span_words: list[tuple[str, set[int], set[int]]] = []
         for p in named:
-            persons[p.piece.person] += [i for i in range(p.first, p.last + 1) if words[i].source != "ocr"]
-        hints.persons = {person: sorted(set(idx)) for person, idx in persons.items()}
+            exact = {i for i in _exact_block_words(p, word_index) if words[i].source != "ocr"}
+            span = {i for i in range(p.first, p.last + 1) if words[i].source != "ocr"}
+            gaps = span - exact
+            for i in exact:
+                exact_owners[i].add(p.piece.person)
+            for i in gaps:
+                gap_owners[i].add(p.piece.person)
+            span_words.append((p.piece.person, exact, gaps))
+        persons: dict[str, set[int]] = defaultdict(set)
+        for person, exact, gaps in span_words:
+            # Exact matched words win over another piece's unmatched gap words (interleaved dialogue in one cue);
+            # a word contested by two different people (exact or gap) stays unpinned rather than picking alphabetically.
+            for i in exact:
+                if exact_owners[i] == {person}:
+                    persons[person].add(i)
+            for i in gaps:
+                if (not exact_owners.get(i) or exact_owners[i] == {person}) and gap_owners[i] == {person}:
+                    persons[person].add(i)
+        hints.persons = {person: sorted(idx) for person, idx in persons.items() if idx}
         if short_repair:
             repaired = repair_short_lines(pieces, pinned, words, hints, nonpersons, cast)
         # Broadcast captions name mostly the host ("labels") and mark every other voice with ">>": both count.

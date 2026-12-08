@@ -254,14 +254,47 @@ def cast_text(cast: dict[str, Any]) -> str:
 
 
 def find_member(name: str, cast: dict[str, Any]) -> dict[str, Any] | None:
-    """The one cast member a name refers to (spellings, aliases, first name only); None if none or
-    ambiguous ("John" with a John Rocker and a Jon Misch in the cast)."""
+    """The one cast member a name refers to (exact name, exact alias, exact single-token first/last name, then
+    spellings); None if none or ambiguous ("John" with a John Rocker and a Jon Misch in the cast)."""
     from stt.voice_bank import same_person
 
-    found = [person for person in cast.get("cast", [])
+    low = name.strip().casefold()
+    if not low:
+        return None
+    members = [p for p in cast.get("cast", []) if p.get("name")]
+    exact_name = [p for p in members if str(p["name"]).strip().casefold() == low]
+    if len(exact_name) == 1:
+        return exact_name[0]
+    if exact_name:
+        return None
+    exact_alias = [p for p in members if any(str(a).strip().casefold() == low for a in p.get("aliases") or [])]
+    if len(exact_alias) == 1:
+        return exact_alias[0]
+    if exact_alias:
+        return None
+    tokens = re.findall(r"[^\W\d_]+", low)
+    if len(tokens) == 1:
+        tok = tokens[0]
+        # Exact first-name match (across canonical names and aliases) beats fuzzy matches to another member
+        # ("Sophie" -> Sophie Segreti, not Sophi Balerdi; "John" stays ambiguous between Jon/John Misch & John Rocker).
+        exact_first = [p for p in members
+                       if any((parts := re.findall(r"[^\W\d_]+", str(cand).casefold())) and parts[0] == tok
+                              for cand in [p["name"], *(p.get("aliases") or [])])]
+        if len(exact_first) == 1:
+            return exact_first[0]
+        if exact_first:
+            return None
+    found = [person for person in members
              if any(same_person(name, candidate) for candidate in [person["name"], *(person.get("aliases") or [])])]
-    exact = [person for person in found if person["name"].lower() == name.lower()]
-    return exact[0] if exact else found[0] if len(found) == 1 else None
+    return found[0] if len(found) == 1 else None
+
+
+def distinct_cast_members(a: str, b: str, cast: dict[str, Any] | None) -> bool:
+    """True when ``cast`` maps ``a`` and ``b`` to two different canonical cast members (e.g. Brenda vs Brennan)."""
+    if not cast or not a or not b:
+        return False
+    ma, mb = find_member(a, cast), find_member(b, cast)
+    return ma is not None and mb is not None and ma["name"] != mb["name"]
 
 
 def _label_key(text: str) -> str:
@@ -304,7 +337,14 @@ def member_for_label(label: str, cast: dict[str, Any]) -> dict[str, Any] | None:
                    and _label_key(p["name"].split()[-1]).startswith(parts[1])]
         if len(initial) == 1:
             return initial[0]
-    return find_member(label.title(), cast)
+    member = find_member(label.title(), cast)
+    if member is not None and len(key) < 5:
+        import difflib
+
+        candidates = [_label_key(w) for n in [member["name"], *(member.get("aliases") or [])] for w in n.split()]
+        if not any(difflib.SequenceMatcher(a=key, b=c).ratio() >= 0.85 for c in candidates if c):
+            return None  # short uncast SDH label ("ERIN" vs "Eric"): do not hijack a different short name
+    return member
 
 
 def check_speakers(speakers: list[dict[str, Any]], cast: dict[str, Any]) -> list[str]:
