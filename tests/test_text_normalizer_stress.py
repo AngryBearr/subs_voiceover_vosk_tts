@@ -292,4 +292,218 @@ def test_engine_stress_dictionary_beats_the_homograph_classifier(tmp_path: Any, 
     assert acc.custom_dict["готов"] == "гот+ов" and acc.accents["готов"] == "гот+ов"
     assert acc.custom_dict is not module_dict
     assert text_normalizer.cust_dict is module_dict and module_dict == before and "готов" not in module_dict
-    assert engine.identity()["normalization"]["prepare_version"] == 4
+    assert engine.identity()["normalization"]["prepare_version"] == 5
+
+
+def test_fill_dictionary_stress_only_skips_true_moved_stress_pairs() -> None:
+    accents = {
+        "айленд": "+айленд",
+        "айленда": "+айленда",
+        "только": "т+олько",
+        "было": "б+ыло",
+        "сейчас": "сейч+ас",
+        "берег": "б+ерег",
+        "или": "+или",
+    }
+    # Non-preposition stressed one-syllable words and punctuation boundaries must NOT block filling
+    assert fill_dictionary_stress("Р+од-Айленд и Р+од-Айленда.", accents, {}) == "Р+од-+Айленд и Р+од-+Айленда."
+    assert fill_dictionary_stress("Н+ет, только он.", accents, {}) == "Н+ет, т+олько он."
+    assert fill_dictionary_stress("Мн+е было стр+ашно.", accents, {}) == "Мн+е б+ыло стр+ашно."
+    assert fill_dictionary_stress("Он вл+ез. Сейчас!", accents, {}) == "Он вл+ез. Сейч+ас!"
+    assert fill_dictionary_stress("П+ять или ш+есть.", accents, {}) == "П+ять +или ш+есть."
+    assert fill_dictionary_stress("Н+е, было кр+уто.", accents, {}) == "Н+е, б+ыло кр+уто."
+    # Genuine whitespace-adjacent MOVED_STRESS pairs stay unmarked
+    assert fill_dictionary_stress("н+е было, н+а берег", accents, {}) == "н+е было, н+а берег"
+    # Punctuation also prevents unstress_function_words from keeping stress on "н+е" before ", было"
+    assert unstress_function_words("Н+е, б+ыло кр+уто.") == "Не, б+ыло кр+уто."
+    assert unstress_function_words("Н+е было.") == "Н+е было."
+
+
+def test_fill_dictionary_stress_fallback_for_unknown_words() -> None:
+    accents = {"это": "+это", "было": "б+ыло"}
+    omographs = {"замок": ["з+амок", "зам+ок"]}
+    seen: list[str] = []
+
+    def fake_guess(word: str) -> str:
+        seen.append(word)
+        return {
+            "Эртвью": "+Эртвью",
+            "батока": "б+атока",
+            "плохой": "пл+ох+ой",  # invalid (two '+'): must be rejected
+            "битый": "б+иты",  # invalid (letters changed): must be rejected
+            "согласный": "+согласный",  # invalid ('+' before consonant): must be rejected
+        }.get(word, word)
+
+    out = fill_dictionary_stress(
+        "Это Эртвью, батока, замок, сёрфборд, плохой, битый, согласный, кт+о-нибудь.",
+        accents,
+        omographs,
+        fallback=fake_guess,
+    )
+    assert out == "+Это +Эртвью, б+атока, замок, сёрфборд, плохой, битый, согласный, кт+о-нибудь."
+    assert seen == ["Эртвью", "батока", "плохой", "битый", "согласный"]
+
+
+def test_guess_stress_fixes_double_and_zero_stress_from_accent_model() -> None:
+    import numpy as np
+
+    from utils.text_normalizer import CaseAwareRUAccent
+
+    class _FakeOutput:
+        name = "logits"
+
+    class _FakeTokenizer:
+        def __call__(self, text: str, return_tensors: str = "np") -> dict[str, Any]:
+            assert return_tensors == "np"
+            return {"input_ids": np.zeros((1, len(text) + 2), dtype=np.int64)}
+
+    class _FakeSession:
+        def __init__(self, logits_by_len: dict[int, np.ndarray]) -> None:
+            self.logits_by_len = logits_by_len
+            self.calls = 0
+
+        def get_outputs(self) -> list[_FakeOutput]:
+            return [_FakeOutput()]
+
+        def run(self, _: Any, inputs: dict[str, Any]) -> list[np.ndarray]:
+            self.calls += 1
+            seq_len = int(inputs["input_ids"].shape[1])
+            return [self.logits_by_len[seq_len]]
+
+    class _FakeOnnxAccentModel:
+        id2label = {"0": "NO", "1": "STRESS_PRIMARY", "2": "STRESS_SECONDARY"}
+
+        def __init__(self, raw_map: dict[str, str], logits_by_len: dict[int, np.ndarray]) -> None:
+            self.raw_map = raw_map
+            self.tokenizer = _FakeTokenizer()
+            self.session = _FakeSession(logits_by_len)
+
+        def put_accent(self, word: str) -> str:
+            return self.raw_map[word]
+
+    # "Девином" (len 7 -> seq 9): raw emits two '+', logits prefer 'и' (char idx 3 -> token 4)
+    dev_logits = np.full((1, 9, 3), -5.0, dtype=np.float32)
+    dev_logits[0, :, 0] = 5.0
+    dev_logits[0, 1 + 1, 1] = 5.4  # 'е'
+    dev_logits[0, 3 + 1, 1] = 6.2  # 'и' (higher primary prob)
+    # "батока" (len 6 -> seq 8): raw emits zero '+', logits prefer 'а' (char idx 1 -> token 2)
+    bat_logits = np.full((1, 8, 3), -5.0, dtype=np.float32)
+    bat_logits[0, :, 0] = 1.0
+    bat_logits[0, 1 + 1, 1] = 0.8  # 'а'
+    bat_logits[0, 3 + 1, 1] = 0.2  # 'о'
+    # "суперсила" (len 9 -> seq 11): raw emits two '+' ("с+уперс+ила"); even if prefix 'у' scores
+    # slightly higher than root 'и', compound-prefix guard prefers the marked root vowel ('и')
+    sup_logits = np.full((1, 11, 3), -5.0, dtype=np.float32)
+    sup_logits[0, :, 0] = 1.0
+    sup_logits[0, 1 + 1, 1] = 2.4  # 'у' in prefix "супер"
+    sup_logits[0, 6 + 1, 1] = 2.3  # 'и' in root "сила"
+
+    acc = _light_accentizer("STRESS", custom={})
+    acc.accent_model = _FakeOnnxAccentModel(
+        raw_map={"Девином": "Д+ев+ином", "батока": "батока", "Эртвью": "+Эртвью", "суперсила": "с+уперс+ила"},
+        logits_by_len={9: dev_logits, 8: bat_logits, 11: sup_logits},
+    )
+    assert acc.guess_stress("Эртвью") == "+Эртвью"
+    assert acc.accent_model.session.calls == 0  # fast path: single valid '+' skips extra ONNX pass
+    assert acc.guess_stress("Девином") == "Дев+ином"
+    assert acc.guess_stress("батока") == "б+атока"
+    assert acc.guess_stress("суперсила") == "суперс+ила"
+    assert acc.accent_model.session.calls == 3
+    assert acc.guess_stress("сёрфборд") == "сёрфборд"  # unknown 'ё' word is never given a second stress
+    assert acc.process_all("Девином, батока, суперсила и сёрфборд.") == "Дев+ином, б+атока, суперс+ила и сёрфборд."
+    # _process_accent preserves casing on capitalized and ALL-CAPS dictionary words
+    assert acc._process_accent(["Дверь", "ДВЕРЬ", "Старый"], ["STRESS", "STRESS", "STRESS"]) == [
+        "Дв+ерь", "ДВ+ЕРЬ", "Ст+арый",
+    ]
+
+    # Stub model without .session emitting double '+' still collapses to a single valid '+'
+    class _DoubleStub:
+        def put_accent(self, word: str) -> str:
+            return {"Девином": "Д+ев+ином", "суперсила": "с+уперс+ила"}.get(word, word)
+
+    stub_acc = CaseAwareRUAccent()
+    stub_acc.accent_model = _DoubleStub()
+    assert stub_acc.guess_stress("Девином") == "Д+евином"
+    assert stub_acc.guess_stress("суперсила") == "суперс+ила"
+
+
+def test_patch_ruaccent_tables_fixes_broken_entries_and_keeps_true_homographs() -> None:
+    from utils.text_normalizer import (
+        _RUACCENT_ACCENT_FIXES,
+        _RUACCENT_OMOGRAPH_FIXES,
+        _has_valid_single_stress,
+        _patch_ruaccent_tables,
+    )
+
+    for word, stressed in _RUACCENT_ACCENT_FIXES.items():
+        assert _has_valid_single_stress(word, stressed), f"invalid accent fix: {word!r} -> {stressed!r}"
+    for word, variants in _RUACCENT_OMOGRAPH_FIXES.items():
+        assert len(variants) >= 2 and len(set(variants)) == len(variants)
+        assert all(_has_valid_single_stress(word, v) for v in variants), f"invalid omograph fix: {word!r} -> {variants!r}"
+    # True homographs must stay out of _RUACCENT_ACCENT_FIXES
+    for true_homograph in ("спала", "драла", "начал", "начала", "велики", "лазанья", "лазанье", "лазанью", "замок"):
+        assert true_homograph not in _RUACCENT_ACCENT_FIXES
+
+    acc = _light_accentizer("STRESS", custom={"добрались": "добр+ались"})
+    acc.accents.update({"поняла": "понял+а", "добрались": "добр+ались", "тонущих": "тон+ущих"})
+    acc.omographs.update({
+        "поняла": ["п+оняла", "пон+яла"],
+        "добрались": ["добр+ались", "добрал+ись"],
+        "велики": ["в+елики", "вел+ики"],
+        "начала": ["н+ачала", "нач+ала", "начал+а"],
+        "спала": ["сп+ала", "спал+а"],
+        "лазанью": ["л+азанью", "лаз+анью"],
+        "драла": ["др+ала", "драл+а"],
+    })
+    _patch_ruaccent_tables(acc)
+    assert acc.accents["поняла"] == "понял+а" and "поняла" not in acc.omographs
+    assert acc.accents["добрались"] == "добр+ались"  # custom_dict takes precedence over table patch
+    assert acc.accents["тонущих"] == "т+онущих"
+    assert acc.omographs["велики"] == ["в+елики", "велик+и"]
+    assert acc.omographs["начала"] == ["нач+ала", "начал+а"]  # noun "с самого нач+ала" + verb "она начал+а"
+    assert acc.omographs["спала"] == ["сп+ала", "спал+а"]
+    assert acc.omographs["лазанью"] == ["л+азанью", "лаз+анью"]
+    assert acc.omographs["драла"] == ["др+ала", "драл+а"]
+
+
+def test_engine_prepare_uses_guess_stress_fallback_and_isolates_errors(tmp_path: Any, monkeypatch: Any) -> None:
+    import utils.text_normalizer as text_normalizer
+    from voiceover.engine import VoskEngine
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "model.onnx").write_bytes(b"onnx")
+    (model_dir / "config.json").write_text("{}", encoding="utf-8")
+
+    class _FlakyGuessModel:
+        def put_accent(self, word: str) -> str:
+            if word == "Бумслово":
+                raise RuntimeError("onnx failed")
+            return "+Эртвью" if word == "Эртвью" else word
+
+    def fake_load(device: str = "cpu") -> Any:
+        acc = _light_accentizer("NO_STRESS", custom={})
+        acc.accents["только"] = "т+олько"
+        acc.accents["не"] = "н+е"
+        acc.accent_model = _FlakyGuessModel()
+        return acc
+
+    monkeypatch.setattr(text_normalizer, "_load_ruaccent", fake_load)
+    engine = VoskEngine({"model_path": str(model_dir)})
+    prepared = engine.prepare([
+        {"cue_id": "a", "index": 1, "text": ["Бумслово старый."]},
+        {"cue_id": "b", "index": 2, "text": ["Эртвью старый."]},
+    ])
+    # Fallback failure on cue 1 is isolated: cue 1 keeps its dictionary stress, cue 2 gets fallback
+    assert [row.normalization for row in prepared] == ["ok", "ok"]
+    assert prepared[0].tts_text == "Бумслово ст+арый."
+    assert prepared[1].tts_text == "+Эртвью ст+арый."
+
+    # With unstress_function_words=False, "н+е" before a non-MOVED_STRESS word must NOT block filling
+    engine_no_unstress = VoskEngine({
+        "model_path": str(model_dir),
+        "normalization": {"unstress_function_words": False},
+    })
+    assert fill_dictionary_stress("н+е только", {"только": "т+олько"}, {}) == "н+е т+олько"
+    prepared2 = engine_no_unstress.prepare([{"cue_id": "c", "index": 3, "text": ["Не только старый."]}])
+    assert prepared2[0].tts_text == "Не т+олько ст+арый."
