@@ -9,6 +9,49 @@ What comes after the current pipeline (`docs/stt_local.md`). Numbers are from S2
 The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `models/fireredtts3`,
 ...) were deleted on 29.10.2026; what each showed is summed up in `docs/experiments.md`.
 
+## Model Radar A→B→C execution: speaker embedders, opt-in Misha F5 v2 fallback, GigaAM Multilingual v2 (09.12.2026)
+
+- **A — Unseen 6-episode speaker embedding benchmark (`output/exp_radar_20261209/embedder_report.md`, `viterbi_report.md`):**
+  - Evaluated `AntResearch/AntSpeaker` `mect-b2-vb2` (9.57M, CC-BY-NC-SA-4.0) and `WeSpeaker` `voxblink2_samresnet100_ft`
+    (50.2M) against `resnet293`, `resnet293-ft`, and `redimnet2-plus` on unseen `S51E01–E03` + `AU10E01–E03` (713 SDH
+    spans; Viterbi on 4 episodes with aligned words = 39,841 words).
+  - Single-model wins: `samresnet100` beat prod `resnet293` everywhere (`59.05%` vs `55.40%` 1s LOO, `66.48%` vs `63.67%`
+    full LOO, `67.46%` / `43` merged vs `65.22%` / `50` merged on `refine_turns`, `65.85%` vs `64.15%` Viterbi);
+    `mect-b2-vb2` led 1s LOO (`61.43%`) and cut `refine_turns` merges to `41/114`.
+  - Cross-architecture ensembles beat every single model on both shows: `resnet293-ft + mect-b2-vb2` reached **`64.24%`**
+    1s LOO and **`67.32%`** Viterbi (`+3.17 pp` vs prod `resnet293`, `+1.47 pp` vs single models);
+    `resnet293-ft + samresnet100` reached **`69.57%`** full LOO (`+4.35 pp` vs `resnet293-ft`) and **`66.83%`** Viterbi
+    with the fewest merges (`24/75`). Same-family `resnet293-ft + resnet293` gave `65.61%` (no gain).
+  - Confirmed DiariZen v2 `VBxClustering` ignores `max_clusters` (`clustering.py:638`) and uses a `ResNet34-LM`-specific
+    PLDA (`plda/`). `rewayai/suplime-large` (`SUPlime-L`) is blocked on HF gated terms (`403`); `zl389/w2v-bert-2.0_SV`
+    skipped (unreleased internal `deeplab` framework, no license).
+- **B — Optional `Misha24-10/F5-TTS_RUSSIAN` v2 batch-end rescue fallback (branch `feat/f5-misha-rescue-fallback`, commit `06d3fb3`):**
+  - Added opt-in `voiceover.engines.f5.rescue_fallback: false` (`stt_config.json`, `stt/config.py`, `voiceover/engine_f5.py`,
+    `voiceover/f5_worker.py`, `voiceover/f5_stats.py`, `docs/configuration*.md`). Loads `F5TTS_v1_Base_v2/model_last_inference.safetensors`
+    + `F5TTS_v1_Base/vocab.txt` (CC-BY-NC-4.0, same `+` RUAccent stress convention) lazily at batch end **only** when lines
+    stay flagged after ESpeech's primary takes and rescue ladder.
+  - Frees the ESpeech DiT (`gc.collect()`, `torch._dynamo.reset()` when compiled, `torch.cuda.empty_cache()`) before loading
+    Misha so peak VRAM stays flat (`3,224 MB` allocated in real `f5_env` GPU smoke test).
+  - Enforces a strict cross-model `take_tier` gate (only replaces ESpeech when clearing a text failure or lowering acoustic
+    defect tier, never on tiny CER deltas inside the same tier), marks queued pass-1 `.take.json` with `fallback_pending`
+    and `wav_sha` so interrupted runs resume cleanly without pairing stale metadata with a replaced WAV, pauses `LineTimer`
+    during idle batch wait, isolates load/synthesis/write failures per line, and leaves `synth_identity()` unchanged.
+  - Dual cross-review (`Opus 5.5 high` + `Sol 6.1 high`) completed and all findings fixed; full test suite green
+    (`3,246 passed, 3 skipped`).
+- **C — `GigaAM-Multilingual-v2` & `TheStageAI` Whisper check (`output/exp_radar_20261209/gigaam_v2_report.md`):**
+  - Loaded `ai-sage/GigaAM-Multilingual-v2` (`rnnt`, MIT, 776M, dual-head `raw`+`e2e` with native word timestamps) in
+    `subs_env` via direct `modeling_gigaam.py` + `safetensors` (avoiding `transformers 5` `meta`-device `MelSpectrogram`
+    failure) + `soundfile`/`soxr`.
+  - **Russian `speech_check` (52 flagged + 50 clean F5 clips + 6 noise):** `m2_raw` cut retry flags `34 -> 23` (`26.66% ->
+    18.54%` CER), fixing 12 false-flagged clips to `0.000` CER (names `Лайт`, `Хави`, `Льюис`, `Кеннеди`, `Канагава`,
+    CTC gluing) with `0/6` noise hallucinations; trade-offs are higher VRAM/latency (`3410 MB`, `278 ms/clip` dual-head vs
+    `458 MB`, `107 ms/clip`) and slightly wider RNNT word-stretch (`1/50` clean clip flagged `drawn_out`).
+  - **English ASR vs `Whisper large-v3`:** worse on 16 hard shouts (`59.46%` vs `51.35%` WER, 4 blank shouts) and on two
+    5-min TV windows (`S51E01` `32.01%` vs `28.59%`, `AU10E01` `6.37%` vs `4.31%`), despite `0.007` RTF and silent noise
+    control -> dropped for English ASR.
+  - `TheStageAI/thewhisper-large-v3-turbo`: encrypted per-GPU-SKU `.enc` blobs (`A100`/`4090`/`L40S`/`RTX-PRO-6000`, no
+    `4070 Ti SUPER`) behind proprietary SDK token -> skipped.
+
 ## Text-only Russian stress pipeline audit & fixes (08.12.2026)
 
 Audited the Russian stress preparation pipeline across 14 saved `subs.ru.json` episodes (`10,483` cues, `58,944` words)

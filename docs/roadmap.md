@@ -146,26 +146,31 @@ Still open:
   3,987 lines: 151 donor lines total, 67% mixed-cluster tails, 19% cross-gender flips, 7% unassigned, only 7 lines = 0.18%
   under 1 s of clean speech).
 
-## Approved next queue (09.12.2026)
+## Approved queue results & next options (09.12.2026)
 
-1. **A — Newer speaker models benchmark (short fair split S51/AU10, Model Radar R1 shortlist):**
-   - Embeddings vs `resnet293-ft`: `AntResearch/AntSpeaker` `MECT-B2` (`mect_b2_vb2.pt`, CC-BY-NC-SA-4.0, 9.57M,
-     Vox1-O/E/H `0.23/0.29/0.54%`), `WeSpeaker SimAM-ResNet100` (`voxblink2_samresnet100_ft`, 50.2M, `0.229/0.458/0.868%`),
-     and optionally `w2v-BERT 2.0 SV` (`zl389/w2v-bert-2.0_SV`, check weights license). If a new embedder beats
-     `resnet293-ft`, test swapping it in place of `ResNet34-LM` inside DiariZen v2's VBx clustering.
-   - Diarization (>8 speakers) vs `DiariZen Large MD v2`: `SUPlime-L` (`rewayai/suplime-large`, CC-BY-NC-4.0, 349M,
-     `pyannote >=4.0.7`, AVA-AVD movies `36.83%` vs `42.62%` DER; isolated env).
-2. **B — Optional `Misha24-10/F5-TTS_RUSSIAN` v2 second-stage rescue fallback:**
-   - Opt-in (`false` by default, CC-BY-NC-4.0), lazy batch-end load inside `f5_worker` strictly for rare lines that stay
-     flagged after ESpeech's rescue ladder, accepted only when `take_rank` strictly beats ESpeech (GigaAM + `TeraAnaly` +
-     `check_audio_quality`).
-3. **C — ASR follow-up (`GigaAM Multilingual v2`):**
-   - Benchmark `ai-sage/GigaAM-Multilingual-v2` (MIT, 776M, dual-head RNNT raw/e2e) in two roles:
-     (1) Russian `voiceover/speech_check.py` (rare-word WER `17.62%` vs `GigaAM3 CTC` `30.55%`, noise `25.71` vs `126.1` —
-     fewer false name flags; verify word-timing support for `stretched_word`), and
-     (2) English ASR (`stt/asr.py` / `stt/fill.py` vs `Whisper large-v3` on S10/S51 + `output/exp_mai_check/` shouts).
-   - Check if `TheStageAI/thewhisper-large-v3-turbo` (`2026-11`) has open weights usable without a gated SDK token; skip
-     if locked behind a private token.
+1. **A — Newer speaker models benchmark — done (`docs/experiments.md`, `output/exp_radar_20261209/`):**
+   - On 6 unseen episodes (`S51E01–E03`, `AU10E01–E03`), single models `WeSpeaker SimAM-ResNet100` (`voxblink2_samresnet100_ft`,
+     `67.46%` `refine_turns` / `43` merged, `66.48%` full LOO, `65.85%` Viterbi) and `AntSpeaker MECT-B2` (`61.43%` 1s LOO,
+     `41/114` `refine_turns` merges, `65.85%` Viterbi) beat current `resnet293` (`64.15%` Viterbi, `65.22%` `refine_turns`).
+   - Cross-architecture ensembles won on both shows: **`resnet293-ft + mect-b2-vb2`** (`64.24%` 1s LOO, **`67.32%`** Viterbi)
+     and **`resnet293-ft + samresnet100`** (`69.57%` full LOO, **`66.83%`** Viterbi, fewest merges `24/75`).
+   - *Next option (pending approval):* register `samresnet100` / `mect-b2-vb2` + ensemble embedder in `stt/refine_speakers.py`
+     and evaluate end-to-end `season_voices` + `word_speakers` before touching defaults.
+   - `SUPlime-L` (`rewayai/suplime-large`) is blocked on HF gated-repo terms (`403`; `pyannote.audio 4.0.7` is already
+     installed in `subs_env` if accepted later). `zl389/w2v-bert-2.0_SV` skipped (unreleased internal framework, no license).
+   - DiariZen v2 `VBxClustering` ignores `max_clusters` and binds its `plda/` specifically to `ResNet34-LM`.
+2. **B — Optional `Misha24-10/F5-TTS_RUSSIAN` v2 second-stage rescue fallback — implemented (branch `feat/f5-misha-rescue-fallback`):**
+   - Opt-in (`voiceover.engines.f5.rescue_fallback: false`, CC-BY-NC-4.0), lazy batch-end load after freeing ESpeech DiT
+     (`3,224 MB` peak VRAM on GPU smoke test), strict cross-model `take_tier` gate, `fallback_pending` + `wav_sha` safe
+     resume, dual cross-reviewed, `3,246 passed`. Ready to merge/push when approved.
+3. **C — ASR follow-up (`GigaAM Multilingual v2` & `TheStageAI` Whisper) — done (`docs/experiments.md`, `output/exp_radar_20261209/gigaam_v2_report.md`):**
+   - **Russian `speech_check` (`m2_raw`):** strong win — cut retry flags `34 -> 23` of 52 flagged clips (`26.66% -> 18.54%`
+     CER), fixed 12 false-flagged clips to `0.000` CER (`Лайт`, `Хави`, `Льюис`, `Кеннеди`, `Канагава`, CTC word-gluing),
+     `0/6` noise hallucinations. *Next option (pending approval):* integrate optional `speech_check` backend (single-head
+     `raw` only, direct `safetensors` loader bypassing `transformers 5` `meta` init, recalibrated `STRETCH_FLAG`).
+   - **English ASR (`stt/asr.py` / `stt/fill.py`):** dropped — worse than `Whisper large-v3` on 16 hard shouts (`59.46%` vs
+     `51.35%` WER) and 5-min TV windows (`S51E01` `32.01%` vs `28.59%`, `AU10E01` `6.37%` vs `4.31%`).
+   - `TheStageAI/thewhisper-large-v3-turbo`: skipped (encrypted per-GPU-SKU `.enc` blobs behind proprietary SDK, no `4070 Ti SUPER`).
 
 ## Listening and reference follow-ups
 

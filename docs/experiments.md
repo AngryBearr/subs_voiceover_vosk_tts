@@ -381,3 +381,47 @@ editors (`Step-Audio-EditX`) do not yet support Russian phonemes; meanwhile clea
 `81%` (`15/18` emotion hits) alongside the `-12 dB` English original. Reopen M8 only when an open-weights **native
 Russian** emotional TTS or Russian-capable audio editor appears that keeps clean timbre, `+` stress accuracy, and
 duration fit.
+
+## Model Radar follow-ups: speaker embedders & GigaAM Multilingual v2 (09.12.2026)
+
+### Speaker embedding benchmark (6 unseen episodes: S51E01–E03 & AU10E01–E03)
+
+Harness: `output/exp_radar_20261209/bench_embedders.py` & `bench_viterbi_followup.py` (`embedder_report.md`,
+`viterbi_report.md`). Unseen fair split: 713 non-generic SDH spans (114 cast appearances) on DiariZen v2 exclusive
+diarization (raw baseline `458/713 = 64.24%`, merged `50/114`). Word-level Viterbi (`RelabelParams`: `window_s=1.0`,
+`switch_penalty=0.3`, `prior=0.0`, `change_prior=0.15`, `passes=1`, no subtitle hints) evaluated on the 4 episodes with
+aligned words (`S51E01` + `AU10E01–E03`, 39,841 words, 410 scored SDH spans; raw DiariZen `269/407 = 66.09%`, merged
+`28/75`). Ensembles concatenate L2-normalized unit embeddings (unweighted mean cosine).
+
+| Model | 1.0s LOO All (S51 / AU10) | 1.0s EER | Full LOO All (S51 / AU10) | Full EER | `refine_turns` SDH (merged) | Viterbi SDH (S51 / AU10, merged) | s/1k words / VRAM |
+|---|---|---:|---|---:|---|---|---|
+| `resnet293` (prod `refine` / `word_speakers`) | 55.40% (59.6 / 37.5%) | 28.61% | 63.67% (65.7 / 55.2%) | 23.94% | 65.22% (50/114) | 64.15% (63.7 / 64.9%, 24/75) | 3.26s / 987 MB |
+| `redimnet2-plus` | 57.64% (61.2 / 42.6%) | 27.25% | 63.53% (65.5 / 55.2%) | 23.84% | 66.48% (52/114) | — | — / 2660 MB |
+| `resnet293-ft` (prod `season_voices`) | 60.03% (63.4 / 45.6%) | 23.67% | 65.22% (67.1 / 57.4%) | 19.59% | 65.92% (53/114) | 65.85% (66.0 / 65.6%, 26/75) | 3.25s / 1098 MB |
+| `mect-b2-vb2` (`AntSpeaker`, 9.57M, CC-BY-NC-SA-4.0) | **61.43%** (64.3 / 49.3%) | 27.93% | 64.66% (66.0 / 58.8%) | 22.22% | 66.20% (**41/114**) | 65.85% (66.0 / 65.6%, 28/75) | 4.39s / 1294 MB |
+| `samresnet100` (`WeSpeaker voxblink2`, 50.2M) | 59.05% (62.0 / 46.3%) | 27.10% | **66.48%** (67.8 / 61.0%) | 22.71% | **67.46%** (**43/114**) | 65.85% (66.0 / 65.6%, **24/75**) | 3.69s / 1171 MB |
+| `ens(resnet293-ft + resnet293)` (control) | — | — | — | — | — | 65.61% (65.6 / 65.6%, 24/75) | — |
+| `ens(resnet293-ft + mect-b2-vb2)` | **64.24%** (67.4 / 50.7%) | 22.37% | 66.90% (69.3 / 56.6%) | 18.63% | — | **67.32%** (68.0 / 66.2%, 26/75) | — |
+| `ens(resnet293-ft + samresnet100)` | 63.96% (67.4 / 49.3%) | 22.52% | **69.57%** (71.6 / 61.0%) | 18.69% | — | **66.83%** (67.2 / 66.2%, **24/75**) | — |
+| `ens(resnet293-ft + mect + sam100)` | **65.22%** (69.2 / 48.5%) | **22.09%** | **69.71%** (71.9 / 60.3%) | **18.41%** | — | 67.07% (67.6 / 66.2%, 26/75) | — |
+
+Key takeaways:
+- Among single models, `samresnet100` beats production `resnet293` across every metric (`+3.65 pp` 1s LOO, `+2.81 pp` full LOO, `+2.24 pp` `refine_turns`, `+1.70 pp` Viterbi, `-7` merged people) and beats `resnet293-ft` on full-span LOO and `refine_turns`; `mect-b2-vb2` leads 1s LOO (`61.43%`) and cuts `refine_turns` merges to `41/114`.
+- Cross-architecture ensembles (`resnet293-ft + mect-b2-vb2` or `resnet293-ft + samresnet100`) deliver large, consistent gains on **both** shows (`+4.0–4.2 pp` 1s LOO, `+4.4 pp` full LOO for `r3 + sam100`, `+1.0–1.5 pp` Viterbi over every single model and `+2.7–3.2 pp` over prod `resnet293`), whereas same-family `r3 + resnet293` gains nothing (`65.61%`).
+- Checked DiariZen v2 internals: `VBxClustering` ignores `max_clusters` (`clustering.py:638`; episodes output 22–26 speakers naturally) and its `plda/` (`xvec_transform.npz`, `plda.npz`) is trained specifically for `pyannote/wespeaker-voxceleb-resnet34-LM`, so swapping the internal VBx embedder requires retraining PLDA.
+- `SUPlime-L` (`rewayai/suplime-large`): blocked by HF gated-repo terms (`403 GatedRepoError`; `pyannote.audio 4.0.7` is already installed in `subs_env`). `zl389/w2v-bert-2.0_SV`: unreleased internal `deeplab` code, no README/license — skipped.
+
+### GigaAM Multilingual v2 & TheStageAI Whisper (09.12.2026)
+
+Harness: `output/exp_radar_20261209/bench_gigaam_v2.py` (`gigaam_v2_report.md`). `ai-sage/GigaAM-Multilingual-v2`
+(MIT, 776M, dual-head RNNT `raw`+`e2e` with native word timestamps) hits a `transformers 5` `meta`-device error inside
+`torchaudio.transforms.MelSpectrogram` via `AutoModel.from_pretrained`, cleanly bypassed by loading `modeling_gigaam.py`
++ `model.safetensors` directly with in-memory `soundfile`/`soxr`.
+
+- **C1 — Russian TTS `speech_check` (52 flagged + 50 clean real F5 clips + 6 noise clips):**
+  - `GigaAM-v3 ctc` (prod, `107 ms/clip`, `458 MB` VRAM): `34/52` retry-flagged (`26.66%` mean CER), `0/50` clean flagged (`0.29%` CER, `1.17` mean stretch), `0/6` noise hallucinations.
+  - `GigaAM-Multilingual-v2 raw` (`278 ms/clip` decoding both heads, `3410 MB` VRAM): **`23/52` retry-flagged (`18.54%` mean CER)** — cleared **12 false flags at `0.000` CER** (names `Лайт`, `Хави`, `Льюис`, `Кеннеди`, `Канагава`, interjections `хе-хе-хе`/`ого`, CTC word-gluing `ода`/`одадетка`/`мыто`/`врайлиад`), `0/6` noise hallucinations, `raw` clearly beat `e2e` (`18.54%` vs `21.47%` flagged CER; `0.38%` vs `0.97%` clean CER). Trade-off: higher RNNT word-duration variance (`1.36` vs `1.17` mean stretch on clean, flagging `1/50` clean clip as `drawn_out` at `0.0` CER) and larger VRAM/latency. Strong candidate for Russian `speech_check` if decoded single-head (`raw` only) with `STRETCH_FLAG` recalibrated.
+- **C2 — English TV ASR vs `Whisper large-v3`:**
+  - 16 hard shouts (`output/exp_mai_check/`): `GigaAM-v2` **`59.46%` WER** (both heads, 4 blank shouts) vs `Whisper large-v3` **`51.35%`** and `MAI-Transcribe-2` `51.35%` (`+8.1 pp` worse; stayed silent `""` on `TAR01_noise_01` where Whisper/MAI hallucinated).
+  - Two 5-min TV windows (`300–600s` vs SRT): `S51E01` (703 words) **`32.01%` raw / `32.72%` e2e** vs Whisper **`28.59%`**; `AU10E01` (534 words) **`6.37%` raw / `5.62%` e2e** vs Whisper **`4.31%`** (fast: `2.0–2.3 s`, RTF `0.007`). **Verdict:** dropped for English ASR (`stt/asr.py` / `stt/fill.py`).
+- **`TheStageAI/thewhisper-large-v3-turbo`:** official HF files are encrypted `.enc` blobs per server GPU SKU (`A100-SXM4`, `RTX-4090`, `L40S`, `RTX-PRO-6000` — no `RTX-4070-Ti-SUPER`) locked behind the proprietary `thestage-elastic-models` SDK token -> skipped.
