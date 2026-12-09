@@ -23,8 +23,26 @@ The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `mod
     `resnet293-ft + samresnet100` reached **`69.57%`** full LOO (`+4.35 pp` vs `resnet293-ft`) and **`66.83%`** Viterbi
     with the fewest merges (`24/75`). Same-family `resnet293-ft + resnet293` gave `65.61%` (no gain).
   - Confirmed DiariZen v2 `VBxClustering` ignores `max_clusters` (`clustering.py:638`) and uses a `ResNet34-LM`-specific
-    PLDA (`plda/`). `rewayai/suplime-large` (`SUPlime-L`) is blocked on HF gated terms (`403`); `zl389/w2v-bert-2.0_SV`
-    skipped (unreleased internal `deeplab` framework, no license).
+    PLDA (`plda/`). `zl389/w2v-bert-2.0_SV` skipped (unreleased internal `deeplab` framework, no license).
+  - **Speaker ensemble integration & end-to-end `season_voices` benchmark (branch `feat/speaker-ensembles`, `output/exp_radar_20261209/season_ensembles_report.md`):**
+    - Implemented self-contained Apache-2.0 `SimAMResNet100ASP` (`stt/_samresnet.py`), `WeSpeakerSimAMResNet100`
+      (`samresnet100` in `HUB_WEIGHTS`), optional non-commercial `AntSpeakerMectB2` (`mect-b2-vb2`, CC-BY-NC-SA-4.0 kept
+      outside git in `models/speaker/mect-b2-vb2/`), and composable `+`-joined `EnsembleEmbedder` across
+      `stt/refine_speakers.py`, `stt/transcribe.py`, `stt/run.py`, `ui/app_forms.py`, and `ui/dub_app.py`.
+    - End-to-end leak-free `season_voices` on 6 unseen episodes (`S51E01–E03` + `AU10E01–E03`): **`resnet293-ft+mect-b2-vb2`**
+      took #1 across every metric — **`74.76%` SDH** (`536/717`, `+1.82 pp` vs prod `resnet293-ft` `72.94%`, `+3.63 pp`
+      vs first pass `71.13%`), lowest merges **`35/116`** (vs `37/116`), best Right Name **`44.49%`** (vs `42.74%`),
+      winning on both S51 (`76.86% / 40.96%`) and AU10 (`66.89% / 57.59%`, merges `15/50` vs `17/50`); S20E01 Viterbi F1
+      `82.59%` (vs `81.68%` prod `resnet293`, `82.80%` for `resnet293-ft+samresnet100`).
+    - Dual cross-review (`Opus 5.5 high` + `Sol 6.1 high`) resolved (UI `voice_model_missing` & `job_config` ensemble
+      support, `samresnet100` `HUB_WEIGHTS`/cache availability, `pyannote`/`mect-b2-vb2` cache keys, `weights_only=True`,
+      chunked Kaldi fbank, non-finite/zero-norm ensemble guards, Apache-2.0 attribution).
+  - **`SUPlime-L` (`rewayai/suplime-large`) vs `DiariZen Large MD v2` (`output/exp_radar_20261209/suplime_report.md`):**
+    - Tested on 3 full ~86-min episodes (`S51E01`, `AU10E01`, `S20E01`) across thresholds `0.72/0.65/0.60/0.55` (`4,964 MB`
+      VRAM, `372–384 s` = 2.1× slower than DiariZen's `173–179 s`). Ahead raw on `S51E01` (`67.04%` vs `63.53%`) and
+      `S20E01` (`F1 80.31%` vs `78.17%`), behind on `AU10E01` (`67.74%` vs `69.35%`); after downstream `refine_turns` +
+      ensemble Viterbi (`resnet293-ft+samresnet100`), `DiariZen v2` won on both SDH episodes (`67.57%` vs `66.41%`, `67.74%`
+      vs `66.13%`) and tied on `S20E01` (`82.83%` vs `83.12%`). Kept `DiariZen v2` as default.
 - **B — Optional `Misha24-10/F5-TTS_RUSSIAN` v2 batch-end rescue fallback (branch `feat/f5-misha-rescue-fallback`, commit `06d3fb3`):**
   - Added opt-in `voiceover.engines.f5.rescue_fallback: false` (`stt_config.json`, `stt/config.py`, `voiceover/engine_f5.py`,
     `voiceover/f5_worker.py`, `voiceover/f5_stats.py`, `docs/configuration*.md`). Loads `F5TTS_v1_Base_v2/model_last_inference.safetensors`

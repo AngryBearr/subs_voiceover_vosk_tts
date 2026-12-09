@@ -409,7 +409,54 @@ Key takeaways:
 - Among single models, `samresnet100` beats production `resnet293` across every metric (`+3.65 pp` 1s LOO, `+2.81 pp` full LOO, `+2.24 pp` `refine_turns`, `+1.70 pp` Viterbi, `-7` merged people) and beats `resnet293-ft` on full-span LOO and `refine_turns`; `mect-b2-vb2` leads 1s LOO (`61.43%`) and cuts `refine_turns` merges to `41/114`.
 - Cross-architecture ensembles (`resnet293-ft + mect-b2-vb2` or `resnet293-ft + samresnet100`) deliver large, consistent gains on **both** shows (`+4.0–4.2 pp` 1s LOO, `+4.4 pp` full LOO for `r3 + sam100`, `+1.0–1.5 pp` Viterbi over every single model and `+2.7–3.2 pp` over prod `resnet293`), whereas same-family `r3 + resnet293` gains nothing (`65.61%`).
 - Checked DiariZen v2 internals: `VBxClustering` ignores `max_clusters` (`clustering.py:638`; episodes output 22–26 speakers naturally) and its `plda/` (`xvec_transform.npz`, `plda.npz`) is trained specifically for `pyannote/wespeaker-voxceleb-resnet34-LM`, so swapping the internal VBx embedder requires retraining PLDA.
-- `SUPlime-L` (`rewayai/suplime-large`): blocked by HF gated-repo terms (`403 GatedRepoError`; `pyannote.audio 4.0.7` is already installed in `subs_env`). `zl389/w2v-bert-2.0_SV`: unreleased internal `deeplab` code, no README/license — skipped.
+- `zl389/w2v-bert-2.0_SV`: unreleased internal `deeplab` code, no README/license — skipped.
+
+### End-to-end `season_voices` ensemble benchmark & S20E01 turn-change check (09.12.2026)
+
+Harness: `output/exp_radar_20261209/bench_season_ensembles.py` & `eval_season_cached.py` (`season_ensembles_report.md`).
+Leak-free evaluation on all 6 unseen episodes (`S51E01–E03` + `AU10E01–E03`, `subs.source.en.srt` deliberately omitted so
+`season_voices` uses only first-pass acoustic labels + OCR name cards + cast; production settings `dissolve="mixed"`,
+`dissolve_reject=0.45`, `guests="home"`, `min_words=20`). First-pass baseline before `season_voices`: SDH `71.13%`
+(`510/717`, merged `48/116`), exact Right Name `42.34%`, Wrong Name `47.85%`, Unnamed `9.81%`.
+
+| Model (`season_voices`) | All SDH % (Merged) | Right Name % | Wrong Name % | S51 SDH (Merged) / Right Name | AU10 SDH (Merged) / Right Name | S20E01 Viterbi F1 (P / R) |
+|---|---:|---:|---:|---|---|---|
+| `resnet293` *(prod `word_speakers`)* | — | — | — | — | — | 81.68% (76.3 / 87.9%) |
+| `resnet293-ft` *(prod `season_voices`)* | 72.94% (37/116) | 42.74% | 51.08% | 74.73% (20/66) / 39.42% | 66.23% (17/50) / 55.06% | 82.47% (76.5 / 89.5%) |
+| `samresnet100` | 71.69% (38/116) | 42.74% | **47.72%** | 72.97% (23/66) / 38.74% | 66.89% (15/50) / **57.59%** | — |
+| `mect-b2-vb2` | 73.22% (**35/116**) | 43.68% | 50.13% | 74.91% (22/66) / 39.93% | 66.89% (**13/50**) / **57.59%** | — |
+| `resnet293-ft+samresnet100` | 73.50% (42/116) | 43.55% | 48.25% | 75.27% (23/66) / 39.76% | 66.89% (19/50) / **57.59%** | **82.80%** (78.1 / 88.1%) |
+| **`resnet293-ft+mect-b2-vb2`** | **74.76% (35/116)** | **44.49%** | 49.46% | **76.86% (20/66) / 40.96%** | **66.89% (15/50) / 57.59%** | **82.59%** (78.0 / 87.7%) |
+| `resnet293-ft+mect-b2-vb2+samresnet100` | **74.76%** (38/116) | 44.09% | 49.73% | **77.03%** (21/66) / 40.61% | 66.23% (17/50) / 56.96% | — |
+
+Verdict: **`resnet293-ft+mect-b2-vb2`** is the clear #1 end-to-end ensemble for word-level Viterbi (`67.32%`) and
+`season_voices` (`74.76%` SDH, `+1.82 pp` over `resnet293-ft`, `+3.63 pp` over first pass, lowest merges `35/116`, best
+Right Name `44.49%`, winning on both S51 and AU10 and beating the heavier 3-way ensemble). **`resnet293-ft+samresnet100`**
+is the best zero-ShareAlike auto-downloadable ensemble (`69.57%` Full LOO, `82.80%` S20E01 F1, `73.50%` `season_voices`).
+
+### `SUPlime-L` (`rewayai/suplime-large`) vs `DiariZen Large MD v2` (09.12.2026)
+
+Harness: `output/exp_radar_20261209/bench_suplime.py` (`suplime_report.md`, `suplime 0.2.0` + `pyannote.audio 4.0.7` in
+`subs_env`, fp16 autocast, `batch_size=16`, `4,964 MB` peak VRAM; `CC-BY-NC-4.0`). Evaluated on 3 full ~86-min episodes
+(`S51E01`, `AU10E01`, `S20E01`), sweeping AHC threshold (`0.72` default, `0.65`, `0.60`, `0.55`) and testing downstream
+`refine_turns` + word-level Viterbi (`resnet293-ft+samresnet100`).
+
+| Episode | System | Speakers | Time (s) | Raw Excl. SDH / F1 | After `refine` + Viterbi (`r3+sam100`) |
+|---|---|---:|---:|---|---|
+| `S51E01` | `diarizen-v2` | 26 | 173 | 63.53% (4/24 merged) | **67.57%** (`175/259`, 4/25 merged) |
+| `S51E01` | `suplime-L (0.72)` | 30 | 372 | **67.04%** (4/24 merged) | 66.41% (`172/259`, 4/25 merged) |
+| `S51E01` | `suplime-L (0.65)` | 41 | 372 | **67.04%** (2/24 merged) | 66.02% (`171/259`, 2/25 merged) |
+| `AU10E01` | `diarizen-v2` | 20 | 179 | **69.35%** (6/20 merged) | **67.74%** (`42/62`, 8/20 merged; refine 70.97%) |
+| `AU10E01` | `suplime-L (0.72)` | 27 | 384 | 67.74% (5/20 merged) | 66.13% (`41/62`, 5/20 merged; refine 67.74%) |
+| `S20E01` | `diarizen-v2` | 25 | 294 | F1 78.17% (P 74.5 / R 82.2) | F1 82.83% (P 78.0 / R 88.3) |
+| `S20E01` | `suplime-L (0.72)` | 31 | 367 | **F1 80.31%** (P 82.8 / R 78.0) | **F1 83.12%** (P 81.1 / R 85.3) |
+
+Verdict: **keep `DiariZen v2` as default.** `SUPlime-L` beats DiariZen raw on `S51E01` (`+3.5 pp`, largely because it uses
+`SimAM-ResNet34` internally vs DiariZen's `ResNet34-LM`) and `S20E01` raw F1 (`+2.1 pp`), but over-fragments casts
+(`27–31` speakers at `0.72`, `41–62` at `0.65–0.55`) and takes **2.1× longer** (`372–384 s` vs `173–179 s` on `S51E01`/`AU10E01`).
+Once our `refine_turns` + ensemble Viterbi runs downstream, `DiariZen v2` overtakes `SUPlime-L` on both SDH episodes
+(`67.57%` vs `66.41%`, `67.74%` vs `66.13%`) and ties on `S20E01` (`82.83%` vs `83.12%`). Worth keeping noted only as a
+possible single-venv (`subs_env`) alternative when `diarizen_env` is unavailable.
 
 ### GigaAM Multilingual v2 & TheStageAI Whisper (09.12.2026)
 

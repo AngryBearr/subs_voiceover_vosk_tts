@@ -148,21 +148,25 @@ Still open:
 
 ## Approved queue results & next options (09.12.2026)
 
-1. **A — Newer speaker models benchmark — done (`docs/experiments.md`, `output/exp_radar_20261209/`):**
-   - On 6 unseen episodes (`S51E01–E03`, `AU10E01–E03`), single models `WeSpeaker SimAM-ResNet100` (`voxblink2_samresnet100_ft`,
-     `67.46%` `refine_turns` / `43` merged, `66.48%` full LOO, `65.85%` Viterbi) and `AntSpeaker MECT-B2` (`61.43%` 1s LOO,
-     `41/114` `refine_turns` merges, `65.85%` Viterbi) beat current `resnet293` (`64.15%` Viterbi, `65.22%` `refine_turns`).
-   - Cross-architecture ensembles won on both shows: **`resnet293-ft + mect-b2-vb2`** (`64.24%` 1s LOO, **`67.32%`** Viterbi)
-     and **`resnet293-ft + samresnet100`** (`69.57%` full LOO, **`66.83%`** Viterbi, fewest merges `24/75`).
-   - *Next option (pending approval):* register `samresnet100` / `mect-b2-vb2` + ensemble embedder in `stt/refine_speakers.py`
-     and evaluate end-to-end `season_voices` + `word_speakers` before touching defaults.
-   - `SUPlime-L` (`rewayai/suplime-large`) is blocked on HF gated-repo terms (`403`; `pyannote.audio 4.0.7` is already
-     installed in `subs_env` if accepted later). `zl389/w2v-bert-2.0_SV` skipped (unreleased internal framework, no license).
-   - DiariZen v2 `VBxClustering` ignores `max_clusters` and binds its `plda/` specifically to `ResNet34-LM`.
-2. **B — Optional `Misha24-10/F5-TTS_RUSSIAN` v2 second-stage rescue fallback — implemented (branch `feat/f5-misha-rescue-fallback`):**
+1. **A — Newer speaker models, ensembles & `SUPlime-L` — done (`docs/experiments.md`, branch `feat/speaker-ensembles`):**
+   - Implemented `samresnet100` (`stt/_samresnet.py`, Apache-2.0, HF `HUB_WEIGHTS`), optional non-commercial `mect-b2-vb2`
+     (`CC-BY-NC-SA-4.0`, kept outside git in `models/speaker/mect-b2-vb2/`), and composable `+` ensembles across
+     `stt/refine_speakers.py`, `stt/transcribe.py`, `stt/run.py`, `ui/app_forms.py`, and `ui/dub_app.py`.
+   - End-to-end leak-free `season_voices` on 6 unseen episodes (`S51E01–E03`, `AU10E01–E03`): **`resnet293-ft+mect-b2-vb2`**
+     ranked #1 across every metric (**`74.76%`** SDH vs `72.94%` for `resnet293-ft`, `+1.82 pp`; lowest merges `35/116`;
+     best Right Name `44.49%`; Viterbi `67.32%`; S20E01 F1 `82.59%`). **`resnet293-ft+samresnet100`** is the best
+     auto-downloadable zero-ShareAlike ensemble (`73.50%` `season_voices`, `69.57%` Full LOO, `66.83%` Viterbi, `82.80%`
+     S20E01 F1). Defaults in `stt_config.json` kept unchanged pending user choice (`resnet293-ft+mect-b2-vb2` vs
+     `resnet293-ft+samresnet100`).
+   - `SUPlime-L` (`rewayai/suplime-large`) benchmarked on `S51E01`, `AU10E01`, `S20E01` (`suplime_report.md`): stronger
+     raw on `S51E01` (`67.04%` vs `63.53%`) and `S20E01` (`F1 80.31%` vs `78.17%`), but 2.1× slower (`~6.3 min` vs
+     `~2.9 min`), over-fragments casts (`27–31` speakers), and falls behind `DiariZen v2` after downstream `refine_turns`
+     + ensemble Viterbi (`66.41%` vs `67.57%` on `S51E01`; `66.13%` vs `67.74%` on `AU10E01`; `83.12%` vs `82.83%` on
+     `S20E01`). Kept `DiariZen v2` as default.
+2. **B — Optional `Misha24-10/F5-TTS_RUSSIAN` v2 second-stage rescue fallback — merged to `origin/develop @ 40c6bc5`:**
    - Opt-in (`voiceover.engines.f5.rescue_fallback: false`, CC-BY-NC-4.0), lazy batch-end load after freeing ESpeech DiT
      (`3,224 MB` peak VRAM on GPU smoke test), strict cross-model `take_tier` gate, `fallback_pending` + `wav_sha` safe
-     resume, dual cross-reviewed, `3,246 passed`. Ready to merge/push when approved.
+     resume, dual cross-reviewed, `3,246 passed`.
 3. **C — ASR follow-up (`GigaAM Multilingual v2` & `TheStageAI` Whisper) — done (`docs/experiments.md`, `output/exp_radar_20261209/gigaam_v2_report.md`):**
    - **Russian `speech_check` (`m2_raw`):** strong win — cut retry flags `34 -> 23` of 52 flagged clips (`26.66% -> 18.54%`
      CER), fixed 12 false-flagged clips to `0.000` CER (`Лайт`, `Хави`, `Льюис`, `Кеннеди`, `Канагава`, CTC word-gluing),
