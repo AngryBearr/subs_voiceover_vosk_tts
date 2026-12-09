@@ -18,8 +18,14 @@ CONFIG = json.loads((Path(__file__).resolve().parents[1] / "stt_config.json").re
 
 
 def test_main_pipeline_is_the_default() -> None:
+    assert CONFIG["word_speakers"]["model"] == "resnet293-ft+mect-b2-vb2"
+    for preset in ("fast", "previous"):
+        assert run.apply_preset(CONFIG, preset)["word_speakers"]["model"] == "resnet293"
+    for show in ("anime", "movie"):
+        assert run.apply_show(CONFIG, show)["word_speakers"]["model"] == "resnet293"
+    assert run.apply_show(CONFIG, "amazing race")["word_speakers"]["model"] == "resnet293-ft+mect-b2-vb2"
     assert CONFIG["season_voices"]["enabled"] is True
-    assert CONFIG["season_voices"]["model"] == "resnet293-ft"
+    assert CONFIG["season_voices"]["model"] == "resnet293-ft+mect-b2-vb2"
     assert CONFIG["subtitles"]["enabled"] is True
     assert CONFIG["voiceover"]["engine"] == "f5,teratts,vosk"
     assert CONFIG["mix"]["video"]["compress"] is False
@@ -77,10 +83,12 @@ def test_start_passes_the_preset_and_the_form_wins(monkeypatch: pytest.MonkeyPat
 
 
 def test_trained_model_falls_back_when_its_weights_are_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(refine_speakers, "model_available", lambda name: name != "resnet293-ft")
+    monkeypatch.setattr(refine_speakers, "model_available", lambda name: name == "resnet293")
     assert run.season_voices_model(CONFIG) == "resnet293"
-    monkeypatch.setattr(refine_speakers, "model_available", lambda name: True)
+    monkeypatch.setattr(refine_speakers, "model_available", lambda name: name != "mect-b2-vb2")
     assert run.season_voices_model(CONFIG) == "resnet293-ft"
+    monkeypatch.setattr(refine_speakers, "model_available", lambda name: True)
+    assert run.season_voices_model(CONFIG) == "resnet293-ft+mect-b2-vb2"
     assert refine_speakers.model_available("resnet293") is True  # downloaded when needed, never "missing"
 
 

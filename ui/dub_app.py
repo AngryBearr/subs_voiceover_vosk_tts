@@ -288,12 +288,20 @@ def start_job(folder: str, names: list[str], out_root: str, engines: list[str], 
 
 def voice_model_missing() -> bool:
     """Any trained voice model component of the config can be downloaded and is not on this computer yet."""
-    model = str((base_config().get("season_voices") or {}).get("model") or "")
-    try:
-        parts = split_ensemble(model) if model else []
-    except ValueError:
-        return False
-    return any(part in HUB_WEIGHTS and not model_available(part) for part in parts)
+    cfg = base_config()
+    parts: list[str] = []
+    for section in ("season_voices", "word_speakers", "speaker_refine"):
+        block = cfg.get(section) or {}
+        if section != "speaker_refine" and not block.get("enabled", False):
+            continue
+        model = str(block.get("model") or "")
+        if not model or model == "none":
+            continue
+        try:
+            parts.extend(split_ensemble(model))
+        except ValueError:
+            continue
+    return any(part in HUB_WEIGHTS and not model_available(part) for part in dict.fromkeys(parts))
 
 
 def recount_season_voices(folder: str, out_root: str, download_voice_model: bool = False) -> str:

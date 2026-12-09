@@ -100,9 +100,10 @@ def test_survivor_defaults_are_unchanged() -> None:
         assert config.show_of(resolved, Path(media), "movie") == "movie"
     assert config.apply_show(resolved, None) is resolved
     assert config.apply_preset(resolved, "main") == base
+    assert resolved["word_speakers"]["model"] == "resnet293-ft+mect-b2-vb2"
     assert resolved["season_voices"] == {
-        "enabled": True, "model": "resnet293-ft", "min_words": 20, "dissolve": "mixed", "dissolve_reject": 0.45,
-        "guests": "home",
+        "enabled": True, "model": "resnet293-ft+mect-b2-vb2", "min_words": 20, "dissolve": "mixed",
+        "dissolve_reject": 0.45, "guests": "home",
     }
     assert resolved["voice_bank"] == {"enabled": True, "identities": False, "stitch": False}
     assert resolved["voiceover"]["engine"] == "f5,teratts,vosk"
@@ -112,6 +113,20 @@ def test_survivor_defaults_are_unchanged() -> None:
     assert sources["mix.match_dynamics"] == "base"
 
 
+
+def test_word_speakers_model_per_preset_and_show() -> None:
+    base = json.loads((ROOT / "stt_config.json").read_text(encoding="utf-8"))
+    resolved, _ = config.resolve_config_layers([("base", base)])
+    ensemble = "resnet293-ft+mect-b2-vb2"
+    assert resolved["word_speakers"]["model"] == ensemble
+    assert config.apply_show(resolved, "amazing race")["word_speakers"]["model"] == ensemble
+    assert config.apply_show(resolved, "amazing race")["season_voices"]["model"] == ensemble
+    for show in ("anime", "movie"):
+        assert config.apply_show(resolved, show)["word_speakers"]["model"] == "resnet293"
+    for preset in ("fast", "previous"):
+        assert config.apply_preset(resolved, preset)["word_speakers"]["model"] == "resnet293"
+    assert config.apply_preset(resolved, "main")["word_speakers"]["model"] == ensemble
+
 def test_movie_profile_changes_only_its_own_show() -> None:
     from stt.shows import ShowProfile
 
@@ -120,7 +135,9 @@ def test_movie_profile_changes_only_its_own_show() -> None:
     movie, sources = config.resolve_config_layers([("base", base), ("show:movie", base["shows"]["movie"]["settings"])])
     assert movie == config.apply_show(resolved, "movie")
     assert movie["season_voices"]["enabled"] is False and sources["season_voices.enabled"] == "show:movie"
-    assert movie["season_voices"]["model"] == "resnet293-ft"  # the rest of the block stays the base's
+    assert movie["season_voices"]["model"] == "resnet293-ft+mect-b2-vb2"  # the rest of the block stays the base's
+    assert movie["word_speakers"]["model"] == "resnet293" and sources["word_speakers.model"] == "show:movie"
+    assert movie["word_speakers"]["enabled"] is True  # the rest of the block stays the base's
     assert movie["voice_bank"] == {"enabled": False, "identities": False, "stitch": False}
     assert movie["mix"]["block_minutes"] == 15.0 and sources["mix.block_minutes"] == "show:movie"
     assert movie["mix"]["duck_db"] == resolved["mix"]["duck_db"] and sources["mix.duck_db"] == "base"

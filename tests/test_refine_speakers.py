@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -290,8 +291,6 @@ def test_ensemble_rejects_nonfinite_and_zero_component_vectors(
 
 
 def test_ensemble_validation_cache_key_and_fetch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from pathlib import Path
-
     from stt import refine_speakers as rs
     from stt import run
     from ui import app_forms, dub_app
@@ -318,24 +317,35 @@ def test_ensemble_validation_cache_key_and_fetch(monkeypatch: pytest.MonkeyPatch
     ckpt.write_bytes(b"weights-v2-changed")
     assert rs.model_cache_key("pyannote+samresnet100") != key_py
 
-    # Missing component makes ensemble unavailable; season_voices_model falls back ensemble -> plain -> resnet293
-    monkeypatch.setattr(rs, "model_available", lambda n: n not in ("mect-b2-vb2", "resnet293-ft+mect-b2-vb2"))
+    # Missing component degrades ensemble gracefully: keeps available components, or falls back to plain/resnet293
+    monkeypatch.setattr(rs, "model_available", lambda n: n != "mect-b2-vb2")
+    assert rs.resolve_available_model("resnet293-ft+mect-b2-vb2") == "resnet293-ft"
+    assert rs.resolve_available_model("resnet293-ft+mect-b2-vb2+samresnet100") == "resnet293-ft+samresnet100"
     assert run.season_voices_model({"season_voices": {"model": "resnet293-ft+mect-b2-vb2"},
-                                    "word_speakers": {"model": "resnet293"}}) == "resnet293"
+                                    "word_speakers": {"model": "resnet293"}}) == "resnet293-ft"
+    # Invalid model names are preserved untouched so downstream validation rejects typos loudly
+    assert rs.resolve_available_model("resnet293-ft+unknown") == "resnet293-ft+unknown"
     monkeypatch.setattr(rs, "model_available", lambda n: n == "resnet293")
+    assert rs.resolve_available_model("resnet293-ft+mect-b2-vb2") == "resnet293"
     assert run.season_voices_model({"season_voices": {"model": "resnet293-ft+mect-b2-vb2"},
                                     "word_speakers": {"model": "mect-b2-vb2"}}) == "resnet293"
+    assert run._available_speaker_model("resnet293-ft+mect-b2-vb2", "word speakers") == "resnet293"
 
-    # fetch_voice_model & UI voice_model_missing check every HUB_WEIGHTS component inside an ensemble
+    # fetch_voice_model & UI voice_model_missing check every HUB_WEIGHTS component across season_voices + word_speakers
     downloaded: list[str] = []
-    monkeypatch.setattr(rs, "model_available", lambda n: n != "resnet293-ft")
+    monkeypatch.setattr(rs, "model_available", lambda n: n not in ("resnet293-ft", "samresnet100"))
     monkeypatch.setattr(rs, "download_model", lambda n: downloaded.append(n) or Path(f"/tmp/{n}"))
-    run.fetch_voice_model({"season_voices": {"model": "resnet293-ft+samresnet100"}})
-    assert downloaded == ["resnet293-ft"]
+    run.fetch_voice_model({"season_voices": {"model": "resnet293-ft+mect-b2-vb2"},
+                           "word_speakers": {"model": "resnet293-ft+samresnet100"}})
+    assert downloaded == ["resnet293-ft", "samresnet100"]
 
     monkeypatch.setattr(dub_app, "model_available", lambda n: n != "samresnet100")
-    monkeypatch.setattr(dub_app, "base_config", lambda: {"season_voices": {"model": "resnet293-ft+samresnet100"}})
+    monkeypatch.setattr(dub_app, "base_config",
+                        lambda: {"season_voices": {"enabled": True, "model": "resnet293-ft+mect-b2-vb2"},
+                                 "word_speakers": {"enabled": True, "model": "resnet293-ft+samresnet100"}})
     assert dub_app.voice_model_missing() is True
+    monkeypatch.setattr(dub_app, "model_available", lambda n: n != "mect-b2-vb2")
+    assert dub_app.voice_model_missing() is False  # optional local-only mect-b2-vb2 is not in HUB_WEIGHTS
     monkeypatch.setattr(dub_app, "model_available", lambda n: True)
     assert dub_app.voice_model_missing() is False
 
@@ -347,6 +357,171 @@ def test_ensemble_validation_cache_key_and_fetch(monkeypatch: pytest.MonkeyPatch
     assert kept["speaker_refine"]["model"] == "resnet293-ft+samresnet100"
     disabled = app_forms.job_config("Точный (Cohere + Whisper)", "GPT-6 Luna", True, True, True, False, base=base_cfg)
     assert disabled["speaker_refine"]["model"] == "none"
+
+
+
+def test_resolve_available_model_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt import refine_speakers as rs
+
+    # MECT-only machine: the fine-tuned ResNet is missing, the local MECT weights are here
+    monkeypatch.setattr(rs, "model_available", lambda n: n in ("mect-b2-vb2", "resnet293"))
+    assert rs.resolve_available_model("resnet293-ft+mect-b2-vb2") == "mect-b2-vb2"
+    # "none" is never a fallback for a real model
+    monkeypatch.setattr(rs, "model_available", lambda n: n == "resnet293")
+    assert rs.resolve_available_model("resnet293-ft", fallback="none") == "resnet293"
+    assert rs.resolve_available_model("resnet293-ft", fallback="none", allow_none=True) == "resnet293"
+    # "none" itself: invalid without allow_none (returned untouched), accepted with it
+    assert rs.resolve_available_model("none") == "none"
+    assert rs.resolve_available_model("none", allow_none=True) == "none"
+    # typos and whitespace stay untouched for a loud downstream error
+    assert rs.resolve_available_model("resnet293 ") == "resnet293 "
+    assert rs.resolve_available_model("") == ""
+
+
+def test_samresnet100_auto_fetch_cold_and_warm(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt import refine_speakers as rs
+    from stt import run
+
+    cache: set[str] = {"resnet293", "resnet293-ft"}
+    downloaded: list[str] = []
+    monkeypatch.setattr(rs, "model_available", lambda n: n in cache)
+
+    def online(name: str) -> Path:
+        downloaded.append(name)
+        cache.add(name)
+        return Path(f"/tmp/{name}")
+
+    # cold cache, online: the auto-fetched part is downloaded and kept
+    monkeypatch.setattr(rs, "download_model", online)
+    assert run._available_speaker_model("resnet293-ft+samresnet100", "word speakers") == "resnet293-ft+samresnet100"
+    assert downloaded == ["samresnet100"]
+
+    # warm cache, offline: no network call at all
+    def never(name: str) -> Path:
+        raise AssertionError("no download for a cached model")
+
+    monkeypatch.setattr(rs, "download_model", never)
+    assert run._available_speaker_model("samresnet100", "speaker refine") == "samresnet100"
+
+    # cold cache, offline: the part is dropped cleanly or the plain model takes over
+    cache.discard("samresnet100")
+
+    def offline(name: str) -> Path:
+        raise OSError("no network")
+
+    monkeypatch.setattr(rs, "download_model", offline)
+    assert run._available_speaker_model("resnet293-ft+samresnet100", "word speakers") == "resnet293-ft"
+    assert run._available_speaker_model("samresnet100", "speaker refine") == "resnet293"
+    # opt-in resnet293-ft is never fetched implicitly
+    cache.discard("resnet293-ft")
+    monkeypatch.setattr(rs, "download_model", never)
+    assert run._available_speaker_model("resnet293-ft", "season voices") == "resnet293"
+
+
+def test_fetch_and_missing_check_include_speaker_refine(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt import refine_speakers as rs
+    from stt import run
+    from ui import dub_app
+
+    cfg = {"season_voices": {"enabled": False, "model": "resnet293"},
+           "word_speakers": {"enabled": True, "model": "resnet293"},
+           "speaker_refine": {"model": "resnet293-ft+samresnet100"}}
+    downloaded: list[str] = []
+    monkeypatch.setattr(rs, "model_available", lambda n: n == "resnet293")
+    monkeypatch.setattr(rs, "download_model", lambda n: downloaded.append(n) or Path(f"/tmp/{n}"))
+    run.fetch_voice_model(cfg)
+    assert downloaded == ["resnet293-ft", "samresnet100"]
+    downloaded.clear()
+    run.fetch_voice_model({"speaker_refine": {"model": "none"}})
+    assert downloaded == []
+    # disabled season_voices / word_speakers stages are not downloaded (e.g. anime/movie inheriting base model)
+    run.fetch_voice_model({"season_voices": {"enabled": False, "model": "resnet293-ft+mect-b2-vb2"},
+                           "word_speakers": {"enabled": True, "model": "resnet293"},
+                           "speaker_refine": {"model": "resnet293"}})
+    assert downloaded == []
+
+    monkeypatch.setattr(dub_app, "base_config", lambda: cfg)
+    monkeypatch.setattr(dub_app, "model_available", lambda n: n != "samresnet100")
+    assert dub_app.voice_model_missing() is True  # only speaker_refine uses samresnet100
+    monkeypatch.setattr(dub_app, "base_config", lambda: {**cfg, "speaker_refine": {"model": "none"}})
+    assert dub_app.voice_model_missing() is False
+    # a disabled stage does not ask for its weights
+    monkeypatch.setattr(dub_app, "base_config",
+                        lambda: {"season_voices": {"enabled": False, "model": "samresnet100"},
+                                 "word_speakers": {"enabled": False, "model": "samresnet100"},
+                                 "speaker_refine": {"model": "none"}})
+    assert dub_app.voice_model_missing() is False
+
+
+def test_run_all_downloads_speaker_models_of_every_show(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import argparse
+
+    from stt import run
+
+    monkeypatch.setattr(run, "check_paid_steps", lambda cfg: None)
+    monkeypatch.setattr(run, "check_subscription", lambda cfg: None)
+    monkeypatch.setattr("stt.preflight.missing_envs", lambda *a, **k: [])
+    monkeypatch.setattr(run, "run_lanes", lambda *a, **k: None)
+    monkeypatch.setattr(run, "run_season_voices", lambda *a, **k: None)
+    fetched: list[str] = []
+    monkeypatch.setattr(run, "fetch_voice_model", lambda cfg: fetched.append(cfg["word_speakers"]["model"]))
+    files = []
+    for folder in ("alpha", "beta"):
+        (tmp_path / folder).mkdir()
+        files.append(tmp_path / folder / "e1.mkv")
+        files[-1].touch()
+
+    def args(**extra: Any) -> argparse.Namespace:
+        base = dict(download_voice_model=True, season_voices_only=False, engine="vosk", until="mix",
+                    no_season_voices=False, show=None, prepare=False)
+        return argparse.Namespace(**{**base, **extra})
+
+    # (a) word speakers only (season voices off on the command line) still downloads their weights
+    word_only = {"season_voices": {"enabled": True, "model": "resnet293-ft"},
+                 "word_speakers": {"enabled": True, "model": "resnet293-ft+samresnet100"}}
+    run.run_all(args(no_season_voices=True), word_only, files[:1], tmp_path / "work")
+    assert fetched == ["resnet293-ft+samresnet100"]
+
+    # (b) two shows with the same season voices model but different word models: both are fetched
+    fetched.clear()
+    two = {"season_voices": {"enabled": True, "model": "resnet293-ft"},
+           "word_speakers": {"enabled": True, "model": "resnet293"},
+           "shows": {"alpha": {"settings": {"word_speakers": {"model": "resnet293-ft"}}},
+                     "beta": {"settings": {"word_speakers": {"model": "samresnet100"}}}}}
+    run.run_all(args(), two, files, tmp_path / "work")
+    assert sorted(fetched) == ["resnet293-ft", "samresnet100"]
+    assert run.enabled_speaker_models({"speaker_refine": {"model": "none"}}) == ()
+
+
+def test_episode_transcribe_downgrades_unavailable_ensemble(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import argparse
+    import json
+
+    from stt import refine_speakers as rs
+    from stt import run, transcribe
+
+    cfg = json.loads((Path(__file__).resolve().parents[1] / "stt_config.json").read_text(encoding="utf-8"))
+    cfg["paths"] = {}
+    cfg["speaker_refine"] = {"model": "resnet293-ft+mect-b2-vb2", "margin": 0.1, "regroup_turns": False}
+    cfg["word_speakers"] = {**cfg["word_speakers"], "model": "resnet293-ft+mect-b2-vb2"}
+    args = argparse.Namespace(season_glossary=None, engine="vosk", mode="fast", start=None, duration=None,
+                              force=None, until="transcribe", show=None, no_subtitles=True)
+    ep = run.Episode(tmp_path / "ep.mkv", tmp_path / "out", args, cfg)
+    ep.out.mkdir(parents=True, exist_ok=True)
+    captured: list[argparse.Namespace] = []
+    monkeypatch.setattr(ep, "_find_cast", lambda: None)
+    monkeypatch.setattr(ep, "subtitle_source", lambda: None)
+    monkeypatch.setattr(transcribe, "transcribe", lambda parsed: captured.append(parsed))
+
+    monkeypatch.setattr(rs, "model_available", lambda n: n != "mect-b2-vb2")
+    ep.transcribe()
+    assert captured[-1].refine_speakers == "resnet293-ft"
+    assert captured[-1].word_speakers_model == "resnet293-ft"
+
+    monkeypatch.setattr(rs, "model_available", lambda n: n == "resnet293")
+    ep.transcribe()
+    assert captured[-1].refine_speakers == "resnet293"
+    assert captured[-1].word_speakers_model == "resnet293"
 
 
 def test_transcribe_cli_accepts_ensembles_and_rejects_bad_names(

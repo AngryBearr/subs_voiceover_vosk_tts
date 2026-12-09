@@ -464,12 +464,14 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
         argv += ["--gpu-parallel", gpu_budget.normalize_mode((self.config.get("gpu") or {}).get("parallel", "auto"))]
         refine = self.config.get("speaker_refine") or {}
         if refine.get("model", "none") != "none":
-            argv += ["--refine-speakers", refine["model"], "--refine-margin", str(refine.get("margin", 0.1))]
+            refine_model = _available_speaker_model(str(refine["model"]), "speaker refine")
+            argv += ["--refine-speakers", refine_model, "--refine-margin", str(refine.get("margin", 0.1))]
             if refine.get("regroup_turns", False):  # off by default: it hurt an anime (stt.refine_speakers)
                 argv.append("--regroup-turns")
         word_speakers = self.config.get("word_speakers") or {}
         if word_speakers.get("enabled", False):
-            argv += ["--word-speakers", "viterbi", "--word-speakers-model", word_speakers.get("model", "resnet293"),
+            word_model = _available_speaker_model(str(word_speakers.get("model", "resnet293")), "word speakers")
+            argv += ["--word-speakers", "viterbi", "--word-speakers-model", word_model,
                      "--word-switch-penalty", str(word_speakers.get("switch_penalty", 0.3)),
                      "--word-prior", str(word_speakers.get("prior", 0.0)),
                      "--word-change-prior", str(word_speakers.get("change_prior", 0.15)),
@@ -724,37 +726,78 @@ def season_voices_files(files: list[Path], config: dict[str, Any], args: argpars
             if season_voices_enabled(apply_show(config, show_of(config, media, forced)), args)]
 
 
-def season_voices_model(config: dict[str, Any]) -> str:
-    """The word embedding model of the season's voices; the plain one when the trained weights are not on this computer."""
-    from stt.refine_speakers import model_available
+def _available_speaker_model(model: str, label: str, fallback: str = "resnet293") -> str:
+    """Resolve ``model`` to its locally available component(s) or ``fallback``/``resnet293``, logging any downgrade.
 
+    Auto-fetched parts (``AUTO_FETCH_MODELS``) missing from the cache are downloaded first; a failed download only
+    drops that part."""
+    from stt.refine_speakers import (AUTO_FETCH_MODELS, download_model, model_available, resolve_available_model,
+                                     split_ensemble, valid_embedder_name)
+
+    if valid_embedder_name(model, allow_none=False):
+        for part in split_ensemble(model):
+            if part in AUTO_FETCH_MODELS and not model_available(part):
+                log.info("speaker models: downloading the weights of %s ...", part)
+                try:
+                    download_model(part)
+                except Exception as error:  # noqa: BLE001 - the part is dropped below, the run goes on
+                    log.warning("speaker models: could not download %s: %s", part, error)
+    resolved = resolve_available_model(model, fallback=fallback)
+    if resolved != model:
+        log.warning("%s: the weights of %s are not here, using %s (slightly less accurate; docs/stt_local.md)",
+                    label, model, resolved)
+    return resolved
+
+
+def season_voices_model(config: dict[str, Any]) -> str:
+    """The word embedding model of the season's voices; drops unavailable components or falls back to resnet293."""
     plain = str((config.get("word_speakers") or {}).get("model", "resnet293"))
     model = str((config.get("season_voices") or {}).get("model") or plain)
-    if model_available(model):
-        return model
-    fallback = plain if model_available(plain) else "resnet293"
-    log.warning("season voices: the weights of %s are not here, using %s (slightly less accurate; docs/stt_local.md)",
-                model, fallback)
-    return fallback
+    return _available_speaker_model(model, "season voices", fallback=plain)
+
+
+def enabled_speaker_models(config: dict[str, Any], args: argparse.Namespace | None = None) -> tuple[str, ...]:
+    """The configured speaker model names (no ``"none"``, deduplicated) of the stages this run actually uses."""
+    only_sv = bool(getattr(args, "season_voices_only", False))
+    models: list[str] = []
+    season = config.get("season_voices") or {}
+    if (args is None and season.get("enabled", False)) or (
+            args is not None and (only_sv or season_voices_enabled(config, args))):
+        plain = str((config.get("word_speakers") or {}).get("model", "resnet293"))
+        models.append(str(season.get("model") or plain))
+    word = config.get("word_speakers") or {}
+    if word.get("enabled", False) and not only_sv:
+        models.append(str(word.get("model", "resnet293")))
+    refine = str((config.get("speaker_refine") or {}).get("model", "none"))
+    if refine != "none" and not only_sv:
+        models.append(refine)
+    return tuple(dict.fromkeys(m for m in models if m and m != "none"))
 
 
 def fetch_voice_model(config: dict[str, Any]) -> None:
-    """Download the trained weights of the season's voices once. A failed download only means the plain model is used."""
+    """Download the trained weights of the speaker models once. A failed download only means the plain model is used."""
     from stt.refine_speakers import HUB_WEIGHTS, download_model, model_available, split_ensemble
 
-    model = str((config.get("season_voices") or {}).get("model") or "")
-    try:
-        parts = split_ensemble(model) if model else []
-    except ValueError:
-        return
-    for part in parts:
+    parts: list[str] = []
+    for section in ("season_voices", "word_speakers", "speaker_refine"):
+        block = config.get(section) or {}
+        if section != "speaker_refine" and block.get("enabled") is False:
+            continue
+        model = str(block.get("model") or "")
+        if not model or model == "none":
+            continue
+        try:
+            parts.extend(split_ensemble(model))
+        except ValueError:
+            continue
+    for part in dict.fromkeys(parts):
         if part not in HUB_WEIGHTS or model_available(part):
             continue
-        log.info("season voices: downloading the weights of %s ...", part)
+        log.info("speaker models: downloading the weights of %s ...", part)
         try:
-            log.info("season voices: weights saved: %s", download_model(part))
+            log.info("speaker models: weights saved: %s", download_model(part))
         except Exception as error:  # noqa: BLE001 - the run goes on with the plain model
-            log.warning("season voices: could not download %s: %s", part, error)
+            log.warning("speaker models: could not download %s: %s", part, error)
 
 
 def run_season_voices(files: list[Path], out_root: Path, args: argparse.Namespace, config: dict[str, Any],
@@ -1091,11 +1134,19 @@ def run_all(args: argparse.Namespace, config: dict[str, Any], files: list[Path],
     """The run after the arguments are read: voice model, LLM checks, environments, season voices, the lanes."""
     args.user_force = getattr(args, "force", None)  # kept: the season voices clear args.force after their pass
     sv_files = files if args.season_voices_only else season_voices_files(files, config, args)
-    if args.download_voice_model and sv_files:
+    if args.download_voice_model and files:
         forced = getattr(args, "show", None)
-        shows = dict.fromkeys(show_of(config, media, forced) for media in sv_files)
-        resolved = [apply_show(config, show) for show in shows]
-        configs = {str((c.get("season_voices") or {}).get("model") or ""): c for c in resolved}  # one download per model
+        shows = dict.fromkeys(show_of(config, media, forced) for media in files)
+        configs: dict[tuple[str, ...], dict[str, Any]] = {}  # one download per set of models in use
+        for show_cfg in (apply_show(config, show) for show in shows):
+            models = enabled_speaker_models(show_cfg, args)
+            if models:
+                effective = (
+                    {**show_cfg, "season_voices": {**(show_cfg.get("season_voices") or {}), "enabled": False}}
+                    if not getattr(args, "season_voices_only", False) and not season_voices_enabled(show_cfg, args)
+                    else show_cfg
+                )
+                configs.setdefault(models, effective)
         for model_config in configs.values():
             fetch_voice_model(model_config)
     if not args.season_voices_only:

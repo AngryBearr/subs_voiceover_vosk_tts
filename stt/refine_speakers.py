@@ -48,6 +48,8 @@ HUB_WEIGHTS: dict[str, tuple[str, str]] = {
     "resnet293-ft": ("AngryBear9019/wespeaker-resnet293-survivor-ft", "cc49938a801fa6a3b2a9a2ce78f0ca3e537567fe"),
     "samresnet100": ("bzikst/voxblink2_samresnet100_ft", "c6d82a1706f3b6ca214a41dcbdf8d35012e741b6"),
 }
+# Models of ``HUB_WEIGHTS`` whose loader fetches the weights from HF on first use (``resnet293-ft`` is opt-in instead).
+AUTO_FETCH_MODELS: frozenset[str] = frozenset({"samresnet100"})
 
 # ReDimNet2 (PalabraAI, MIT, torch.hub, pinned commit; weights of the v1.0.0 release): B6 0.29 / 0.52 / 0.99% EER on
 # VoxCeleb1-O/E/H with 12M parameters (WeSpeaker ResNet293: ~0.45 / 0.66 / 1.18%, 28M)
@@ -116,7 +118,9 @@ Embed = Callable[[np.ndarray], np.ndarray]
 
 
 def runtime_checkpoint() -> Path | None:
-    """Optional process-local fine-tuned backbone; never changes the production model."""
+    """Optional process-local fine-tuned backbone; never changes the production model.
+
+    Applies wherever ``resnet293-ft`` is configured (``speaker_refine``, ``word_speakers``, ``season_voices``)."""
     value = os.environ.get("STT_SPEAKER_CHECKPOINT")
     if not value:
         return None
@@ -174,6 +178,23 @@ def model_available(name: str) -> bool:
         return base and (name == "redimnet2-plus" or (root / redimnet2_tuned_weights(name)).exists())
     repo = WESPEAKER.get(name, ("", ""))[0]
     return not repo.startswith("local:") or (Path(__file__).resolve().parents[1] / repo.removeprefix("local:")).exists()
+
+
+def resolve_available_model(name: str, fallback: str = "resnet293", *, allow_none: bool = False) -> str:
+    """Return ``name`` when ready locally, else drop unavailable ensemble parts or fall back to ``fallback``/``resnet293``.
+
+    Invalid names are returned untouched so the CLI/loader rejects them loudly; ``"none"`` is never a fallback."""
+    if not name or not valid_embedder_name(name, allow_none=allow_none):
+        return name
+    if name == "none":  # only reachable with allow_none=True
+        return name
+    for candidate in (name, fallback, "resnet293"):
+        if not candidate or candidate == "none" or not valid_embedder_name(candidate, allow_none=False):
+            continue
+        present = [part for part in split_ensemble(candidate) if model_available(part)]
+        if present:
+            return "+".join(present)
+    return "resnet293"
 
 
 def download_model(name: str) -> Path:
