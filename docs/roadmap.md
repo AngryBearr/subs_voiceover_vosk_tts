@@ -98,6 +98,13 @@ Full measurements, failure modes, and blind-listening breakdown are recorded in 
 - **Reopen condition:** revisit M8 only when an open-weights **native Russian** emotional TTS (with stress & duration
   control) or a **Russian-capable** in-place audio editor becomes available locally on <=16 GB VRAM. Waves 1–4 remain
   designed (`m8_emotions_roadmap` / `docs/experiments.md`) and deferred until then.
+- **Approved next research sequence (09.12.2026): `Wave 0F -> Wave 0G -> conditional 0H`**, full handoff plan in
+  `docs/m8_emotions_wave0fg_plan.md`. Two targeted probes on the gaps 0D left: **0F** whisper (`Fish_direct_RU` 92%
+  vs `M7_calm` 83%): Russian whisper donor -> ESpeech, WORLD-vocoder whisper over `M7_calm`, `atempo`-fitted Fish
+  whisper; **0G** "emotional reference factory": studio Russian emotional donor clips converted once per hero x
+  emotion into the hero's timbre with Seed-VC v1/v2 (target = hero's calm Russian ref), then used as the ESpeech
+  reference (fixes 0A's `continuity_delta -0.167`); **0H** EmoSteer-style activation steering in the ESpeech DiT only
+  if 0G gives emotion but loses the voice, and only with the user's OK. Research-only, no production code changes.
 
 ## Remaining generic voices (mostly closed by M7)
 
