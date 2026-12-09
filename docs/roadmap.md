@@ -148,16 +148,22 @@ Still open:
 
 ## Approved queue results & next options (09.12.2026)
 
-1. **A — Newer speaker models, ensembles & `SUPlime-L` — done (`docs/experiments.md`, branch `feat/speaker-ensembles`):**
+1. **A — Newer speaker models, ensembles & `SUPlime-L` — done (branch `feat/speaker-ensembles`, ready to push to `develop`; `docs/experiments.md`):**
    - Implemented `samresnet100` (`stt/_samresnet.py`, Apache-2.0, HF `HUB_WEIGHTS`), optional non-commercial `mect-b2-vb2`
-     (`CC-BY-NC-SA-4.0`, kept outside git in `models/speaker/mect-b2-vb2/`), and composable `+` ensembles across
+     (`CC-BY-NC-SA-4.0`, kept outside git in `models/speaker/mect-b2-vb2/`), composable `+` ensembles, and graceful
+     component fallback (`resolve_available_model`: `resnet293-ft+mect-b2-vb2` → `resnet293-ft` or `mect-b2-vb2` →
+     `resnet293`; `samresnet100` is fetched from HF on first use, a failed fetch drops it) across
      `stt/refine_speakers.py`, `stt/transcribe.py`, `stt/run.py`, `ui/app_forms.py`, and `ui/dub_app.py`.
    - End-to-end leak-free `season_voices` on 6 unseen episodes (`S51E01–E03`, `AU10E01–E03`): **`resnet293-ft+mect-b2-vb2`**
      ranked #1 across every metric (**`74.76%`** SDH vs `72.94%` for `resnet293-ft`, `+1.82 pp`; lowest merges `35/116`;
      best Right Name `44.49%`; Viterbi `67.32%`; S20E01 F1 `82.59%`). **`resnet293-ft+samresnet100`** is the best
      auto-downloadable zero-ShareAlike ensemble (`73.50%` `season_voices`, `69.57%` Full LOO, `66.83%` Viterbi, `82.80%`
-     S20E01 F1). Defaults in `stt_config.json` kept unchanged pending user choice (`resnet293-ft+mect-b2-vb2` vs
-     `resnet293-ft+samresnet100`).
+     S20E01 F1). Switched both `word_speakers.model` and `season_voices.model` defaults in `stt_config.json` to
+     `resnet293-ft+mect-b2-vb2` (sharing one `words.emb.*.npz` cache and degrading cleanly when optional weights are absent);
+     presets `fast`/`previous` and shows `anime`/`movie` keep `word_speakers.model: "resnet293"`. A season already in
+     progress recounts its `season_voices` once on the new model (pin `"season_voices": {"model": "resnet293-ft"}` in
+     the season settings to avoid it); weights installed later do not redo prepared first passes without
+     `--force transcribe`; translated episodes stay protected.
    - `SUPlime-L` (`rewayai/suplime-large`) benchmarked on `S51E01`, `AU10E01`, `S20E01` (`suplime_report.md`): stronger
      raw on `S51E01` (`67.04%` vs `63.53%`) and `S20E01` (`F1 80.31%` vs `78.17%`), but 2.1× slower (`~6.3 min` vs
      `~2.9 min`), over-fragments casts (`27–31` speakers), and falls behind `DiariZen v2` after downstream `refine_turns`
@@ -167,11 +173,12 @@ Still open:
    - Opt-in (`voiceover.engines.f5.rescue_fallback: false`, CC-BY-NC-4.0), lazy batch-end load after freeing ESpeech DiT
      (`3,224 MB` peak VRAM on GPU smoke test), strict cross-model `take_tier` gate, `fallback_pending` + `wav_sha` safe
      resume, dual cross-reviewed, `3,246 passed`.
-3. **C — ASR follow-up (`GigaAM Multilingual v2` & `TheStageAI` Whisper) — done (`docs/experiments.md`, `output/exp_radar_20261209/gigaam_v2_report.md`):**
-   - **Russian `speech_check` (`m2_raw`):** strong win — cut retry flags `34 -> 23` of 52 flagged clips (`26.66% -> 18.54%`
-     CER), fixed 12 false-flagged clips to `0.000` CER (`Лайт`, `Хави`, `Льюис`, `Кеннеди`, `Канагава`, CTC word-gluing),
-     `0/6` noise hallucinations. *Next option (pending approval):* integrate optional `speech_check` backend (single-head
-     `raw` only, direct `safetensors` loader bypassing `transformers 5` `meta` init, recalibrated `STRETCH_FLAG`).
+3. **C — ASR follow-up (`GigaAM Multilingual v2` & `TheStageAI` Whisper) — closed (`docs/experiments.md`, `output/exp_radar_20261209/gigaam_v2_report.md`):**
+   - **Russian `speech_check` (`m2_raw`):** cut retry flags `34 -> 23` of 52 worst historical flagged clips (12 false-flagged
+     clips fixed, ~2–3 lines/episode), `0/6` noise hallucinations, **but** uses `7.4×` more VRAM (`3,410 MB` vs `458 MB`
+     alongside ESpeech inside `f5_env`), runs `~1.8–2.6×` slower across 1,500–2,000 per-take checks/episode, has noisier
+     RNNT word stretch (`1/50` clean clip falsely flagged `drawn_out`), and needs a custom loader bypassing `transformers 5`
+     `meta` init. Kept `GigaAM-v3 ctc` as default; no integration planned.
    - **English ASR (`stt/asr.py` / `stt/fill.py`):** dropped — worse than `Whisper large-v3` on 16 hard shouts (`59.46%` vs
      `51.35%` WER) and 5-min TV windows (`S51E01` `32.01%` vs `28.59%`, `AU10E01` `6.37%` vs `4.31%`).
    - `TheStageAI/thewhisper-large-v3-turbo`: skipped (encrypted per-GPU-SKU `.enc` blobs behind proprietary SDK, no `4070 Ti SUPER`).

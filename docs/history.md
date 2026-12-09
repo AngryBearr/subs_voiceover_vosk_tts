@@ -37,6 +37,16 @@ The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `mod
     - Dual cross-review (`Opus 5.5 high` + `Sol 6.1 high`) resolved (UI `voice_model_missing` & `job_config` ensemble
       support, `samresnet100` `HUB_WEIGHTS`/cache availability, `pyannote`/`mect-b2-vb2` cache keys, `weights_only=True`,
       chunked Kaldi fbank, non-finite/zero-norm ensemble guards, Apache-2.0 attribution).
+    - **Default switch & graceful fallback:** switched `word_speakers.model` and `season_voices.model` in `stt_config.json`
+      to `resnet293-ft+mect-b2-vb2` (sharing one `words.emb.*.npz` cache across both stages), added `resolve_available_model`
+      in `stt/refine_speakers.py` (clean downgrade `resnet293-ft+mect-b2-vb2` → `resnet293-ft` → `resnet293` on machines
+      without optional local weights, or `mect-b2-vb2` alone when only it is present; `samresnet100` is auto-fetched once,
+      a failed fetch drops it), and wired it across `speaker_refine`, `word_speakers`, `season_voices`, `fetch_voice_model`
+      (`--download-voice-model` now covers every enabled stage of every show in the run), and `ui/dub_app.py`.
+      Presets `fast`/`previous` and shows `anime`/`movie` keep `word_speakers.model: "resnet293"`. A season in progress
+      recounts its `season_voices` once on the new model (pin `"season_voices": {"model": "resnet293-ft"}` in the season
+      settings to keep the old one); installing weights later does not redo prepared first passes without
+      `--force transcribe`; translated episodes stay protected.
   - **`SUPlime-L` (`rewayai/suplime-large`) vs `DiariZen Large MD v2` (`output/exp_radar_20261209/suplime_report.md`):**
     - Tested on 3 full ~86-min episodes (`S51E01`, `AU10E01`, `S20E01`) across thresholds `0.72/0.65/0.60/0.55` (`4,964 MB`
       VRAM, `372–384 s` = 2.1× slower than DiariZen's `173–179 s`). Ahead raw on `S51E01` (`67.04%` vs `63.53%`) and
