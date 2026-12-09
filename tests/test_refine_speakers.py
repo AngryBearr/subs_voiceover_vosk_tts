@@ -202,3 +202,203 @@ def test_relabel_like_gives_an_orphan_speaker_a_fresh_label() -> None:
                  {"start": 12.0, "end": 13.0, "speaker": "SPEAKER_07"}]  # free in the new space: kept
     out = [t["speaker"] for t in _relabel_like(exclusive, old, new)]
     assert out == ["SPEAKER_01", "SPEAKER_02", "SPEAKER_02", "SPEAKER_07"]
+
+
+def test_samresnet100_backbone_forward_shape() -> None:
+    import torch
+
+    from stt._samresnet import SimAMResNet100ASP
+
+    net = SimAMResNet100ASP(embed_dim=256).eval()
+    with torch.inference_mode():
+        y = net(torch.zeros(2, 100, 80))
+    assert tuple(y.shape) == (2, 256)
+
+
+def test_new_backends_and_ensemble_embedder_math(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stt import refine_speakers as rs
+
+    class FakeA:
+        def __call__(self, audio: np.ndarray) -> np.ndarray:
+            return np.array([3.0, 4.0], dtype=np.float32) * (1.0 + float(audio[0]))
+
+        def batch(self, wavs: np.ndarray, size: int = 64) -> np.ndarray:
+            return np.stack([self(w) for w in wavs])
+
+    class FakeB:  # deliberately lacks .batch() to verify fallback path
+        def __call__(self, audio: np.ndarray) -> np.ndarray:
+            return np.array([float(audio[0]), 1.0], dtype=np.float32)
+
+    monkeypatch.setattr(rs, "WeSpeakerSimAMResNet100", lambda device: ("sam", device))
+    monkeypatch.setattr(rs, "AntSpeakerMectB2", lambda device: ("mect", device))
+    assert rs.make_embedder("samresnet100", "cpu") == ("sam", "cpu")
+    assert rs.make_embedder("mect-b2-vb2", "cpu") == ("mect", "cpu")
+
+    monkeypatch.setattr(rs, "WespeakerTorch", lambda name, device: FakeA())
+    monkeypatch.setattr(rs, "WeSpeakerSimAMResNet100", lambda device: FakeB())
+    ens = rs.make_embedder("resnet293-ft+samresnet100", "cpu")
+    assert isinstance(ens, rs.EnsembleEmbedder) and ens.parts == ["resnet293-ft", "samresnet100"]
+
+    w1, w2 = np.array([0.0, 0.0], dtype=np.float32), np.array([1.0, 0.0], dtype=np.float32)
+    u1, u2 = ens(w1), ens(w2)
+    assert np.linalg.norm(u1) == pytest.approx(1.0, abs=1e-5)
+    assert np.linalg.norm(u2) == pytest.approx(1.0, abs=1e-5)
+    # Exact unweighted mean cosine of the two component spaces
+    a1, a2 = FakeA()(w1), FakeA()(w2)
+    b1, b2 = FakeB()(w1), FakeB()(w2)
+    cos_a = float((a1 / np.linalg.norm(a1)) @ (a2 / np.linalg.norm(a2)))
+    cos_b = float((b1 / np.linalg.norm(b1)) @ (b2 / np.linalg.norm(b2)))
+    assert float(u1 @ u2) == pytest.approx(0.5 * (cos_a + cos_b), abs=1e-5)
+
+    batched = ens.batch(np.stack([w1, w2]))
+    assert batched.shape == (2, 4)
+    assert np.allclose(batched[0], u1, atol=1e-5) and np.allclose(batched[1], u2, atol=1e-5)
+    assert ens.batch(np.zeros((0, 2), dtype=np.float32)).shape == (0, 0)
+
+
+@pytest.mark.parametrize("bad_vec", [
+    np.array([np.nan, 1.0], dtype=np.float32),
+    np.array([np.inf, 0.0], dtype=np.float32),
+    np.array([0.0, 0.0], dtype=np.float32),
+])
+def test_ensemble_rejects_nonfinite_and_zero_component_vectors(
+    monkeypatch: pytest.MonkeyPatch, bad_vec: np.ndarray,
+) -> None:
+    from stt import refine_speakers as rs
+
+    class Good:
+        def __call__(self, audio: np.ndarray) -> np.ndarray:
+            return np.array([1.0, 0.0], dtype=np.float32)
+
+        def batch(self, wavs: np.ndarray, size: int = 64) -> np.ndarray:
+            return np.tile(np.array([1.0, 0.0], dtype=np.float32), (len(wavs), 1))
+
+    class Bad:
+        def __call__(self, audio: np.ndarray) -> np.ndarray:
+            return bad_vec
+
+        def batch(self, wavs: np.ndarray, size: int = 64) -> np.ndarray:
+            return np.tile(bad_vec, (len(wavs), 1))
+
+    monkeypatch.setattr(rs, "WespeakerTorch", lambda name, device: Good())
+    monkeypatch.setattr(rs, "WeSpeakerSimAMResNet100", lambda device: Bad())
+    ens = rs.make_embedder("resnet293-ft+samresnet100", "cpu")
+    with pytest.raises(ValueError, match="samresnet100"):
+        ens(np.zeros(1600, dtype=np.float32))
+    with pytest.raises(ValueError, match="samresnet100"):
+        ens.batch(np.zeros((2, 1600), dtype=np.float32))  # type: ignore[attr-defined]
+
+
+def test_ensemble_validation_cache_key_and_fetch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from pathlib import Path
+
+    from stt import refine_speakers as rs
+    from stt import run
+    from ui import app_forms, dub_app
+
+    assert rs.valid_embedder_name("resnet293-ft+samresnet100")
+    assert rs.valid_embedder_name("resnet293-ft+mect-b2-vb2+samresnet100")
+    assert rs.valid_embedder_name("none", allow_none=True)
+    assert not rs.valid_embedder_name("none", allow_none=False)
+    for bad in ("", "unknown", "resnet293+", "+samresnet100", "resnet293++samresnet100",
+                "resnet293+resnet293", "resnet293 + samresnet100", "resnet293+unknown"):
+        assert not rs.valid_embedder_name(bad)
+        with pytest.raises(ValueError):
+            rs.make_embedder(bad, "cpu")
+    with pytest.raises(ValueError):
+        rs.model_cache_key("resnet293++samresnet100")
+
+    ckpt = tmp_path / "alt.pt"
+    ckpt.write_bytes(b"weights-v1")
+    monkeypatch.setenv("STT_SPEAKER_CHECKPOINT", str(ckpt))
+    key_r3 = rs.model_cache_key("resnet293-ft+samresnet100")
+    key_py = rs.model_cache_key("pyannote+samresnet100")
+    assert key_r3.startswith("resnet293-ft.") and key_r3.endswith("+samresnet100")
+    assert key_py.startswith("pyannote.") and key_py.endswith("+samresnet100")
+    ckpt.write_bytes(b"weights-v2-changed")
+    assert rs.model_cache_key("pyannote+samresnet100") != key_py
+
+    # Missing component makes ensemble unavailable; season_voices_model falls back ensemble -> plain -> resnet293
+    monkeypatch.setattr(rs, "model_available", lambda n: n not in ("mect-b2-vb2", "resnet293-ft+mect-b2-vb2"))
+    assert run.season_voices_model({"season_voices": {"model": "resnet293-ft+mect-b2-vb2"},
+                                    "word_speakers": {"model": "resnet293"}}) == "resnet293"
+    monkeypatch.setattr(rs, "model_available", lambda n: n == "resnet293")
+    assert run.season_voices_model({"season_voices": {"model": "resnet293-ft+mect-b2-vb2"},
+                                    "word_speakers": {"model": "mect-b2-vb2"}}) == "resnet293"
+
+    # fetch_voice_model & UI voice_model_missing check every HUB_WEIGHTS component inside an ensemble
+    downloaded: list[str] = []
+    monkeypatch.setattr(rs, "model_available", lambda n: n != "resnet293-ft")
+    monkeypatch.setattr(rs, "download_model", lambda n: downloaded.append(n) or Path(f"/tmp/{n}"))
+    run.fetch_voice_model({"season_voices": {"model": "resnet293-ft+samresnet100"}})
+    assert downloaded == ["resnet293-ft"]
+
+    monkeypatch.setattr(dub_app, "model_available", lambda n: n != "samresnet100")
+    monkeypatch.setattr(dub_app, "base_config", lambda: {"season_voices": {"model": "resnet293-ft+samresnet100"}})
+    assert dub_app.voice_model_missing() is True
+    monkeypatch.setattr(dub_app, "model_available", lambda n: True)
+    assert dub_app.voice_model_missing() is False
+
+    # UI job_config preserves a configured speaker_refine ensemble when refine stays enabled
+    base_cfg = {"mode": "accurate", "llm": {"model": "openai/gpt-6-luna"},
+                "speaker_refine": {"model": "resnet293-ft+samresnet100", "margin": 0.1},
+                "voiceover": {"engines": {"f5": {"nfe": 32}}}}
+    kept = app_forms.job_config("Точный (Cohere + Whisper)", "GPT-6 Luna", True, True, True, True, base=base_cfg)
+    assert kept["speaker_refine"]["model"] == "resnet293-ft+samresnet100"
+    disabled = app_forms.job_config("Точный (Cohere + Whisper)", "GPT-6 Luna", True, True, True, False, base=base_cfg)
+    assert disabled["speaker_refine"]["model"] == "none"
+
+
+def test_transcribe_cli_accepts_ensembles_and_rejects_bad_names(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from stt import transcribe
+
+    with pytest.raises(SystemExit) as bad:
+        transcribe.main(["dummy.wav", "--out", "/tmp/out", "--refine-speakers", "resnet293+unknown"])
+    assert bad.value.code == 2
+    assert "invalid speaker model" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as bad_word:
+        transcribe.main(["dummy.wav", "--out", "/tmp/out", "--word-speakers-model", "none"])
+    assert bad_word.value.code == 2
+    assert "invalid speaker model" in capsys.readouterr().err
+
+    # Positive check: valid ensembles pass argparse validation
+    captured: dict[str, Any] = {}
+
+    def stop_before_io(args: Any) -> None:
+        captured["refine"] = args.refine_speakers
+        captured["word"] = args.word_speakers_model
+
+    monkeypatch.setattr(transcribe, "transcribe", stop_before_io)
+    transcribe.main([
+        "dummy.wav", "--out", "/tmp/out", "--refine-speakers", "resnet293-ft+samresnet100",
+        "--word-speakers-model", "resnet293-ft+mect-b2-vb2",
+    ])
+    assert captured == {"refine": "resnet293-ft+samresnet100", "word": "resnet293-ft+mect-b2-vb2"}
+
+
+def test_real_samresnet100_and_mect_cpu_smoke() -> None:
+    """Golden CPU smoke test when real weights are cached locally (skipped on fresh machines without cache)."""
+    from stt import refine_speakers as rs
+
+    rng = np.random.default_rng(7)
+    wav = (0.1 * rng.standard_normal(rs.RATE)).astype(np.float32)
+    short = (0.1 * rng.standard_normal(100)).astype(np.float32)
+
+    if rs.model_available("samresnet100"):
+        emb = rs.make_embedder("samresnet100", "cpu")
+        v1 = emb(wav)
+        v_short = emb(short)
+        b = emb.batch(np.stack([wav, wav]))  # type: ignore[attr-defined]
+        assert v1.shape == (256,) and np.isfinite(v1).all() and np.linalg.norm(v1) == pytest.approx(1.0, abs=1e-4)
+        assert v_short.shape == (256,) and np.isfinite(v_short).all()
+        assert b.shape == (2, 256) and np.allclose(b[0], v1, atol=1e-4)
+
+    if rs.model_available("mect-b2-vb2"):
+        emb = rs.make_embedder("mect-b2-vb2", "cpu")
+        v1 = emb(wav)
+        b = emb.batch(np.stack([wav, wav]))  # type: ignore[attr-defined]
+        assert v1.shape == (192,) and np.isfinite(v1).all() and np.linalg.norm(v1) == pytest.approx(1.0, abs=1e-4)
+        assert b.shape == (2, 192) and np.allclose(b[0], v1, atol=1e-4)

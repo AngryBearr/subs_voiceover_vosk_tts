@@ -59,7 +59,7 @@ from typing import Any
 import gradio as gr  # type: ignore
 
 from stt import progress as stt_progress
-from stt.refine_speakers import HUB_WEIGHTS, model_available
+from stt.refine_speakers import HUB_WEIGHTS, model_available, split_ensemble
 from stt.run import SUBSCRIPTION_DOWN, apply_preset, finished_folder
 from utils.llm_route import PAID_MARK, STOP_MARK, stop_message_in, stop_message_ru
 from ui import app_forms, folder_pick, job_view, season_bar, season_settings, seasons, settings, voice_preview, voices, who
@@ -287,9 +287,13 @@ def start_job(folder: str, names: list[str], out_root: str, engines: list[str], 
 
 
 def voice_model_missing() -> bool:
-    """The trained voice model of the config can be downloaded and is not on this computer yet."""
+    """Any trained voice model component of the config can be downloaded and is not on this computer yet."""
     model = str((base_config().get("season_voices") or {}).get("model") or "")
-    return model in HUB_WEIGHTS and not model_available(model)
+    try:
+        parts = split_ensemble(model) if model else []
+    except ValueError:
+        return False
+    return any(part in HUB_WEIGHTS and not model_available(part) for part in parts)
 
 
 def recount_season_voices(folder: str, out_root: str, download_voice_model: bool = False) -> str:

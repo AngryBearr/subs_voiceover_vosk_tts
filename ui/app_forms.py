@@ -27,7 +27,12 @@ def job_config(mode: str, model: str, subtitles: bool, duck_voices: bool, stress
         config["llm"].update(opencode=[], router="openrouter")
     config.setdefault("mix", {}).update(subtitles=subtitles, duck="voices" if duck_voices else "all")
     config.setdefault("voiceover", {})["stress_check"] = stress
-    config["speaker_refine"] = {**(config.get("speaker_refine") or {}), "model": "resnet293" if refine else "none"}
+    refine_cfg = config.get("speaker_refine") or {}
+    configured_refine = str(refine_cfg.get("model") or "resnet293")
+    config["speaker_refine"] = {
+        **refine_cfg,
+        "model": (configured_refine if configured_refine != "none" else "resnet293") if refine else "none",
+    }
     f5 = config["voiceover"].setdefault("engines", {}).setdefault("f5", {"voices": {"female": "auto", "male": "auto"}})
     nfe = int(f5.get("nfe", 32))
     f5["nfe"] = 7 if f5_fast else (32 if nfe == 7 else nfe)  # 7 steps: ~2x faster, by ear almost the same

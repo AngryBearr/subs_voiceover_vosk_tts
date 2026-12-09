@@ -732,22 +732,29 @@ def season_voices_model(config: dict[str, Any]) -> str:
     model = str((config.get("season_voices") or {}).get("model") or plain)
     if model_available(model):
         return model
-    log.warning("season voices: the weights of %s are not here, using %s (slightly less accurate; docs/stt_local.md)", model, plain)
-    return plain
+    fallback = plain if model_available(plain) else "resnet293"
+    log.warning("season voices: the weights of %s are not here, using %s (slightly less accurate; docs/stt_local.md)",
+                model, fallback)
+    return fallback
 
 
 def fetch_voice_model(config: dict[str, Any]) -> None:
     """Download the trained weights of the season's voices once. A failed download only means the plain model is used."""
-    from stt.refine_speakers import HUB_WEIGHTS, download_model, model_available
+    from stt.refine_speakers import HUB_WEIGHTS, download_model, model_available, split_ensemble
 
     model = str((config.get("season_voices") or {}).get("model") or "")
-    if model not in HUB_WEIGHTS or model_available(model):
-        return
-    log.info("season voices: downloading the weights of %s ...", model)
     try:
-        log.info("season voices: weights saved: %s", download_model(model))
-    except Exception as error:  # noqa: BLE001 - the run goes on with the plain model
-        log.warning("season voices: could not download %s: %s", model, error)
+        parts = split_ensemble(model) if model else []
+    except ValueError:
+        return
+    for part in parts:
+        if part not in HUB_WEIGHTS or model_available(part):
+            continue
+        log.info("season voices: downloading the weights of %s ...", part)
+        try:
+            log.info("season voices: weights saved: %s", download_model(part))
+        except Exception as error:  # noqa: BLE001 - the run goes on with the plain model
+            log.warning("season voices: could not download %s: %s", part, error)
 
 
 def run_season_voices(files: list[Path], out_root: Path, args: argparse.Namespace, config: dict[str, Any],

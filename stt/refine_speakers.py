@@ -43,9 +43,10 @@ WESPEAKER: dict[str, tuple[str, str]] = {
     "resnet293-gender": ("AngryBear9019/survivor-gender-resnet293@2634450d433785c26fc03ecc0a1bb09cf10679dd",
                          "WeSpeakerResNet293"),
 }
-# Where the weights under models/ can be downloaded from once: (repo, pinned revision)
+# Where downloadable weights can be fetched once: (repo, pinned revision)
 HUB_WEIGHTS: dict[str, tuple[str, str]] = {
     "resnet293-ft": ("AngryBear9019/wespeaker-resnet293-survivor-ft", "cc49938a801fa6a3b2a9a2ce78f0ca3e537567fe"),
+    "samresnet100": ("bzikst/voxblink2_samresnet100_ft", "c6d82a1706f3b6ca214a41dcbdf8d35012e741b6"),
 }
 
 # ReDimNet2 (PalabraAI, MIT, torch.hub, pinned commit; weights of the v1.0.0 release): B6 0.29 / 0.52 / 0.99% EER on
@@ -63,9 +64,53 @@ REDIMNET2_PLUS_DIR = "models/speaker/redimnet2-plus"
 REDIMNET2_PLUS_FT = "models/speaker/redimnet2-plus-ft/avg_model.pt"  # fine-tuned on Survivor (scripts/speaker_training)
 _REDIMNET2_TUNED = re.compile(r"redimnet2-plus-ft\d*")  # redimnet2-plus-ft2 ...: models/speaker/<name>/avg_model.pt
 
+# WeSpeaker SimAM-ResNet100 (VoxBlink2 pretrain + VoxCeleb2 fine-tune, 50.2M, 256-d): self-contained Apache-2.0
+# backbone in stt/_samresnet.py, weights downloaded once from Hugging Face (pinned commit).
+SAMRESNET100_REPO = "bzikst/voxblink2_samresnet100_ft@c6d82a1706f3b6ca214a41dcbdf8d35012e741b6"
+
+# AntResearch/AntSpeaker MECT-B2 (VoxCeleb2 + VoxBlink2, 9.57M, 192-d, CC-BY-NC-SA-4.0, non-commercial only):
+# optional model kept outside git under models/speaker/mect-b2-vb2/{repo,mect_b2_vb2.pt} (never vendored due to
+# ShareAlike; tested with AntResearch/AntSpeaker commit 78fa786).
+MECT_B2_DIR = "models/speaker/mect-b2-vb2"
+MIN_FBANK_SAMPLES = int(0.2 * RATE)  # pad ultra-short inputs to >=0.2 s so CMN never collapses a 1-frame tensor to zeros
+_SHA16_CACHE: dict[tuple[str, int, int], str] = {}
+
+# Extra single-model names beyond WESPEAKER and REDIMNET2 (used for CLI validation and help text).
+EXTRA_EMBEDDERS: tuple[str, ...] = ("samresnet100", "mect-b2-vb2", "redimnet2-plus")
+EMBEDDER_NAMES: tuple[str, ...] = ("pyannote", *WESPEAKER, *REDIMNET2, *EXTRA_EMBEDDERS)
+
 
 def redimnet2_tuned_weights(name: str) -> str:
     return f"models/speaker/{name}/avg_model.pt"
+
+
+def split_ensemble(name: str) -> list[str]:
+    """Split a model name on ``+`` into component model names (length 1 for a single model)."""
+    if "+" not in name:
+        return [name]
+    parts = name.split("+")
+    if len(parts) < 2 or any(not p or p != p.strip() for p in parts):
+        raise ValueError(f"Invalid speaker ensemble name: {name!r}")
+    if len(set(parts)) != len(parts):
+        raise ValueError(f"Duplicate component in speaker ensemble: {name!r}")
+    return parts
+
+
+def is_single_embedder(name: str) -> bool:
+    """Whether ``name`` is a recognised single speaker embedding backend."""
+    return (name in WESPEAKER or name in REDIMNET2 or name in EXTRA_EMBEDDERS
+            or name == "pyannote" or bool(_REDIMNET2_TUNED.fullmatch(name)))
+
+
+def valid_embedder_name(name: str, *, allow_none: bool = False) -> bool:
+    """Whether ``name`` is a valid single model or ``+``-joined ensemble (or ``"none"`` when ``allow_none``)."""
+    if allow_none and name == "none":
+        return True
+    try:
+        parts = split_ensemble(name)
+    except ValueError:
+        return False
+    return all(is_single_embedder(part) for part in parts)
 
 Embed = Callable[[np.ndarray], np.ndarray]
 
@@ -81,16 +126,48 @@ def runtime_checkpoint() -> Path | None:
     return path
 
 
+def _file_sha16(path: Path) -> str:
+    """Short sha256 prefix of ``path``, memoised by ``(path, mtime_ns, size)`` to avoid re-reading checkpoints."""
+    st = path.stat()
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    cached = _SHA16_CACHE.get(key)
+    if cached is None:
+        cached = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+        _SHA16_CACHE[key] = cached
+    return cached
+
+
 def model_cache_key(name: str) -> str:
-    """Keep default cache names; isolate runtime fine-tuned weights by their content."""
-    path = runtime_checkpoint() if name == "resnet293-ft" else None
-    return f"{name}.{hashlib.sha256(path.read_bytes()).hexdigest()[:16]}" if path else name
+    """Keep default cache names; isolate runtime/local checkpoints by content and compose ``+`` ensembles."""
+    if "+" in name:
+        return "+".join(model_cache_key(part) for part in split_ensemble(name))
+    if name in ("resnet293-ft", "pyannote"):
+        path = runtime_checkpoint()
+        return f"{name}.{_file_sha16(path)}" if path else name
+    if name == "mect-b2-vb2":
+        ckpt = Path(__file__).resolve().parents[1] / MECT_B2_DIR / "mect_b2_vb2.pt"
+        return f"{name}.{_file_sha16(ckpt)}" if ckpt.is_file() else name
+    return name
 
 
 def model_available(name: str) -> bool:
-    """False only for a model whose weights live in this repository's ``models`` and are missing (they are not in git)."""
+    """Whether ``name``'s weights are already present locally (or auto-fetched standard WeSpeaker/ReDimNet2)."""
+    if "+" in name:
+        try:
+            parts = split_ensemble(name)
+        except ValueError:
+            return False
+        return all(is_single_embedder(part) and model_available(part) for part in parts)
     if name == "resnet293-ft" and runtime_checkpoint() is not None:
         return True
+    if name == "samresnet100":
+        from huggingface_hub import try_to_load_from_cache
+
+        repo_id, revision = HUB_WEIGHTS["samresnet100"]
+        return isinstance(try_to_load_from_cache(repo_id, "avg_model.pt", revision=revision), str)
+    if name == "mect-b2-vb2":
+        root = Path(__file__).resolve().parents[1] / MECT_B2_DIR
+        return (root / "repo").is_dir() and (root / "mect_b2_vb2.pt").is_file()
     if name == "redimnet2-plus" or _REDIMNET2_TUNED.fullmatch(name):
         root = Path(__file__).resolve().parents[1]
         base = (root / REDIMNET2_PLUS_DIR / "repo" / "weights" / "pytorch_model_fsdp.bin").exists()
@@ -100,13 +177,16 @@ def model_available(name: str) -> bool:
 
 
 def download_model(name: str) -> Path:
-    """Download the weights of a model from ``HUB_WEIGHTS`` to their place under ``models``; returns their path."""
+    """Download the weights of a model from ``HUB_WEIGHTS``; returns their local path."""
     from huggingface_hub import hf_hub_download
 
     repo, revision = HUB_WEIGHTS[name]
-    path = Path(__file__).resolve().parents[1] / WESPEAKER[name][0].removeprefix("local:")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return Path(hf_hub_download(repo, path.name, revision=revision, local_dir=path.parent))
+    local_spec = WESPEAKER.get(name, ("", ""))[0]
+    if local_spec.startswith("local:"):
+        path = Path(__file__).resolve().parents[1] / local_spec.removeprefix("local:")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return Path(hf_hub_download(repo, path.name, revision=revision, local_dir=path.parent))
+    return Path(hf_hub_download(repo, "avg_model.pt", revision=revision))
 
 
 class WespeakerTorch:
@@ -228,7 +308,203 @@ def _embed_batches(embedder: Any, wavs: np.ndarray, size: int) -> np.ndarray:
     return vectors / (np.linalg.norm(vectors, axis=1, keepdims=True) + 1e-9)
 
 
+def _kaldi_fbank(
+    audio: np.ndarray,
+    *,
+    num_mel_bins: int = 80,
+    frame_length: float = 25.0,
+    frame_shift: float = 10.0,
+    cmn: bool = True,
+    transpose: bool = False,
+    torch_mod: Any,
+    kaldi_mod: Any,
+) -> Any:
+    """Compute 16 kHz Kaldi log-mel filterbanks, padding ultra-short inputs to ``MIN_FBANK_SAMPLES``."""
+    if len(audio) < MIN_FBANK_SAMPLES:
+        audio = np.pad(audio, (0, MIN_FBANK_SAMPLES - len(audio)))
+    wf = torch_mod.from_numpy(np.ascontiguousarray(audio, dtype=np.float32))[None] * (1 << 15)
+    fb = kaldi_mod.fbank(
+        wf,
+        num_mel_bins=num_mel_bins,
+        frame_length=frame_length,
+        frame_shift=frame_shift,
+        dither=0.0,
+        energy_floor=0.0,
+        window_type="hamming",
+        sample_frequency=RATE,
+    )
+    if cmn:
+        fb = fb - fb.mean(dim=0, keepdim=True)
+    return fb.transpose(0, 1) if transpose else fb
+
+
+def _embed_fbank_batches(embedder: Any, wavs: np.ndarray, size: int) -> np.ndarray:
+    """Compute filterbanks chunk-by-chunk and run ``embedder.model`` over ``wavs``; rows are L2-normalised."""
+    if not len(wavs):
+        return np.zeros((0, 0), dtype=np.float32)
+    torch = embedder._torch
+    chunks = []
+    with torch.inference_mode():
+        for i in range(0, len(wavs), size):
+            feats = [embedder._fbank(w) for w in wavs[i:i + size]]
+            x = torch.stack(feats).to(embedder.device)
+            chunks.append(embedder.model(x).float().cpu().numpy())
+    vectors = np.concatenate(chunks)
+    return vectors / (np.linalg.norm(vectors, axis=1, keepdims=True) + 1e-9)
+
+
+class WeSpeakerSimAMResNet100:
+    """WeSpeaker ``voxblink2_samresnet100_ft`` (50.2M, 256-d): 16 kHz audio -> unit embedding."""
+
+    def __init__(self, device: str = "cuda") -> None:
+        import torch
+        import torchaudio.compliance.kaldi as kaldi
+        from huggingface_hub import hf_hub_download
+
+        from stt._samresnet import SimAMResNet100ASP
+
+        repo_id, revision = HUB_WEIGHTS["samresnet100"]
+        path = Path(hf_hub_download(repo_id, "avg_model.pt", revision=revision))
+        log.info("speaker weights loaded: model=samresnet100 path=%s sha256=%s", path,
+                 hashlib.sha256(path.read_bytes()).hexdigest())
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        if isinstance(state, dict) and "state_dict" in state:
+            state = state["state_dict"]
+        state = {k: v for k, v in state.items() if not k.startswith("projection")}
+        model = SimAMResNet100ASP(embed_dim=256)
+        missing, unexpected = model.load_state_dict(state, strict=False)
+        if missing or unexpected:
+            raise RuntimeError(f"samresnet100 state_dict mismatch: missing={missing[:5]}, unexpected={unexpected[:5]}")
+        self.model = model.to(device).eval()
+        self.device = device
+        self._torch = torch
+        self._kaldi = kaldi
+
+    def _fbank(self, audio: np.ndarray) -> Any:
+        return _kaldi_fbank(audio, cmn=True, transpose=False, torch_mod=self._torch, kaldi_mod=self._kaldi)
+
+    def __call__(self, audio: np.ndarray) -> np.ndarray:
+        x = self._fbank(audio).unsqueeze(0).to(self.device)
+        with self._torch.inference_mode():
+            vector = self.model(x)[0].float().cpu().numpy()
+        return vector / (np.linalg.norm(vector) + 1e-9)
+
+    def batch(self, wavs: np.ndarray, size: int = 64) -> np.ndarray:
+        """Unit embeddings (n, 256) of equal-length windows (n, L)."""
+        return _embed_fbank_batches(self, wavs, size)
+
+
+class AntSpeakerMectB2:
+    """AntResearch/AntSpeaker ``MECT-B2`` (9.57M, 192-d, CC-BY-NC-SA-4.0) loaded from ``MECT_B2_DIR``."""
+
+    def __init__(self, device: str = "cuda") -> None:
+        import torch
+        import torchaudio.compliance.kaldi as kaldi
+
+        root = Path(__file__).resolve().parents[1] / MECT_B2_DIR
+        repo = root / "repo"
+        ckpt_path = root / "mect_b2_vb2.pt"
+        if not repo.is_dir() or not ckpt_path.is_file():
+            raise FileNotFoundError(
+                f"Speaker model mect-b2-vb2: {repo} or {ckpt_path} is missing "
+                f"(clone AntResearch/AntSpeaker to {repo} and download mect_b2_vb2.pt to {ckpt_path})"
+            )
+        if str(repo) not in sys.path:
+            sys.path.insert(0, str(repo))
+        import antspeaker.models  # noqa: F401
+        from antspeaker.utils.registry import create_model
+
+        log.info("speaker weights loaded: model=mect-b2-vb2 path=%s sha256=%s", ckpt_path,
+                 hashlib.sha256(ckpt_path.read_bytes()).hexdigest())
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        self.feat_cfg = ckpt["config"]["feature"]
+        if int(self.feat_cfg["sampling_rate"]) != RATE:
+            raise ValueError(f"mect-b2-vb2 expects sampling_rate={RATE}, got {self.feat_cfg['sampling_rate']!r}")
+        model = create_model(ckpt["config"]["model"])
+        model.load_state_dict(ckpt["model"], strict=True)
+        self.model = model.to(device).eval()
+        self.device = device
+        self._torch = torch
+        self._kaldi = kaldi
+
+    def _fbank(self, audio: np.ndarray) -> Any:
+        # AntSpeaker VPR applies CMN internally and expects (D, T)
+        return _kaldi_fbank(
+            audio,
+            num_mel_bins=int(self.feat_cfg["num_mel_bins"]),
+            frame_length=float(self.feat_cfg["frame_length"]),
+            frame_shift=float(self.feat_cfg["frame_shift"]),
+            cmn=False,
+            transpose=True,
+            torch_mod=self._torch,
+            kaldi_mod=self._kaldi,
+        )
+
+    def __call__(self, audio: np.ndarray) -> np.ndarray:
+        x = self._fbank(audio).unsqueeze(0).to(self.device)
+        with self._torch.inference_mode():
+            vector = self.model(x)[0].float().cpu().numpy()
+        return vector / (np.linalg.norm(vector) + 1e-9)
+
+    def batch(self, wavs: np.ndarray, size: int = 64) -> np.ndarray:
+        """Unit embeddings (n, 192) of equal-length windows (n, L)."""
+        return _embed_fbank_batches(self, wavs, size)
+
+
+def _normalize_component(vec: np.ndarray, part: str) -> np.ndarray:
+    """Validate finite, non-zero component embedding(s) before concatenating in an ensemble."""
+    arr = np.asarray(vec, dtype=np.float32)
+    if not np.isfinite(arr).all():
+        raise ValueError(f"Ensemble component {part!r} returned non-finite embedding values")
+    if arr.ndim == 1:
+        norm = float(np.linalg.norm(arr))
+        if norm <= 1e-9:
+            raise ValueError(f"Ensemble component {part!r} returned zero-norm embedding")
+        return arr / norm
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    if (norms <= 1e-9).any():
+        raise ValueError(f"Ensemble component {part!r} returned zero-norm embedding row")
+    return arr / norms
+
+
+class EnsembleEmbedder:
+    """Concatenation of L2-normalised embeddings from multiple models (exact unweighted mean cosine)."""
+
+    def __init__(self, parts: list[str], device: str = "cuda") -> None:
+        self.parts = list(parts)
+        self.embedders: list[Any] = [make_embedder(part, device) for part in parts]
+
+    def __call__(self, audio: np.ndarray) -> np.ndarray:
+        vecs = [_normalize_component(embedder(audio), part) for part, embedder in zip(self.parts, self.embedders)]
+        cat = np.concatenate(vecs, axis=-1)
+        return cat / float(np.linalg.norm(cat))
+
+    def batch(self, wavs: np.ndarray, size: int = 64) -> np.ndarray:
+        """Unit embeddings (n, sum(d_i)) of equal-length windows (n, L)."""
+        if not len(wavs):
+            return np.zeros((0, 0), dtype=np.float32)
+        blocks = []
+        for part, embedder in zip(self.parts, self.embedders):
+            if hasattr(embedder, "batch"):
+                b = embedder.batch(wavs, size=size)
+            else:
+                b = np.stack([np.asarray(embedder(w), dtype=np.float32) for w in wavs])
+            blocks.append(_normalize_component(b, part))
+        cat = np.concatenate(blocks, axis=1)
+        return cat / np.linalg.norm(cat, axis=1, keepdims=True)
+
+
 def make_embedder(name: str, device: str = "cuda") -> Embed:
+    if "+" in name:
+        parts = split_ensemble(name)
+        for part in parts:
+            if not is_single_embedder(part):
+                raise ValueError(f"Unknown speaker model {part!r} in ensemble {name!r}")
+        return EnsembleEmbedder(parts, device)
+    if name == "samresnet100":
+        return WeSpeakerSimAMResNet100(device)
+    if name == "mect-b2-vb2":
+        return AntSpeakerMectB2(device)
     if name in REDIMNET2:
         return ReDimNet2Torch(name, device)
     if name == "redimnet2-plus" or _REDIMNET2_TUNED.fullmatch(name):
@@ -238,6 +514,8 @@ def make_embedder(name: str, device: str = "cuda") -> Embed:
 
         embedder = SegmentEmbedder(device)
         return lambda audio: embedder(audio, RATE)
+    if name not in WESPEAKER:
+        raise ValueError(f"Unknown speaker model: {name!r}")
     return WespeakerTorch(name, device)
 
 

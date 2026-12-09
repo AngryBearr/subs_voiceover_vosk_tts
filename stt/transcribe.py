@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from stt import gpu_budget, progress
-from stt.refine_speakers import REDIMNET2, WESPEAKER, model_cache_key
+from stt.refine_speakers import EMBEDDER_NAMES, model_cache_key, valid_embedder_name
 from stt.runner import load_json, save_json
 
 if TYPE_CHECKING:
@@ -774,8 +774,19 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--max-speakers", type=int, default=None)
     parser.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
     parser.add_argument("--gender-threshold", type=float, default=0.7, help="Min confidence, else 'unknown'")
-    parser.add_argument("--refine-speakers", default="none", choices=["none", "pyannote", *WESPEAKER, *REDIMNET2],
-                        help="Re-assign diarized turns that sound clearly like another speaker (stt.refine_speakers)")
+    def _embedder_type(*, allow_none: bool) -> Any:
+        def check(value: str) -> str:
+            if valid_embedder_name(value, allow_none=allow_none):
+                return value
+            allowed = (("none",) if allow_none else ()) + EMBEDDER_NAMES
+            raise argparse.ArgumentTypeError(
+                f"invalid speaker model {value!r} (choose from {', '.join(allowed)}, or join models with '+')"
+            )
+        return check
+
+    parser.add_argument("--refine-speakers", default="none", type=_embedder_type(allow_none=True),
+                        help=f"Re-assign diarized turns that sound clearly like another speaker (stt.refine_speakers). "
+                             f"Models: none, {', '.join(EMBEDDER_NAMES)}; join with '+' for an ensemble")
     parser.add_argument("--refine-margin", type=float, default=0.1,
                         help="How much closer to the other speaker a turn must sound to move")
     parser.add_argument("--regroup-turns", action="store_true",
@@ -783,8 +794,9 @@ def main(argv: list[str] | None = None) -> None:
                              "(stt.refine_speakers.regroup_turns; off by default)")
     parser.add_argument("--word-speakers", default="none", choices=["none", "viterbi"],
                         help="Relabel words by a Viterbi pass over per-word speaker embeddings (stt.boundaries)")
-    parser.add_argument("--word-speakers-model", default="resnet293",
-                        choices=["pyannote", *WESPEAKER, *REDIMNET2], help="Embedding model for --word-speakers")
+    parser.add_argument("--word-speakers-model", default="resnet293", type=_embedder_type(allow_none=False),
+                        help=f"Embedding model for --word-speakers. Models: {', '.join(EMBEDDER_NAMES)}; "
+                             f"join with '+' for an ensemble")
     parser.add_argument("--word-switch-penalty", type=float, default=0.3,
                         help="Cost of a different speaker on consecutive words")
     parser.add_argument("--word-prior", type=float, default=0.0, help="Bonus for the diarizer's own label")
