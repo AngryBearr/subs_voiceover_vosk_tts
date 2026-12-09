@@ -522,3 +522,319 @@ def test_rescue_alt_ref_only_when_asked(monkeypatch: pytest.MonkeyPatch, tmp_pat
                            item_extra=item, calls=calls)
     assert made == 6 and entry["rescue_step"] == "alt_ref" and calls[5]["ref_wav"] == str(alt)
     assert calls[5]["fix"] == pytest.approx(calls[0]["fix"] + 1.0)  # the alternative clip is 1 s longer
+
+
+def _run_multi_job(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    item_specs: list[dict[str, Any]],
+    takes_by_key: dict[str, list[tuple[np.ndarray, str]]],
+    *,
+    job_extra: dict[str, Any] | None = None,
+    fallback_load_error: Exception | None = None,
+) -> tuple[list[dict[str, Any]], list[tuple[str, str]], list[str]]:
+    """Run ``f5_worker.run`` with multiple items and track model loads and per-item calls."""
+    import sys
+    import types
+
+    import huggingface_hub
+
+    from voiceover import f5_worker, speech_check
+
+    loaded_models: list[tuple[str, str]] = []
+    call_log: list[str] = []
+    counters: dict[str, int] = {spec["key"]: 0 for spec in item_specs}
+
+    def fake_download(repo: str, name: str) -> str:
+        loaded_models.append((repo, name))
+        if fallback_load_error is not None and repo != "ESpeech/ESpeech-TTS-1_RL-V2":
+            raise fallback_load_error
+        return f"{repo}:{name}"
+
+    utils = types.ModuleType("f5_tts.infer.utils_infer")
+    utils.load_model = lambda _dit, _cfg, ckpt, vocab_file="": FakeModel()  # type: ignore[attr-defined]
+    utils.load_vocoder = lambda *a, **k: FakeVocoder()  # type: ignore[attr-defined]
+    model = types.ModuleType("f5_tts.model")
+    model.DiT = object  # type: ignore[attr-defined]
+    infer = types.ModuleType("f5_tts.infer")
+    infer.utils_infer = utils  # type: ignore[attr-defined]
+    for name, module in {"f5_tts": types.ModuleType("f5_tts"), "f5_tts.infer": infer,
+                         "f5_tts.infer.utils_infer": utils, "f5_tts.model": model}.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
+
+    active: dict[str, Any] = {"key": None}
+    key_by_text = {spec["text"]: spec["key"] for spec in item_specs}
+
+    def synthesize(self: Any, ref_wav: str, ref_text: str, gen_text: str, nfe: int, fix: float,
+                   **kwargs: Any) -> tuple[Any, int]:
+        key = next(k for txt, k in key_by_text.items() if txt.rstrip(".?!…") in gen_text)
+        active["key"] = key
+        idx = counters[key]
+        counters[key] += 1
+        call_log.append(f"{key}#{idx}")
+        return takes_by_key[key][idx][0], RATE
+
+    class Recognizer:
+        def __init__(self, device: str) -> None:
+            pass
+
+        def __call__(self, audio: np.ndarray, rate: int) -> tuple[str, list[tuple[str, float, float]]]:
+            key = active["key"]
+            heard = takes_by_key[key][counters[key] - 1][1]
+            return heard, [(w, 0.3 * i, 0.3 * i + 0.25) for i, w in enumerate(heard.split())]
+
+    monkeypatch.setattr(f5_worker.DirectF5Synthesizer, "synthesize", synthesize)
+    monkeypatch.setattr(speech_check, "Recognizer", Recognizer)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    ref = tmp_path / "ref.wav"
+    sf.write(str(ref), np.zeros(RATE, dtype=np.float32), RATE)
+    items = [
+        {"ref_wav": str(ref), "ref_text": "Hello.", "duration": 2.0,
+         "out_wav": str(tmp_path / f"{spec['key']}.wav"), **spec}
+        for spec in item_specs
+    ]
+    job: dict[str, Any] = {
+        "attempts": 2, "device": "cpu", "trim": TRIM, "audio_check": "retry",
+        "rescue": True, "rescue_fallback": True, "rescue_fallback_attempts": 2,
+        "items": items, **(job_extra or {}),
+    }
+    return f5_worker.run(job), loaded_models, call_log
+
+
+def test_rescue_fallback_is_lazy_and_skips_when_all_clean(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    results, loads, _ = _run_multi_job(
+        monkeypatch, tmp_path,
+        [{"key": "k1", "text": TEXT}],
+        {"k1": [(_voice(False), GOOD)]},
+    )
+    assert len(results) == 1 and results[0]["error"] is None and "rescue_step" not in results[0]
+    assert all(repo == "ESpeech/ESpeech-TTS-1_RL-V2" for repo, _ in loads)
+
+
+def test_rescue_fallback_runs_at_batch_end_and_only_replaces_on_strict_improvement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from voiceover.f5_worker import MISHA_REPO, MISHA_STEP_NAME
+
+    text1 = "Первая строка с проверкой?"
+    text2 = "Вторая строка с проверкой?"
+    good1 = "первая строка с проверкой"
+    good2 = "вторая строка с проверкой"
+    # k1: fails 2 primary + 2 rescue (dur_plus, cfg_high_dur) -> saved by Misha take 0
+    # k2: clean text + tail_noise on primary take 0, all rescue fail text -> Misha returns worse text_bad -> ESpeech kept!
+    takes = {
+        "k1": [(_voice(False), BAD)] * 4 + [(_voice(False), good1), (_voice(False), good1)],
+        "k2": [(_voice(True), good2), (_voice(False), BAD), (_voice(False), BAD), (_voice(False), BAD)]
+              + [(_voice(False), BAD), (_voice(False), BAD)],
+    }
+    results, loads, calls = _run_multi_job(
+        monkeypatch, tmp_path,
+        [{"key": "k1", "text": text1}, {"key": "k2", "text": text2}],
+        takes,
+    )
+    # Misha loaded ONCE at batch end (after both primary items ran)
+    misha_loads = [repo for repo, _ in loads if repo == MISHA_REPO]
+    assert len(misha_loads) == 2  # checkpoint + vocab, single load
+    assert calls[:4] == ["k1#0", "k1#1", "k1#2", "k1#3"]
+    assert calls[4:8] == ["k2#0", "k2#1", "k2#2", "k2#3"]
+    assert calls[8] == "k1#4" and calls[9:] == ["k2#4", "k2#5"]
+
+    r1, r2 = results
+    assert r1["rescue_step"] == MISHA_STEP_NAME and r1["check"]["flags"] == [] and r1["audio_flags"] == []
+    assert r1["takes"] == 5 and r1["attempts_run"] == 5
+    # k2 kept ESpeech's text-clean noisy take (#0), NOT replaced by Misha's text-bad takes
+    assert "rescue_step" not in r2 and r2["takes"] == 1 and r2["audio_flags"] == ["tail_noise"]
+    assert r2["attempts_run"] == 6
+    saved_k2, _ = sf.read(str(tmp_path / "k2.wav"), dtype="float32")
+    assert len(saved_k2) == len(_voice(True))
+
+
+def test_rescue_fallback_load_error_preserves_primary_takes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    results, _, _ = _run_multi_job(
+        monkeypatch, tmp_path,
+        [{"key": "k1", "text": TEXT}],
+        {"k1": [(_voice(False), BAD)] * 4},
+        fallback_load_error=OSError("offline"),
+    )
+    assert results[0]["error"] is None and "rescue_step" not in results[0]
+    assert (tmp_path / "k1.wav").exists() and (tmp_path / "k1.take.json").exists()
+    meta = json.loads((tmp_path / "k1.take.json").read_text(encoding="utf-8"))
+    assert not meta.get("fallback_pending") and isinstance(meta.get("wav_sha"), str) and len(meta["wav_sha"]) == 16
+
+
+def test_rescue_fallback_requires_tier_gain_across_models(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Misha must not replace an ESpeech take on a tiny CER delta inside the same failure tier."""
+    # Case 1 (audio_check=retry): ESpeech has clean text + tail_noise (tier (0, 1));
+    # Misha also has clean text + tail_noise with slightly lower CER -> same tier, keep ESpeech!
+    slightly_off = "привет как дел у вас сегодня"  # 1 letter off -> small CER (~0.03), still text-clean
+    results, _, _ = _run_multi_job(
+        monkeypatch, tmp_path / "retry",
+        [{"key": "k1", "text": TEXT}],
+        {"k1": [(_voice(True), slightly_off), (_voice(False), BAD), (_voice(False), BAD), (_voice(False), BAD),
+                (_voice(True), GOOD), (_voice(True), GOOD)]},
+    )
+    assert "rescue_step" not in results[0] and results[0]["takes"] == 1
+
+    # Case 2 (audio_check=report): ESpeech has text_bad; Misha also has text_bad with lower CER -> keep ESpeech!
+    less_bad = "привет как дела у вас"  # missing "сегодня" -> still text_bad, lower CER than BAD
+    results2, _, _ = _run_multi_job(
+        monkeypatch, tmp_path / "report",
+        [{"key": "k2", "text": TEXT}],
+        {"k2": [(_voice(False), BAD)] * 4 + [(_voice(False), less_bad), (_voice(False), less_bad)]},
+        job_extra={"audio_check": "report"},
+    )
+    assert "rescue_step" not in results2[0] and results2[0]["takes"] == 1
+
+
+def test_rescue_fallback_without_rescue_ladder_and_later_winner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """With rescue=False, Misha seeds follow attempts directly and record the later winning attempt accurately."""
+    from voiceover.f5_worker import MISHA_STEP_NAME
+
+    results, _, calls = _run_multi_job(
+        monkeypatch, tmp_path,
+        [{"key": "k1", "text": TEXT}],
+        {"k1": [(_voice(False), BAD), (_voice(False), BAD), (_voice(False), BAD), (_voice(False), GOOD)]},
+        job_extra={"rescue": False, "attempts": 2, "rescue_fallback_attempts": 3},
+    )
+    assert calls == ["k1#0", "k1#1", "k1#2", "k1#3"]
+    r = results[0]
+    assert r["rescue_step"] == MISHA_STEP_NAME
+    assert r["takes"] == 4 and r["seed"] == 1234 + 3 and r["attempts_run"] == 4
+
+
+def test_rescue_fallback_never_loads_when_attempts_one(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from voiceover.f5_worker import MISHA_REPO
+
+    results, loads, _ = _run_multi_job(
+        monkeypatch, tmp_path,
+        [{"key": "k1", "text": TEXT}],
+        {"k1": [(_voice(False), BAD)]},
+        job_extra={"attempts": 1, "rescue_fallback": True},
+    )
+    assert len(results) == 1 and results[0]["error"] is None
+    assert all(repo != MISHA_REPO for repo, _ in loads)
+
+
+def test_rescue_fallback_isolates_line_and_persistence_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """An exception during Misha synthesis or persistence on line 1 must not abort line 2 or lose primary takes."""
+    import sys
+    import types
+
+    import huggingface_hub
+
+    from voiceover import f5_worker, speech_check
+
+    text1, good1 = "Первая строка с проверкой?", "первая строка с проверкой"
+    text2, good2 = "Вторая строка с проверкой?", "вторая строка с проверкой"
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    ref = tmp_path / "ref.wav"
+    sf.write(str(ref), np.zeros(RATE, dtype=np.float32), RATE)
+
+    # Subtest A: line 1 raises during Misha synthesis -> line 2 still succeeds cleanly
+    counters = {"k1": 0, "k2": 0}
+    active = {"key": None}
+    takes = {
+        "k1": [(_voice(False), BAD)] * 4 + [None, None],  # None triggers RuntimeError on Misha
+        "k2": [(_voice(False), BAD)] * 4 + [(_voice(False), good2)],
+    }
+
+    utils = types.ModuleType("f5_tts.infer.utils_infer")
+    utils.load_model = lambda _d, _c, ckpt, vocab_file="": FakeModel()  # type: ignore[attr-defined]
+    utils.load_vocoder = lambda *a, **k: FakeVocoder()  # type: ignore[attr-defined]
+    model = types.ModuleType("f5_tts.model")
+    model.DiT = object  # type: ignore[attr-defined]
+    infer = types.ModuleType("f5_tts.infer")
+    infer.utils_infer = utils  # type: ignore[attr-defined]
+    for name, module in {"f5_tts": types.ModuleType("f5_tts"), "f5_tts.infer": infer,
+                         "f5_tts.infer.utils_infer": utils, "f5_tts.model": model}.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda r, n: f"{r}:{n}")
+
+    def synth_a(self: Any, rw: str, rt: str, gt: str, nfe: int, fix: float, **kw: Any) -> tuple[Any, int]:
+        key = "k1" if "Первая" in gt else "k2"
+        active["key"] = key
+        idx = counters[key]
+        counters[key] += 1
+        pair = takes[key][idx]
+        if pair is None:
+            raise RuntimeError("boom on fallback")
+        return pair[0], RATE
+
+    class RecA:
+        def __init__(self, device: str) -> None:
+            pass
+
+        def __call__(self, audio: np.ndarray, rate: int) -> tuple[str, list[tuple[str, float, float]]]:
+            key = active["key"]
+            heard = takes[key][counters[key] - 1][1]  # type: ignore[index]
+            return heard, [(w, 0.3 * i, 0.3 * i + 0.25) for i, w in enumerate(heard.split())]
+
+    monkeypatch.setattr(f5_worker.DirectF5Synthesizer, "synthesize", synth_a)
+    monkeypatch.setattr(speech_check, "Recognizer", RecA)
+    items = [
+        {"key": "k1", "text": text1, "ref_wav": str(ref), "ref_text": "H", "duration": 2.0,
+         "out_wav": str(tmp_path / "k1.wav")},
+        {"key": "k2", "text": text2, "ref_wav": str(ref), "ref_text": "H", "duration": 2.0,
+         "out_wav": str(tmp_path / "k2.wav")},
+    ]
+    res_a = f5_worker.run({"attempts": 2, "device": "cpu", "trim": TRIM, "audio_check": "retry",
+                           "rescue": True, "rescue_fallback": True, "rescue_fallback_attempts": 2, "items": items})
+    assert "rescue_step" not in res_a[0] and res_a[0]["error"] is None
+    assert res_a[1]["rescue_step"] == f5_worker.MISHA_STEP_NAME and res_a[1]["error"] is None
+
+    # Subtest B: fallback WAV write fails on line 1 -> primary WAV & entry preserved, line 2 still succeeds!
+    real_write = f5_worker._write_take_entry
+    primary_k1_bytes = (tmp_path / "k1.wav").read_bytes()
+
+    def flaky_write(item: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+        if item["key"] == "k1" and kwargs.get("write_wav", True) and not kwargs.get("fallback_pending", False):
+            raise OSError("disk full on fallback write")
+        return real_write(item, *args, **kwargs)
+
+    monkeypatch.setattr(f5_worker, "_write_take_entry", flaky_write)
+    results_b, _, _ = _run_multi_job(
+        monkeypatch, tmp_path / "sub_b",
+        [{"key": "k1", "text": text1}, {"key": "k2", "text": text2}],
+        {"k1": [(_voice(False), BAD)] * 4 + [(_voice(False), good1)],
+         "k2": [(_voice(False), BAD)] * 4 + [(_voice(False), good2)]},
+    )
+    assert "rescue_step" not in results_b[0] and results_b[0]["error"] is None
+    assert (tmp_path / "sub_b" / "k1.wav").exists() and len(primary_k1_bytes) > 0
+    assert results_b[1]["rescue_step"] == f5_worker.MISHA_STEP_NAME and results_b[1]["error"] is None
+
+
+def test_rescue_fallback_compile_cleanup_and_timer_pause(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """compile=True resets torch._dynamo before loading Misha; LineTimer.pause excludes idle gap."""
+    import torch
+
+    from voiceover import f5_worker
+    from voiceover.f5_stats import LineTimer
+
+    # LineTimer pause/resume unit check
+    now = [0.0]
+    timer = LineTimer(clock=lambda: now[0])
+    now[0] = 1.5
+    timer.pause()
+    now[0] = 101.5  # 100 s idle wait while other lines synthesize
+    timer.resume()
+    now[0] = 102.0
+    timer.pause()
+    assert timer.record()["seconds"]["total"] == pytest.approx(2.0)
+
+    # compile=True triggers torch._dynamo.reset() before Misha loads
+    resets: list[str] = []
+    monkeypatch.setattr(f5_worker, "compile_transformer", lambda m, t, compile_fn=None: resets.append("compiled"))
+    monkeypatch.setattr(torch._dynamo, "reset", lambda: resets.append("reset"))
+    results, _, _ = _run_multi_job(
+        monkeypatch, tmp_path,
+        [{"key": "k1", "text": TEXT}],
+        {"k1": [(_voice(False), BAD)] * 4 + [(_voice(False), GOOD)]},
+        job_extra={"compile": True},
+    )
+    assert results[0]["rescue_step"] == f5_worker.MISHA_STEP_NAME
+    assert resets == ["compiled", "reset"]

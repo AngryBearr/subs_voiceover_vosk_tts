@@ -21,11 +21,23 @@ class LineTimer:
 
     def __init__(self, clock: Callable[[], float] = time.perf_counter) -> None:
         self._clock = clock
-        self._start = clock()
+        self._elapsed = 0.0
+        self._running_since: float | None = clock()
         self.seconds: dict[str, float] = dict.fromkeys(PHASES, 0.0)
         self.attempts = 0
         self.cut_rechecks = 0
         self.stress_listened = False
+
+    def pause(self) -> None:
+        """Stop accumulating wall time (e.g. while a line waits for a batch-end fallback stage)."""
+        if self._running_since is not None:
+            self._elapsed += self._clock() - self._running_since
+            self._running_since = None
+
+    def resume(self) -> None:
+        """Resume accumulating wall time for this line."""
+        if self._running_since is None:
+            self._running_since = self._clock()
 
     @contextmanager
     def phase(self, name: str) -> Iterator[None]:
@@ -36,7 +48,7 @@ class LineTimer:
             self.seconds[name] += self._clock() - began
 
     def record(self) -> dict[str, Any]:
-        total = self._clock() - self._start
+        total = self._elapsed + (self._clock() - self._running_since if self._running_since is not None else 0.0)
         return {"attempts_run": self.attempts, "cut_rechecks": self.cut_rechecks,
                 "stress_listened": self.stress_listened,
                 "seconds": {**{name: round(value, 4) for name, value in self.seconds.items()},

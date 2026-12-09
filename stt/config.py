@@ -90,6 +90,20 @@ def validate_config(config: dict[str, Any]) -> None:
                 and not isinstance(f5["resolve_gender_by_voice"], bool):
             raise ValueError(f"{where}voiceover.engines.f5.resolve_gender_by_voice must be true or false, "
                              f"got {f5['resolve_gender_by_voice']!r}")
+        if isinstance(f5, dict) and f5.get("rescue_fallback") is not None \
+                and not isinstance(f5["rescue_fallback"], bool):
+            raise ValueError(f"{where}voiceover.engines.f5.rescue_fallback must be true or false, "
+                             f"got {f5['rescue_fallback']!r}")
+        if isinstance(f5, dict) and f5.get("rescue_fallback_attempts") is not None:
+            fb_attempts = f5["rescue_fallback_attempts"]
+            if isinstance(fb_attempts, bool) or not isinstance(fb_attempts, int) or fb_attempts < 1:
+                raise ValueError(f"{where}voiceover.engines.f5.rescue_fallback_attempts must be a positive integer, "
+                                 f"got {fb_attempts!r}")
+        for fb_key in ("rescue_fallback_model", "rescue_fallback_checkpoint", "rescue_fallback_vocab"):
+            if isinstance(f5, dict) and f5.get(fb_key) is not None:
+                val = f5[fb_key]
+                if not isinstance(val, str) or not val.strip():
+                    raise ValueError(f"{where}voiceover.engines.f5.{fb_key} must be a non-empty string, got {val!r}")
         crowd = settings.get("crowd")
         if isinstance(crowd, dict) and crowd.get("f5_native") is not None and not isinstance(crowd["f5_native"], bool):
             raise ValueError(f"{where}crowd.f5_native must be true or false, got {crowd['f5_native']!r}")

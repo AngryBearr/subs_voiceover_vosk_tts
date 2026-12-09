@@ -40,10 +40,21 @@ text or acoustic flag (``rescue_steps``: final punctuation and no dash for short
 guidance ``cfg_strength`` 2.5 with +0.30 s; another reference only with ``rescue_alt_ref`` and an ``alt_ref_wav`` /
 ``alt_ref_text`` on the item). The ladder stops at the first clean take; a winning rescue take is recorded as
 ``rescue_step``.
+
+``rescue_fallback`` in the job (``False`` by default; CC-BY-NC-4.0) enables a lazy batch-end second stage using
+``Misha24-10/F5-TTS_RUSSIAN`` v2 strictly for lines that remain flagged after the primary ESpeech attempts and rescue
+ladder. When triggered, the primary ESpeech DiT is freed (with GC and ``torch._dynamo.reset()`` when compiled) before
+loading the fallback model so peak VRAM stays flat; every fallback take is judged by the exact same GigaAM + TeraAnaly
++ acoustic-quality gate and replaces the primary ESpeech take only on a strict tier improvement (clearing text failure
+or lowering acoustic defect tier, recorded as ``rescue_step: "misha_v2"``). Pass-1 markers for queued lines carry
+``fallback_pending: true`` and ``wav_sha`` so interrupted jobs resume fallback cleanly without pairing stale metadata
+with a replacement WAV.
 """
 
 from __future__ import annotations
 
+import gc
+import hashlib
 import json
 import logging
 import os
@@ -67,6 +78,11 @@ AUDIO_CHECK_MODES = ("retry", "report", "off")
 FINAL_PUNCTUATION = ".?!…"
 SHORT_LINE_S = 1.3  # under this target length the rescue drops the dash before the text
 RESCUE_CFG_STRENGTH = 2.5  # F5's default guidance is 2.0; 1.5 rescued 0 of 46 flagged lines in M3-B1 and is not used
+MISHA_REPO = "Misha24-10/F5-TTS_RUSSIAN"
+MISHA_CHECKPOINT = "F5TTS_v1_Base_v2/model_last_inference.safetensors"
+MISHA_VOCAB = "F5TTS_v1_Base/vocab.txt"
+MISHA_ATTEMPTS = 3
+MISHA_STEP_NAME = "misha_v2"
 
 
 @dataclass
@@ -80,6 +96,18 @@ class Take:
     stress: list[dict[str, Any]] = field(default_factory=list)
     audio_flags: list[str] | None = None
     rescue_step: str | None = None
+    tier: tuple[float, float] = (0.0, 0.0)
+
+
+def take_tier(text_bad: bool, audio_bad: bool, audio_check: str = "retry",
+              audio_error: bool = False) -> tuple[float, float]:
+    """Coarse quality tier ``(text_bad, audio_tier)``, lower is better.
+
+    Used across model families (e.g. ESpeech -> Misha fallback) so a different model only replaces the primary
+    take when it actually clears a text failure or improves the acoustic defect tier, never on a tiny CER delta
+    at the same failure level."""
+    audio_tier = 0.0 if (text_bad or audio_check != "retry") else (2.0 if audio_error else (1.0 if audio_bad else 0.0))
+    return (float(text_bad), audio_tier)
 
 
 def take_rank(score: float, text_bad: bool, audio_bad: bool, audio_check: str = "retry",
@@ -90,8 +118,7 @@ def take_rank(score: float, text_bad: bool, audio_bad: bool, audio_check: str = 
     inside each group; otherwise the score alone (the worker before the acoustic check)."""
     if audio_check != "retry":
         return (score,)
-    audio_tier = 0.0 if text_bad else (2.0 if audio_error else (1.0 if audio_bad else 0.0))
-    return (float(text_bad), audio_tier, score)
+    return (*take_tier(text_bad, audio_bad, audio_check, audio_error=audio_error), score)
 
 
 def processed_take(wav: np.ndarray, rate: int, trim: dict[str, Any]) -> np.ndarray:
@@ -236,6 +263,65 @@ def compile_transformer(model: Any, torch_module: Any, compile_fn: Callable[...,
     model.transformer = (compile_fn or torch_module.compile)(model.transformer, dynamic=True)
 
 
+def _wav_sha(path: Path) -> str:
+    """Short content hash of a WAV file (first 16 hex chars of sha256) to pair ``.take.json`` with its audio."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()[:16]
+
+
+def _write_take_entry(
+    item: dict[str, Any],
+    best: Take,
+    rate: int,
+    first_seed: int,
+    listen: set[str],
+    timer: LineTimer,
+    record_stress: Callable[[Any, list[dict[str, Any]]], dict[str, Any]],
+    *,
+    write_wav: bool = True,
+    fallback_pending: bool = False,
+) -> dict[str, Any]:
+    """Atomically write the winning WAV (unless ``write_wav=False``) and its ``.take.json`` metadata."""
+    out_wav = Path(item["out_wav"])
+    if write_wav:
+        wav_tmp = out_wav.with_name(f".{out_wav.name}.tmp")
+        with timer.phase("write"):
+            try:
+                sf.write(str(wav_tmp), best.wav, rate, subtype="PCM_16", format="WAV")  # whole or not at all
+                fsync_file(wav_tmp)
+                wav_sha = _wav_sha(wav_tmp)
+                os.replace(wav_tmp, out_wav)
+            except BaseException:
+                wav_tmp.unlink(missing_ok=True)
+                raise
+    else:
+        wav_sha = _wav_sha(out_wav)
+    entry: dict[str, Any] = {
+        "key": item["key"],
+        "seed": first_seed + best.attempt,
+        "takes": best.attempt + 1,
+        "error": None,
+        "wav_sha": wav_sha,
+    }
+    if best.check:
+        entry["check"] = {k: best.check[k] for k in ("cer", "stretch", "flags", "heard")}
+    if listen:
+        entry["stress"] = record_stress(item["listen"], best.stress)
+    if best.audio_flags is not None:
+        entry["audio_flags"] = best.audio_flags
+    if best.rescue_step:
+        entry["rescue_step"] = best.rescue_step
+    if fallback_pending:
+        entry["fallback_pending"] = True
+    entry.update(attempts_run=timer.attempts, timing=timer.record())
+    # written after the WAV: an interrupted job leaves its finished lines for the next run
+    write_text_atomic(out_wav.with_suffix(".take.json"), json.dumps(entry, ensure_ascii=False))
+    return entry
+
+
 def run(job: dict[str, Any]) -> list[dict[str, Any]]:
     import torch
     import torchaudio
@@ -265,20 +351,18 @@ def run(job: dict[str, Any]) -> list[dict[str, Any]]:
         else None
     ref_seconds: dict[str, float] = {}
     results: list[dict[str, Any]] = []
+    still_flagged: list[dict[str, Any]] = []
     t0 = time.time()
-    for n, item in enumerate(job["items"], 1):
-        timer = LineTimer()
-        ref = item["ref_wav"]
-        if ref not in ref_seconds:
-            ref_seconds[ref] = sf.info(ref).duration
-        best: Take | None = None
-        listen = set(item.get("listen") or []) if listener else set()
-        first_seed = int(item.get("take_seed", 1234))
-        attempts = int(job.get("attempts", 3))
 
-        def judge(wav: np.ndarray, rate: int, attempt: int, step: str | None = None) -> bool:
-            """Check one take, keep it when it is the best so far; True when it needs no further take."""
-            nonlocal best
+    def make_judge(item: dict[str, Any], timer: LineTimer, listen: set[str], state: dict[str, Any]
+                   ) -> Callable[..., tuple[bool, bool]]:
+        def judge(wav: np.ndarray, rate: int, attempt: int, step: str | None = None, *,
+                  require_tier_gain: bool = False) -> tuple[bool, bool]:
+            """Check one take, keep it on strict improvement; returns ``(passed, improved)``.
+
+            With ``require_tier_gain=True`` (first cross-model win over ESpeech), the candidate must strictly
+            improve ``take_tier`` (clear text failure or lower acoustic defect tier) rather than winning on a tiny
+            score delta inside the same failure tier."""
             wav = np.asarray(wav, dtype=np.float32)
             check = None
             if recognizer:
@@ -328,10 +412,29 @@ def run(job: dict[str, Any]) -> list[dict[str, Any]]:
                 audio_bad = bool(retry_audio)
             text_bad = bool(check and (set(RETRY_FLAGS) & set(check["flags"]) or (retry_lost and lost)
                                        or wrong_words(stress)))
+            tier = take_tier(text_bad, audio_bad, audio_check, audio_error=audio_error)
             rank = take_rank(score, text_bad, audio_bad, audio_check, audio_error=audio_error)
-            if best is None or rank < best.rank:
-                best = Take(rank, wav, attempt, check, stress, audio_flags, step)
-            return not check or not (text_bad or (audio_check == "retry" and (audio_bad or audio_error)))
+            best = state["best"]
+            improved = best is None or (tier < best.tier if require_tier_gain else rank < best.rank)
+            if improved:
+                state["best"] = Take(rank, wav, attempt, check, stress, audio_flags, step, tier=tier)
+                state["rate"] = rate
+            passed = not check or not (text_bad or (audio_check == "retry" and (audio_bad or audio_error)))
+            return passed, improved
+
+        return judge
+
+    for n, item in enumerate(job["items"], 1):
+        timer = LineTimer()
+        ref = item["ref_wav"]
+        if ref not in ref_seconds:
+            ref_seconds[ref] = sf.info(ref).duration
+        state: dict[str, Any] = {"best": None, "rate": 24000}
+        listen = set(item.get("listen") or []) if listener else set()
+        first_seed = int(item.get("take_seed", 1234))
+        attempts = int(job.get("attempts", 3))
+        judge = make_judge(item, timer, listen, state)
+        next_attempt = attempts
 
         try:
             passed = False
@@ -345,7 +448,7 @@ def run(job: dict[str, Any]) -> list[dict[str, Any]]:
                     timer.attempts += 1
                     with timer.phase("sampling"):
                         wav, rate = synth.synthesize(ref, item["ref_text"], prefix + item["text"], nfe, fix)
-                passed = judge(wav, rate, attempt)
+                passed, _ = judge(wav, rate, attempt, None)
                 if passed:
                     break
             if job.get("rescue") and attempts > 1 and not passed:
@@ -355,6 +458,7 @@ def run(job: dict[str, Any]) -> list[dict[str, Any]]:
                     if step["ref_wav"] not in ref_seconds:
                         ref_seconds[step["ref_wav"]] = sf.info(step["ref_wav"]).duration
                     attempt = attempts + n_step
+                    next_attempt = attempt + 1
                     torch.manual_seed(first_seed + attempt)
                     nfe = int(job.get("nfe", 32))
                     fix = ref_seconds[step["ref_wav"]] + float(item["duration"]) + float(step["slack"])
@@ -363,27 +467,27 @@ def run(job: dict[str, Any]) -> list[dict[str, Any]]:
                     with timer.phase("sampling"):
                         wav, rate = synth.synthesize(step["ref_wav"], step["ref_text"], step["prefix"] + step["text"],
                                                      nfe, fix, **extra)
-                    if judge(wav, rate, attempt, step["name"]):
+                    passed, _ = judge(wav, rate, attempt, step["name"])
+                    if passed:
                         break
+            best = state["best"]
             assert best is not None
-            wav_tmp = Path(item["out_wav"]).with_name(f".{Path(item['out_wav']).name}.tmp")
-            with timer.phase("write"):
-                sf.write(str(wav_tmp), best.wav, rate, subtype="PCM_16", format="WAV")  # whole or not at all
-                fsync_file(wav_tmp)
-                os.replace(wav_tmp, item["out_wav"])
-            entry: dict[str, Any] = {"key": item["key"], "seed": first_seed + best.attempt, "takes": best.attempt + 1,
-                                     "error": None}
-            if best.check:
-                entry["check"] = {k: best.check[k] for k in ("cer", "stretch", "flags", "heard")}
-            if listen:
-                entry["stress"] = record(item["listen"], best.stress)
-            if best.audio_flags is not None:
-                entry["audio_flags"] = best.audio_flags
-            if best.rescue_step:
-                entry["rescue_step"] = best.rescue_step
-            entry.update(attempts_run=timer.attempts, timing=timer.record())
-            # written after the WAV: an interrupted job leaves its finished lines for the next run
-            write_text_atomic(Path(item["out_wav"]).with_suffix(".take.json"), json.dumps(entry, ensure_ascii=False))
+            will_fallback = bool(job.get("rescue_fallback") and attempts > 1 and not passed)
+            entry = _write_take_entry(
+                item, best, state["rate"], first_seed, listen, timer, record, fallback_pending=will_fallback,
+            )
+            if will_fallback:
+                timer.pause()
+                still_flagged.append({
+                    "result_idx": len(results),
+                    "item": item,
+                    "state": state,
+                    "timer": timer,
+                    "first_seed": first_seed,
+                    "next_attempt": next_attempt,
+                    "listen": listen,
+                    "judge": judge,
+                })
         except Exception as exc:  # noqa: BLE001 - recorded per line, never hidden
             entry = {"key": item["key"], "error": f"{type(exc).__name__}: {exc}"[:500], "attempts_run": timer.attempts,
                      "timing": timer.record()}
@@ -392,6 +496,102 @@ def run(job: dict[str, Any]) -> list[dict[str, Any]]:
             log.info("f5: %d/%d lines, %.1f s per line", n, len(job["items"]), (time.time() - t0) / n)
     if synth.split_lines:
         log.info("f5: %d takes made in several pieces (long text for the reference)", synth.split_lines)
+
+    # Optional lazy second-stage fallback (Misha24-10/F5-TTS_RUSSIAN v2, CC-BY-NC-4.0) strictly for lines
+    # that remained flagged after primary ESpeech attempts and rescue ladder.
+    if still_flagged:
+        fb_repo = str(job.get("rescue_fallback_model") or MISHA_REPO)
+        fb_ckpt = str(job.get("rescue_fallback_checkpoint") or MISHA_CHECKPOINT)
+        fb_vocab = str(job.get("rescue_fallback_vocab") or MISHA_VOCAB)
+        fb_attempts = max(1, int(job.get("rescue_fallback_attempts", MISHA_ATTEMPTS)))
+        log.info("f5: loading rescue fallback (%s) for %d still-flagged line(s)", fb_repo, len(still_flagged))
+        del synth, model
+        gc.collect()
+        if job.get("compile"):
+            dynamo = getattr(torch, "_dynamo", None)
+            if dynamo is not None and hasattr(dynamo, "reset"):
+                dynamo.reset()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        try:
+            fb_model = load_model(DiT, MODEL_CFG, hf_hub_download(fb_repo, fb_ckpt),
+                                  vocab_file=hf_hub_download(fb_repo, fb_vocab))
+            fb_synth = DirectF5Synthesizer(fb_model, vocoder, utils_infer, torch, torchaudio)
+        except Exception as exc:  # noqa: BLE001 - fallback failure must never lose primary takes
+            log.warning("f5: rescue fallback (%s) could not be loaded; keeping primary takes: %s", fb_repo, exc)
+            fb_synth = None
+        if fb_synth is None:
+            for pending in still_flagged:
+                try:
+                    results[pending["result_idx"]] = _write_take_entry(
+                        pending["item"], pending["state"]["best"], pending["state"]["rate"],
+                        pending["first_seed"], pending["listen"], pending["timer"], record,
+                        write_wav=False, fallback_pending=False,
+                    )
+                except Exception as fin_exc:  # noqa: BLE001 - keep primary entry even if metadata finalize fails
+                    log.warning("f5: could not finalize primary take for %s: %s", pending["item"]["key"], fin_exc)
+        else:
+            fb_improved = fb_clean = 0
+            for pending in still_flagged:
+                item = pending["item"]
+                state = pending["state"]
+                timer = pending["timer"]
+                first_seed = pending["first_seed"]
+                listen = pending["listen"]
+                judge = pending["judge"]
+                ref = item["ref_wav"]
+                primary_best, primary_rate = state["best"], state["rate"]
+                improved_any = False
+                cleaned_line = False
+                timer.resume()
+                try:
+                    try:
+                        for k in range(fb_attempts):
+                            attempt = pending["next_attempt"] + k
+                            torch.manual_seed(first_seed + attempt)
+                            nfe = int(job.get("nfe", 32))
+                            fix = ref_seconds[ref] + float(item["duration"]) + slack
+                            timer.attempts += 1
+                            with timer.phase("sampling"):
+                                wav, rate = fb_synth.synthesize(
+                                    ref, item["ref_text"], prefix + item["text"], nfe, fix,
+                                )
+                            passed, improved = judge(
+                                wav, rate, attempt, MISHA_STEP_NAME, require_tier_gain=not improved_any,
+                            )
+                            if improved:
+                                improved_any = True
+                            if passed:
+                                cleaned_line = True
+                                break
+                    except Exception as exc:  # noqa: BLE001 - keep best take so far on line error
+                        log.warning("f5: rescue fallback failed on %s; keeping best take so far: %s", item["key"], exc)
+                    try:
+                        results[pending["result_idx"]] = _write_take_entry(
+                            item, state["best"], state["rate"], first_seed, listen, timer, record,
+                            write_wav=improved_any, fallback_pending=False,
+                        )
+                    except Exception as write_exc:  # noqa: BLE001 - never abort batch or lose primary take on write error
+                        log.warning("f5: rescue fallback persistence failed on %s; keeping primary take: %s",
+                                    item["key"], write_exc)
+                        state["best"], state["rate"] = primary_best, primary_rate
+                        improved_any = False
+                        cleaned_line = False
+                        try:
+                            results[pending["result_idx"]] = _write_take_entry(
+                                item, primary_best, primary_rate, first_seed, listen, timer, record,
+                                write_wav=False, fallback_pending=False,
+                            )
+                        except Exception:  # noqa: BLE001 - primary entry already in results
+                            pass
+                    if improved_any:
+                        fb_improved += 1
+                    if cleaned_line:
+                        fb_clean += 1
+                finally:
+                    timer.pause()
+            log.info("f5: rescue fallback (%s) improved %d/%d flagged line(s) (%d clean)",
+                     fb_repo, fb_improved, len(still_flagged), fb_clean)
     timed = [r for r in results if "timing" in r]
     if timed:
         summary = summarize([r["timing"] for r in timed])

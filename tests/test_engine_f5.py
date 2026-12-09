@@ -299,5 +299,89 @@ def test_rescue_is_on_by_default_reaches_the_job_and_keeps_the_cache(tmp_path: P
     [result] = rescue.synthesize_many([PreparedText("c1", "a", "Прив+ет.", "ok")], tmp_path / "cache")
     plain.synthesize_many([PreparedText("c2", "b", "Пок+а.", "ok")], tmp_path / "cache2")
     assert jobs[0]["rescue"] is True and jobs[1]["rescue"] is False
+    assert jobs[0]["rescue_fallback"] is False and jobs[1]["rescue_fallback"] is False
     meta = json.loads(Path(result.path).with_suffix(".json").read_text(encoding="utf-8"))
     assert meta["rescue_step"] == "dur_plus" and meta["takes"] == 4
+
+    fb = F5Engine({
+        "voice": default, "python": str(python), "rescue_fallback": True, "rescue_fallback_attempts": 2,
+        "rescue_fallback_model": "org/custom-f5", "rescue_fallback_checkpoint": "ckpt.safetensors",
+        "rescue_fallback_vocab": "vocab.txt",
+    })
+    assert fb.rescue_fallback is True and fb.synth_identity() == rescue.synth_identity()
+    assert "rescue_fallback" not in fb.synth_identity()
+    fb.synthesize_many([PreparedText("c3", "c", "Здр+авствуй.", "ok")], tmp_path / "cache3")
+    assert jobs[2]["rescue_fallback"] is True and jobs[2]["rescue_fallback_attempts"] == 2
+    assert jobs[2]["rescue_fallback_model"] == "org/custom-f5"
+    assert jobs[2]["rescue_fallback_checkpoint"] == "ckpt.safetensors"
+    assert jobs[2]["rescue_fallback_vocab"] == "vocab.txt"
+
+    for bad_attempts in (0, -1, True):
+        with pytest.raises(ValueError, match="rescue_fallback_attempts"):
+            F5Engine({"voice": default, "python": str(python), "rescue_fallback_attempts": bad_attempts})
+
+
+def test_resume_rejects_fallback_pending_and_wav_sha_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from voiceover import engine_f5
+    from voiceover.engine import cache_key
+
+    python = tmp_path / "python"
+    python.write_text("")
+    default = _ref(tmp_path, "default")
+    fb = F5Engine({"voice": default, "python": str(python), "rescue_fallback": True})
+    cdir = tmp_path / "cache" / fb.synth_identity_sha()[:16]
+    cdir.mkdir(parents=True)
+    vkey = fb._voice_key(fb.voice)
+
+    # Line 1: interrupted before pass-2 fallback completed (fallback_pending=True)
+    text1 = "Первая строка."
+    k1 = cache_key(text1, vkey)
+    wav1 = cdir / f"{k1}.wav"
+    sf.write(str(wav1), np.full(24000, 0.1, dtype=np.float32), 24000)
+    (cdir / f"{k1}.take.json").write_text(json.dumps({
+        "key": k1, "seed": 1234, "takes": 1, "error": None,
+        "wav_sha": engine_f5._sha256_file(wav1)[:16], "fallback_pending": True,
+    }), encoding="utf-8")
+
+    # Line 2: torn write — WAV replaced, stale .take.json still holds old wav_sha
+    text2 = "Вторая строка."
+    k2 = cache_key(text2, vkey)
+    wav2 = cdir / f"{k2}.wav"
+    sf.write(str(wav2), np.full(24000, 0.2, dtype=np.float32), 24000)
+    (cdir / f"{k2}.take.json").write_text(json.dumps({
+        "key": k2, "seed": 1234, "takes": 1, "error": None, "wav_sha": "0000000000000000",
+    }), encoding="utf-8")
+
+    # Line 3: genuinely finalized take with matching wav_sha -> should be resumed!
+    text3 = "Третья строка."
+    k3 = cache_key(text3, vkey)
+    wav3 = cdir / f"{k3}.wav"
+    sf.write(str(wav3), np.full(24000, 0.3, dtype=np.float32), 24000)
+    (cdir / f"{k3}.take.json").write_text(json.dumps({
+        "key": k3, "seed": 1234, "takes": 1, "error": None,
+        "wav_sha": engine_f5._sha256_file(wav3)[:16],
+    }), encoding="utf-8")
+
+    sent_keys: list[str] = []
+
+    def fake_run_worker(env: str, args: list[str], log_path: Path, **kwargs: Any) -> None:
+        job = json.loads(Path(args[0]).read_text(encoding="utf-8"))
+        for item in job["items"]:
+            sent_keys.append(item["key"])
+            audio = np.zeros(24000, dtype=np.float32)
+            audio[2400:-2400] = 0.25
+            sf.write(item["out_wav"], audio, 24000)
+        Path(args[1]).write_text(json.dumps([{"key": i["key"], "error": None, "seed": 1240, "takes": 2}
+                                            for i in job["items"]]))
+
+    monkeypatch.setattr(engine_f5, "run_worker", fake_run_worker)
+    fb.synthesize_many([
+        PreparedText("c1", "a", text1, "ok"),
+        PreparedText("c2", "b", text2, "ok"),
+        PreparedText("c3", "c", text3, "ok"),
+    ], tmp_path / "cache")
+    assert set(sent_keys) == {k1, k2} and k3 not in sent_keys

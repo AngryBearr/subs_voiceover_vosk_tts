@@ -128,6 +128,24 @@ class F5Engine(VoskEngine):
         # On by default after M3 blind listening (30.11: 82% vs 47% on flagged lines, 90% on stress/controls). Like
         # audio_check not part of the cache identity: clean takes never run it, cached takes stay valid.
         self.rescue = bool(config.get("rescue", True))
+        # optional second-stage rescue fallback (Misha24-10/F5-TTS_RUSSIAN v2, CC-BY-NC-4.0): off by default, loaded
+        # lazily at batch end only for rare lines that stay flagged after ESpeech's rescue ladder. Not part of the
+        # cache identity: already-cached takes (including previously cached flagged ones) stay valid and are not
+        # invalidated when toggled; it applies when lines are synthesized.
+        self.rescue_fallback = bool(config.get("rescue_fallback", False))
+        fb_attempts_raw = config.get("rescue_fallback_attempts", 3)
+        if isinstance(fb_attempts_raw, bool) or not isinstance(fb_attempts_raw, int) or fb_attempts_raw < 1:
+            raise ValueError(f"F5 rescue_fallback_attempts must be a positive integer, got {fb_attempts_raw!r}")
+        self.rescue_fallback_attempts = fb_attempts_raw
+        self.rescue_fallback_model: str | None = (
+            str(config["rescue_fallback_model"]) if config.get("rescue_fallback_model") else None
+        )
+        self.rescue_fallback_checkpoint: str | None = (
+            str(config["rescue_fallback_checkpoint"]) if config.get("rescue_fallback_checkpoint") else None
+        )
+        self.rescue_fallback_vocab: str | None = (
+            str(config["rescue_fallback_vocab"]) if config.get("rescue_fallback_vocab") else None
+        )
         self.python = worker_python(ENV_WORKERS["f5"],
                                     Path(str(config.get("python", REPO_ROOT / "f5_env" / "bin" / "python"))))
         self.normalization = dict(config.get("normalization", {}))
@@ -225,9 +243,22 @@ class F5Engine(VoskEngine):
         resumed = 0  # lines an interrupted worker finished (WAV + take, no cache entry yet)
         for key, item in todo.items():
             take = cache_dir / f"{key}.take.json"
-            if take.exists() and Path(item["out_wav"]).exists():
+            wav_path = Path(item["out_wav"])
+            if take.exists() and wav_path.exists():
                 try:
-                    item["result"] = json.loads(take.read_text(encoding="utf-8"))
+                    meta = json.loads(take.read_text(encoding="utf-8"))
+                    if not isinstance(meta, dict):
+                        raise ValueError("take marker must be an object")
+                    if self.rescue_fallback and meta.get("fallback_pending"):
+                        # interrupted before pass-2 fallback completed: re-run this line cleanly
+                        take.unlink(missing_ok=True)
+                        continue
+                    expected_sha = meta.get("wav_sha")
+                    if expected_sha is not None and _sha256_file(wav_path)[:16] != expected_sha:
+                        # interrupted between WAV replace and metadata rewrite: never pair stale meta with new audio
+                        take.unlink(missing_ok=True)
+                        continue
+                    item["result"] = meta
                     resumed += 1
                 except (OSError, ValueError):  # half written when the computer stopped: this line is done again
                     take.unlink(missing_ok=True)
@@ -280,13 +311,40 @@ class F5Engine(VoskEngine):
             job.write_text(json.dumps({"model": self.repo, "nfe": self.nfe, "attempts": self.attempts,
                                        "device": self.device, "prefix": self.prefix, "slack_s": self.slack_s,
                                        "retry_lost_words": self.retry_lost_words, "compile": self.compile,
-                                       "audio_check": self.audio_check, "rescue": self.rescue, "trim": self.trim,
+                                       "audio_check": self.audio_check, "rescue": self.rescue,
+                                       "rescue_fallback": self.rescue_fallback,
+                                       **({"rescue_fallback_attempts": self.rescue_fallback_attempts}
+                                          if self.rescue_fallback else {}),
+                                       **({"rescue_fallback_model": self.rescue_fallback_model}
+                                          if self.rescue_fallback and self.rescue_fallback_model else {}),
+                                       **({"rescue_fallback_checkpoint": self.rescue_fallback_checkpoint}
+                                          if self.rescue_fallback and self.rescue_fallback_checkpoint else {}),
+                                       **({"rescue_fallback_vocab": self.rescue_fallback_vocab}
+                                          if self.rescue_fallback and self.rescue_fallback_vocab else {}),
+                                       "trim": self.trim,
                                        "items": items,
                                        "stats_path": str(cache_dir / "f5_timing.json")},
                                       ensure_ascii=False), encoding="utf-8")
+            done_keys: set[str] = set()
+
             def report_progress() -> None:
-                progress.tick(before + sum((cache_dir / f"{i['key']}.take.json").exists() for i in items),
-                              total, "lines")
+                for item in items:
+                    key = item["key"]
+                    if key in done_keys:
+                        continue
+                    take = cache_dir / f"{key}.take.json"
+                    if not take.exists():
+                        continue
+                    if not self.rescue_fallback:
+                        done_keys.add(key)
+                        continue
+                    try:
+                        meta = json.loads(take.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if isinstance(meta, dict) and not meta.get("fallback_pending"):
+                        done_keys.add(key)
+                progress.tick(before + len(done_keys), total, "lines")
 
             run_worker(ENV_WORKERS["f5"], [str(job), str(out)], log_path, python=self.python,
                        cwd=REPO_ROOT, on_poll=report_progress, poll_s=WORKER_POLL_S)

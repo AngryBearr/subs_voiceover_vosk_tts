@@ -121,6 +121,7 @@
              "resolve_gender_by_voice": true,
              "nfe": 32, "target_syl_per_sec": 5.0,
              "rescue": true,
+             "rescue_fallback": false,
              "sample_rate": 24000}
     },
     "policy": {"base_syl_per_sec": 5.0, "target_lag_ms": 250, "weight_early": 5.0},

@@ -179,6 +179,9 @@ def test_f5_rescue_setting_reaches_the_engine_config_and_is_on(tmp_path: Path,
 
     stt = json.loads((ROOT / "stt_config.json").read_text(encoding="utf-8"))
     assert stt["voiceover"]["engines"]["f5"]["rescue"] is True
+    assert stt["voiceover"]["engines"]["f5"]["rescue_fallback"] is False
+    with pytest.raises(ValueError, match="rescue_fallback"):
+        config.validate_config({"voiceover": {"engines": {"f5": {"rescue_fallback": "yes"}}}})
     # a temporary donor library: never the models/espeech_donors of this machine
     monkeypatch.setattr(donor_cast, "active_embedding_sha256", lambda *args, **kwargs: "")
     stt["voiceover"]["engines"]["f5"]["donors_dir"] = str(make_library(tmp_path / "lib" / "espeech_donors"))
@@ -266,3 +269,33 @@ def test_gender_guard_and_reconcile_flags_require_bools(section: str, key: str) 
         broken = {**resolved, section: {**resolved.get(section, {}), key: bad}}
         with pytest.raises(ValueError, match=f"{section}\\.{key}"):
             config.validate_config(broken)
+
+
+def test_f5_rescue_fallback_config_validation() -> None:
+    base = json.loads((ROOT / "stt_config.json").read_text(encoding="utf-8"))
+    resolved, _ = config.resolve_config_layers([("base", base)])
+    assert resolved["voiceover"]["engines"]["f5"]["rescue_fallback"] is False
+
+    def with_f5(**extra: object) -> dict[str, object]:
+        vo = dict(resolved["voiceover"])
+        engines = dict(vo["engines"])
+        engines["f5"] = {**engines["f5"], **extra}
+        vo["engines"] = engines
+        return {**resolved, "voiceover": vo}
+
+    config.validate_config(with_f5(
+        rescue_fallback=True, rescue_fallback_attempts=3,
+        rescue_fallback_model="Misha24-10/F5-TTS_RUSSIAN",
+        rescue_fallback_checkpoint="F5TTS_v1_Base_v2/model_last_inference.safetensors",
+        rescue_fallback_vocab="F5TTS_v1_Base/vocab.txt",
+    ))
+    for bad in ("true", 1, []):
+        with pytest.raises(ValueError, match="rescue_fallback"):
+            config.validate_config(with_f5(rescue_fallback=bad))
+    for bad in (0, -2, True, "3"):
+        with pytest.raises(ValueError, match="rescue_fallback_attempts"):
+            config.validate_config(with_f5(rescue_fallback_attempts=bad))
+    for key in ("rescue_fallback_model", "rescue_fallback_checkpoint", "rescue_fallback_vocab"):
+        for bad in ("", "   ", 123):
+            with pytest.raises(ValueError, match=key):
+                config.validate_config(with_f5(**{key: bad}))
