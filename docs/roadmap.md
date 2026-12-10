@@ -77,34 +77,34 @@ Branch `feat/zero-teratts-wave-1` (from `origin/develop @ b089120`); details and
 - **Skipped on data:** the pre-translate structural `cluster_split` (0 first-person translation gender errors in
   all 2,988 lines; the remaining 162 donor lines are `<1 s` tails and cameos).
 
-### M8: emotional character voiceover — paused after Wave 0A–0E (08.12.2026)
+### M8: emotional character voiceover — closed for now after Waves 0A–0H & consilium (10.12.2026)
 
-Full measurements, failure modes, and blind-listening breakdown are recorded in `docs/experiments.md` (section
-"Emotional character voiceover (M8 Wave 0A–0E, 07–08.12.2026)") and `docs/history.md`; research harnesses live in
-`research/exp_m8_w0*.py` (zero production code modified).
+Full measurements, failure modes, blind-listening breakdown, and the post-0H 3-model consilium are recorded in
+`docs/experiments.md` (section "Emotional character voiceover (M8 Wave 0A–0H, 07–10.12.2026)"); Waves 0A–0E are also
+logged in `docs/history.md`. Research harnesses live in `research/exp_m8_w0*.py` and `research/w0h_steer_worker.py`
+(zero production code modified).
 
-- **Summary verdict:**
-  - **0A (`RU studio -> ESpeech`)**: ESpeech transfers `60.9%` arousal cleanly with `0.000` CER and `0%` stress errors.
+- **Summary verdict (Waves 0A–0E, 07–08.12.2026):**
+  - **0A (`RU studio -> ESpeech`)**: ESpeech transfers `60.9%` arousal cleanly (`0.000` CER, `0%` stress errors), but
+    foreign donor timbre failed continuity (`continuity_delta -0.167`).
   - **0B (`real EN screams -> X-Voice cfg=3.2 -> ESpeech`)**: rejected by ear (`+13..+15 st` octave distortion);
     `D_best_take` (calm ref, 4 seeds) kept only `8%` arousal.
-  - **0C–0D (18-scene video-synced blind listening, 6 chars / 5 emotions, `output/exp_m8_w0/w0d_blind/blind_pack/results_decoded.md`)**:
+  - **0C–0D (18-scene video-synced blind listening, `output/exp_m8_w0/w0d_blind/blind_pack/results_decoded.md`)**:
     `Fish_bypass_ESpeech` **81%** (`4W/7T/5L` vs M7), current prod **`M7_calm` 81%** (`15/18` «Попал в эмоцию»),
-    `Fish_direct_RU` **69%** (`#1` on `whisper` 92% & real sighs/shouts, but inconsistent/flat & no `fix_duration`),
-    3-hop `IndexTTS_vec -> X-Voice -> ESpeech` **69%** (`2W/4T/7L`, emotion praised but rejected for muffled/echo/robotic
-    3-hop artifacts). Pre-registered shipping bar (`>=60%` wins over M7) was not met.
-  - **0E (`Step-Audio-EditX` in-place Russian audio editing, `output/exp_m8_w0/w0e_step_editx/smoke/smoke_report.md`)**:
-    **hard NO-GO** — English control worked cleanly (`cos 0.75`, `Δ+0.13`), but Russian was garbled (`CER 0.00 -> 0.20–0.44`,
-    `1.2–1.6×` longer; upstream does not support Russian yet).
-- **Reopen condition:** revisit M8 only when an open-weights **native Russian** emotional TTS (with stress & duration
-  control) or a **Russian-capable** in-place audio editor becomes available locally on <=16 GB VRAM. Waves 1–4 remain
-  designed (`m8_emotions_roadmap` / `docs/experiments.md`) and deferred until then.
-- **Approved next research sequence (09.12.2026): `Wave 0F -> Wave 0G -> conditional 0H`**, full handoff plan in
-  `docs/m8_emotions_wave0fg_plan.md`. Two targeted probes on the gaps 0D left: **0F** whisper (`Fish_direct_RU` 92%
-  vs `M7_calm` 83%): Russian whisper donor -> ESpeech, WORLD-vocoder whisper over `M7_calm`, `atempo`-fitted Fish
-  whisper; **0G** "emotional reference factory": studio Russian emotional donor clips converted once per hero x
-  emotion into the hero's timbre with Seed-VC v1/v2 (target = hero's calm Russian ref), then used as the ESpeech
-  reference (fixes 0A's `continuity_delta -0.167`); **0H** EmoSteer-style activation steering in the ESpeech DiT only
-  if 0G gives emotion but loses the voice, and only with the user's OK. Research-only, no production code changes.
+    `Fish_direct_RU` **69%** (`#1` on `whisper` 92%), 3-hop `IndexTTS_vec` **69%** (muffled/echo/robotic).
+  - **0E (`Step-Audio-EditX`)**: **hard NO-GO** for Russian (`CER 0.20–0.44`).
+- **Wave 0F–0H verdicts (10.12.2026, `docs/m8_emotions_wave0fg_plan.md`):**
+  - **0F (whisper suite, `output/exp_m8_w0/w0f_whisper/blind_pack/results_decoded.md`, 6/6 rated):**
+    - **`0F-1` (Dialogs studio whisper -> ESpeech, `0` new weights): #1 by ear (`92%` on whisper, `4W/0T/0L` vs `M7_calm`, `6/6` «Настоящий шёпот»)** — donor timbre shift (`cos_hero ≈ 0`) rated acceptable; also whispered on the 2 neutral controls; fixed `-40 dBFS` trim clipped «Как стыдно» on `g15` (proposed `-55 dBFS` threshold tested only in 0H harness, not changed in production).
+    - **`0F-3` (Fish + `atempo`): #2 (`85%` whisper, `4W/0T/0L` vs `M7_calm`)** — cleaner voice, softer whisper, heavy 4B model footprint.
+    - **`0F-2` (WORLD vocoder `tilt_high`): HARD REJECT (`0%`, `0W/0T/6L` + `0W/0T/3L` in 0G = 9/9 «робот»)** despite passing objective checks (partly by construction; `g15` `1.60/1.58 s` cleared `0.3 s` allowance).
+  - **0G (Seed-VC reference factory, `output/exp_m8_w0/w0g_ref_factory/blind_pack/results_decoded.md`, 11/11 rated):**
+    - **`seedvc_v1` vs `M7_calm`: NO-GO by ear (`0W/8T/0L`, `88%` vs `88%` on the 8 shared scenes; `M7_calm` `91%` overall includes 3 WORLD-only whisper scenes)** — hero voice preserved well, but Seed-VC flattened emotion to **3 vs 3** parity on «Попал в эмоцию» (`angry` 1 vs 2, `sad` 2 vs 1; `neutral` Rick `g09` added distortion) and re-voiced `whisper` donors (`0.00–0.15 -> 0.25–0.41`). Temporary folders `tmp_seedvc` (`9.5 GB`) and `tmp_world_env` (`74 MB`) deleted after user approval.
+  - **0H (`EmoSteer-TTS` activation steering inside ESpeech DiT, `arXiv:2508.03543`, `output/exp_m8_w0/w0h_steer/report_0h.md`, `0` new weights, `14m 57s` wall time / ~11 min GPU synthesis; run at user request to complete Phase 3):**
+    - **Pre-registered objective gate: NO-GO** (no `blind_pack` built automatically). `s_hat` outscored `v_mean` on all 3 emotions (`s_hat` clean vs `v_mean` dirty on `angry`/`whisper`, reversed on `sad`; `whisper` mix used 13 tokens).
+    - **`angry` / `sad`:** `angry` at `a=0.5` was weak (`28%`, `GigaAM Δ 0.000`) and at `a=1.0` hit `42%` audeering transfer coinciding with lower `voiced 0.56 -> 0.27`, `RMS -23.9 -> -31.2 dBFS`, `cos_hero 0.407`, `cont -0.084`, and `g06` collapsing to raw silence (`-87 dBFS`); `sad` dropped arousal smoothly (`0.687 -> 0.330`) with identity drift (`cos_hero 0.388 -> 0.170`).
+    - **`whisper a=0.5` near-miss:** missed ONLY `continuity >= -0.050` by `0.001` (`-0.051`) on untouched hero `calm_ru_wav`, passing median `cos_hero 0.468` (Rick `0.352`, Genevieve `0.353`), `cos_M7 0.766`, `voiced 0.18 vs 0.56`, `RMS -30.7 vs -23.9 dBFS`, `CER 0.000`, `0/4` stress errors, `0` defects, `0` overflows (no matched fixed-seed `α=0` control).
+  - **Status:** closed for now (unanimous **3–0** recommendation from post-0H consilium of `Claude Fable 5.2`, `GPT-6 Astra`, and `GPT-6.2 Astra` at high reasoning) — production stays on standard `M7_calm` voicing (including whispers). Reopen only after a 1-hour donor `calm` vs `energetic` mix upper-bound check or if a substantially stronger native Russian expressive model appears.
 
 ## Remaining generic voices (mostly closed by M7)
 
