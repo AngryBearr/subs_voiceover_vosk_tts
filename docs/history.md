@@ -9,6 +9,30 @@ What comes after the current pipeline (`docs/stt_local.md`). Numbers are from S2
 The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `models/fireredtts3`,
 ...) were deleted on 29.10.2026; what each showed is summed up in `docs/experiments.md`.
 
+## M8 emotional character voiceover: Waves 0L–0M and final closure (11.12.2026)
+
+Ran the real multi-mood pivot from the 0K closeout on branch `feat/m8-emotions-wave-0f-0g` (zero production code
+modified; harnesses archived in `research/exp_m8_w0l_multimood.py` and `research/exp_m8_w0m_final_vc.py`; detailed
+tables in `docs/experiments.md`):
+
+- **0L (`Actor_multimood`, blind 10/10):** `Dialogs` studio actors `D`/`M`/`S` (`11` mood clips) through untouched
+  production `ESpeech` (`prod_retry`, `-55 dBFS` whisper trim). `CER 0.000`, `0/4` homographs, `GigaAM angry 0.96`,
+  foreign voice `cos_hero 0.33`. Blind: **`Actor_multimood` `89%`** (`9/9` #1 incl. 2 all-way ties; `5W/4T/0L` vs
+  `M7_calm`, `7W/2T/0L` vs `Actor_calm`), `M7_calm` `55%`, `Actor_calm` `55%`; «Чужой голос» `5` tags. `ESpeech` can
+  act in the `-12 dB` mix; the remaining blocker is the hero timbre.
+- **0M (final-take VC into the hero's `calm_ru_wav`, blind 9/9 × 5 arms):** `VC_SeedF0` (Seed-VC `44.1 kHz` F0 DiT,
+  per-hero semitone shift) passed all `15/15` automatic gates (`cos_hero 0.80` angry, `f0_corr 0.943`, `0` defects);
+  `VC_SeedV1` and `VC_OpenVoice` failed gates; on neutral control `g18`, every VC arm dropped «Оззи» (`CER
+  0.036–0.073`). Blind: `M7_calm` `83%`, `Actor_multimood` `83%` (`3W/3T/3L`, `3/3` notes: voice not like the
+  original), `VC_SeedV1` `72%`, `VC_SeedF0` `64%` (`1W/1T/7L`), `VC_OpenVoice` `56%`.
+- **Verdict: NO-SHIP, M8 closed for the current TTS/VC generation.** Production keeps `M7_calm`. Unconverted studio
+  acting broke hero voice continuity in listening (only 3 multi-mood Russian speakers `D`/`M`/`S` were available in the
+  tested `Dialogs` corpus); zero-shot VC restored hero similarity on objective metrics, yet all three VC arms lost to
+  clean direct `M7_calm` by ear. Reopen only for a Russian-native TTS that disentangles identity from emotion in one
+  pass (no VC) with explicit stress support. Temporary directories (`tmp_seedvc` `9.0 GB`, `tmp_openvoice` `296 MB`,
+  `output/exp_m8_w0l_multimood` `213 MB`, `output/exp_m8_w0m_final_vc` `130 MB`, `output/run_w0m.log` `4 KB`) removed
+  on 11.12.2026 after user approval.
+
 ## M8 emotional character voiceover research: Waves 0F–0K closeout (10–11.12.2026)
 
 Completed Waves `0F–0K` on branch `feat/m8-emotions-wave-0f-0g` (zero production code modified; research harnesses

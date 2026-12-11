@@ -1,9 +1,9 @@
 # M8 follow-up plan: Wave 0F (whisper) -> Wave 0G (reference factory) -> conditional Wave 0H (steering)
 
-> **ARCHIVED / COMPLETED (11.12.2026):** Waves 0F, 0G, 0H (and follow-up moonshot Waves 0I–0K) were all executed and
-> closed out; raw outputs in `output/exp_m8_w0/` and temporary dirs (`tmp_world_env`, `tmp_seedvc`, `tmp_zonos3`,
-> `models/dialogs_ru_raw`) were deleted on 10–11.12.2026. Final metrics, blind-listening verdicts, and the new
-> real-emotion-bank roadmap direction are recorded in `docs/experiments.md`, `docs/history.md`, and `docs/roadmap.md`.
+> **ARCHIVED / COMPLETED (11.12.2026):** Waves 0F, 0G, 0H (and follow-up Waves 0I–0M) were all executed and
+> closed out (final verdict: NO-SHIP; production stays on `M7_calm`); raw outputs and temporary tool dirs were deleted
+> on 10–11.12.2026. Final metrics, blind-listening verdicts, and the closure record are in `docs/experiments.md`,
+> `docs/history.md`, and `docs/roadmap.md`.
 
 Original handoff plan (09.12.2026): This file was a
 self-contained handoff for a fresh orchestrator thread: every path, scene id and command below was checked on disk
