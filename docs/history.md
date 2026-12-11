@@ -9,6 +9,44 @@ What comes after the current pipeline (`docs/stt_local.md`). Numbers are from S2
 The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `models/fireredtts3`,
 ...) were deleted on 29.10.2026; what each showed is summed up in `docs/experiments.md`.
 
+## M8 emotional character voiceover research: Waves 0F–0K closeout (10–11.12.2026)
+
+Completed Waves `0F–0K` on branch `feat/m8-emotions-wave-0f-0g` (zero production code modified; research harnesses
+archived in `research/exp_m8_w0f_whisper.py`, `w0g_ref_factory.py`, `w0h_steer.py` + `w0h_steer_worker.py`,
+`w0i_flowedit.py` + `w0i_flowedit_worker.py`, `w0j_zonos3.py` + `w0j_zonos3_worker.py`, `w0k_showdown.py` +
+`w0k_ode_worker.py`; detailed tables in `docs/experiments.md`):
+
+- **0F (whisper suite, blind 6/6):** `0F-1` (Dialogs studio whisper -> `ESpeech`, `0` new weights) won #1 by ear
+  (`92%` whisper, `4W/0T/0L` vs `M7_calm`, `6/6` «Настоящий шёпот», identified `-40 dBFS` trim clipping on `g15`);
+  `0F-3` (`Fish + atempo`) #2 (`76%` overall, `85%` whisper); `0F-2` (`WORLD` vocoder `tilt_high`) hard-rejected (`0%`, 9/9 «робот» across 0F+0G).
+  User deferred whisper-only production complexity.
+- **0G (`Seed-VC v1/v2` reference factory -> `ESpeech`, blind 11/11):** `seedvc_v1` passed objective gate on `angry`
+  (`cos_hero 0.466`, `43%` transfer, `0/4` homographs), failed `whisper` (re-voiced donors), and tied `M7_calm` on ear
+  (`88%` vs `88%`, `0W/8T/0L`, «Попал в эмоцию» 3 vs 3) — flattened emotion to parity.
+- **0H (`EmoSteer-TTS` activation steering inside `ESpeech` DiT, `arXiv:2508.03543`):** objective NO-GO (`angry`
+  pushed voicing/loudness down with `GigaAM Δ 0.000` and `g06` collapsing to `-87 dBFS`; `sad` drifted identity;
+  `whisper a=0.5` missed `continuity >= -0.050` by `0.001` at `-0.051`). Post-0H 3-model consilium (`Claude Fable 5.2`,
+  `GPT-6 Astra`, `GPT-6.2 Astra`, high reasoning) recommended **3–0** closing M8 or running a 1-hour real-donor
+  `calm` vs `energetic` mix upper-bound check before further work; user requested one deeper moonshot sprint (`0I–0K`).
+- **0I (zero-training ODE surgery inside `ESpeech`, blind 8/8):** bit-exact custom Euler loop (`equiv_check 0.000000`).
+  Blind: `M7_calm` `100%`, `FE_calm` `67%` (`0/8` defects, emotion/pauses praised on 6/8, lost on donor F0 shift &
+  missing late hero polish), `SKETCH` `33%` (cross-speaker DTW drift), `INV_4c` `0%` (8/8 flanger dead end).
+- **0J (`ZONOS3-Mini` Apache 2.0, blind 8/8):** `M7_calm` `100%`, `Z3_patch` `53%` (`0/5` defects, tied #1 on `g01`
+  where right edge hit `-74 dB` silence, seams/F0 drop on 4/5 mid-word splices), `Z3_direct` `27%` (foreign accent +
+  `4/4` homographs + `3/12` overflows, tied #1 on `g06` sad), `Z3_ESpeech_emo` `25%` (`5/5` angry/excited falsetto from
+  collinear stacked controls vs tied #1 `3/3` on `g06` sad).
+- **0K (fixed rematch & hybrid showdown after 3-subagent audit, blind 8/8):** fixed audited 0I/0J issues (`0`
+  automatic defect flags, `0` overflows, `0/4` homographs across all 4 arms). Blind: **`M7_calm` `92%`** (`8/8` #1), **`K3` (`ESpeech_inpaint`,
+  native F5 `edit_mask`) `87%`** (`5/5` ties, zero seams, barely distinguishable on `4/5`), **`K4` (`M7_pause_dyn`)
+  `83%`** (`6/8` ties), **`K1` (`Z3_ESpeech_v2`, `speaker_cfg_scale=1.35`, `F0<=+4 st` gate) `65%`** (`0/4` #1),
+  **`K2` (`FE_psola`) `57%`** (`1/7` #1).
+- **Verdict & pivot:** closed synthetic/zero-shot emotion fabrication from a single calm clip across all 11 waves
+  (`0A–0K`). Production remains on `M7_calm`. Next direction added to `docs/roadmap.md`: collecting real multi-mood
+  Russian emotional voice banks (`calm`/`energetic`/`sad`/`whisper` of the same human speaker) so `ESpeech` uses real
+  acting rather than trying to invent emotion from a flat clone. Temporary directories (`tmp_seedvc` `9.5 GB`,
+  `tmp_world_env` `74 MB`, `tmp_zonos3` `19 GB`, `output/exp_m8_w0` `2.1 GB`, `models/dialogs_ru_raw` `52 MB`) removed
+  after user approval.
+
 ## Model Radar A→B→C execution: speaker embedders, opt-in Misha F5 v2 fallback, GigaAM Multilingual v2 (09.12.2026)
 
 - **A — Unseen 6-episode speaker embedding benchmark (`output/exp_radar_20261209/embedder_report.md`, `viterbi_report.md`):**

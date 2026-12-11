@@ -77,12 +77,12 @@ Branch `feat/zero-teratts-wave-1` (from `origin/develop @ b089120`); details and
 - **Skipped on data:** the pre-translate structural `cluster_split` (0 first-person translation gender errors in
   all 2,988 lines; the remaining 162 donor lines are `<1 s` tails and cameos).
 
-### M8: emotional character voiceover — closed for now after Waves 0A–0H & consilium (10.12.2026)
+### M8: emotional character voiceover — synthetic emotion waves (`0A–0K`) closed; pivot to real multi-mood emotion banks (11.12.2026)
 
-Full measurements, failure modes, blind-listening breakdown, and the post-0H 3-model consilium are recorded in
-`docs/experiments.md` (section "Emotional character voiceover (M8 Wave 0A–0H, 07–10.12.2026)"); Waves 0A–0E are also
-logged in `docs/history.md`. Research harnesses live in `research/exp_m8_w0*.py` and `research/w0h_steer_worker.py`
-(zero production code modified).
+Full measurements, failure modes, and all blind-listening verdicts are recorded in `docs/experiments.md` (section
+"Emotional character voiceover (M8 Wave 0A–0K, 07–11.12.2026)") and `docs/history.md`. Research harnesses are archived
+in `research/exp_m8_w0*.py` and `research/w0*_worker.py` (zero production code modified; raw `output/exp_m8_w0/` artifacts
+were deleted 11.12.2026 after closeout).
 
 - **Summary verdict (Waves 0A–0E, 07–08.12.2026):**
   - **0A (`RU studio -> ESpeech`)**: ESpeech transfers `60.9%` arousal cleanly (`0.000` CER, `0%` stress errors), but
@@ -104,7 +104,20 @@ logged in `docs/history.md`. Research harnesses live in `research/exp_m8_w0*.py`
     - **Pre-registered objective gate: NO-GO** (no `blind_pack` built automatically). `s_hat` outscored `v_mean` on all 3 emotions (`s_hat` clean vs `v_mean` dirty on `angry`/`whisper`, reversed on `sad`; `whisper` mix used 13 tokens).
     - **`angry` / `sad`:** `angry` at `a=0.5` was weak (`28%`, `GigaAM Δ 0.000`) and at `a=1.0` hit `42%` audeering transfer coinciding with lower `voiced 0.56 -> 0.27`, `RMS -23.9 -> -31.2 dBFS`, `cos_hero 0.407`, `cont -0.084`, and `g06` collapsing to raw silence (`-87 dBFS`); `sad` dropped arousal smoothly (`0.687 -> 0.330`) with identity drift (`cos_hero 0.388 -> 0.170`).
     - **`whisper a=0.5` near-miss:** missed ONLY `continuity >= -0.050` by `0.001` (`-0.051`) on untouched hero `calm_ru_wav`, passing median `cos_hero 0.468` (Rick `0.352`, Genevieve `0.353`), `cos_M7 0.766`, `voiced 0.18 vs 0.56`, `RMS -30.7 vs -23.9 dBFS`, `CER 0.000`, `0/4` stress errors, `0` defects, `0` overflows (no matched fixed-seed `α=0` control).
-  - **Status:** closed for now (unanimous **3–0** recommendation from post-0H consilium of `Claude Fable 5.2`, `GPT-6 Astra`, and `GPT-6.2 Astra` at high reasoning) — production stays on standard `M7_calm` voicing (including whispers). Reopen only after a 1-hour donor `calm` vs `energetic` mix upper-bound check or if a substantially stronger native Russian expressive model appears.
+  - **Wave 0I–0J blind verdicts & 3-subagent audit (11.12.2026):**
+    - **0I blind (8/8):** `M7_calm` `100%`, **`FE_calm` `67%`** (`0/8` defects, emotion/pauses praised on 6/8, lost on donor F0 shift `-6..+5 st` & missing late hero polish), `SKETCH` `33%` (`3/8` defects, cross-speaker DTW drift), `INV_4c` `0%` (`8/8` flanger dead end); audit also caught energetic donor applied even on sad/neutral lines.
+    - **0J blind (8/8):** `M7_calm` `100%`, **`Z3_patch` `53%`** (`0/5` defects, tied #1 `4/4` on `g01` where right edge hit `-74 dB` silence, seams/F0 cliff on 4/5 mid-word splices), `Z3_direct` `27%` (foreign accent + `4/4` homographs, tied #1 on `g06` sad), `Z3_ESpeech_emo` `25%` (`5/5` angry/excited falsetto defect from stacked collinear controls vs **tied #1 `3/3` on `g06` sad**).
+  - **Wave 0K — fixed rematch & hybrid showdown (`6m 27s` wall time; blind 8/8 decoded 11.12.2026):**
+    - Fixed audited 0I/0J issues (`0` automatic defect flags, `0` overflows, `0/4` homographs across all 4 arms; neutral `g18` explicit passthrough on `K1–K3`, processed on `K4`): **`K1` (`Z3_ESpeech_v2`)** (`speaker_cfg_scale=1.35`, single-axis + shortened `steer_release`, `-23 LUFS`, strict `F0<=+4 st` & `cos>=0.40` gate), **`K2` (`K2a_FE_psola`)** (PSOLA pitch-matched donor + `t_start=0.05` + `t_stop=0.85` hero ODE + `n_avg=2` + sad donor), **`K3` (`K3a_ESpeech_inpaint`)** (native F5 `edit_mask` on `5/5` silence-bounded spans, single Vocos decode), **`K4` (`M7_pause_dyn`)** (natural pauses + original loudness contour).
+    - **Blind verdict (8/8): NO-GO for shipping** — **`M7_calm` 92%** (`8/8` #1), **`K3` 87%** (`5/5` ties; seams gone, but barely distinguishable from `M7_calm` on `4/5` scenes), **`K4` 83%** (`6/8` ties; pauses didn't change delivery), **`K1` 65%** (`0/4` #1; falsetto fixed vs 0J `25%`, still too flat or off-voice on angry `g07`), **`K2` 57%** (`1/7` #1; tone artifacts / dropped word on `g02`/`g07`/`g08`).
+  - **Closed verdict on synthetic / zero-shot emotions (Waves `0A–0K`):** fabricating emotions out of a single flat calm clone (`X-Voice`, `IndexTTS`, `Fish`, `Step-Audio-EditX`, `WORLD`, `Seed-VC`, `EmoSteer-TTS`, `FlowEdit`/`SKETCH`/`INV_4c`, `ZONOS3-Mini` factory/direct/patch, `ESpeech edit_mask`) is **closed** — do not repeat these approaches unless a new native Russian expressive TTS model appears (with `+` stress control, `fix_duration`, and disentangled emotion/identity). Production stays on `M7_calm`.
+
+- **Next M8 direction — collecting real multi-mood emotional references for hero voicing (user-prioritized, 11.12.2026):**
+  Instead of trying to synthesize fake emotions out of one calm sample, lean on what **Wave 0A already proved works natively inside `ESpeech`**: given **genuine same-speaker Russian emotional recordings**, `ESpeech` transfers **`60.9%` arousal cleanly with `0.000` CER, `0%` homograph stress errors, `0` defects, and exact timing** (zero new models, zero VC/ODE artifacts).
+  - **Core concept — real multi-mood emotion bank per voice (`calm`, `energetic`/`angry`, `sad`, `excited`, `whisper`):**
+    1. **Curated multi-mood Russian voice-actor bank (`models/espeech_donors` multi-mood expansion):** expand our existing 62-donor studio bank (35 speakers currently have `calm` + `energetic` pairs under schema `espeech-donors-v2`) into a richer multi-mood bank harvested from real Russian expressive sources (audiobooks, Russian drama/dubbing datasets, `Dialogs`, expressive podcasts), where every actor has **3–5 genuine mood clips of the same human voice**. Cast show characters (or opt-in hero profiles) to their closest multi-mood Russian actor by gender, pitch, and timbre so lines switch cleanly between genuine human emotions instead of sounding flat.
+    2. **Real mood-clip harvesting across episodes/seasons:** collect mood-labeled clean reference pools per recurring character (tagged by acoustic arousal/valence/voicing + subtitle/LLM cue mood) whenever authentic multi-mood recordings exist for that voice, so `ESpeech` selects the matching genuine clip per line (`neutral` -> calm ref, `angry`/`excited` -> energetic ref, `sad` -> sad ref, `whisper` -> whisper ref with softer `-55 dBFS` whisper edge trim).
+  - **First low-cost validation step (before building a large bank):** re-fetch `Dialogs` `D`/`M`/`S` multi-mood clips (`models/dialogs_ru_raw` was cleaned up 11.12.2026) and run a ~1-hour **8-scene video-synced blind A/B** pitting current `M7_calm` (1 flat X-Voice clone) against **100% genuine same-speaker multi-mood Russian studio donors** switching real `calm`/`energetic`/`sad`/`whisper` clips through untouched `ESpeech` — to verify by ear whether real multi-mood Russian acting beats single-clip English-to-Russian cloning in real mixes!
 
 ## Remaining generic voices (mostly closed by M7)
 
