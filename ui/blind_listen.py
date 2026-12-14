@@ -22,7 +22,8 @@ which the server imports only inside the explicit ``POST /api/decode`` request (
     {
       "schema": "blind_pack/1",
       "title": "ESpeech steps", "description": "what to listen for",
-      "mode": "comparison",            # or "single": every variant rated on its own fixed scale
+      "mode": "comparison",            # or "single": every variant rated on its own fixed scale,
+                                       # or "label": one clip per group labelled with categories (below)
       "scale": {"min": 1, "max": null, # null = number of variants in the group (comparison default)
                 "labels": {"1": "хуже всех"}},
       "tags": ["Обрыв", "Шум/хвост"],   # optional quick defect tags (single mode default: DEFAULT_TAGS)
@@ -35,6 +36,24 @@ which the server imports only inside the explicit ``POST /api/decode`` request (
          "variants": [{"id": "A", "file": "g01/A.wav"}, {"id": "B", "file": "g01/B.wav"}]}
       ]
     }
+
+**Label mode** (``"mode": "label"``): every group is one clip (``"video"`` and/or ``"audio"``; ``"variants"`` and
+``"references"`` may be empty) labelled with one of ``label_config.choices`` (Phase 1: the emotion; Phase 2: a
+verdict on a model claim shown in ``"claim"``), an optional second choice (``allow_alt``), an intensity, delivery
+tags or "unclear"::
+
+    "label_config": {"primary_label": "Основная эмоция",
+                     "choices": [{"id": "anger", "label": "Злость", "key": "1", "skip_intensity": false}],
+                     "intensity_label": "Сила", "intensity_choices": [{"id": 1, "label": "слабо", "key": "q"}],
+                     "delivery_label": "Подача", "delivery_tags": [{"id": "tense", "label": "Напряжённо"}],
+                     "allow_alt": false, "allow_unclear": true, "hide_text_by_default": true},
+    "groups": [{"id": "c01", "title": "Клип 1", "text": "", "claim": null,
+                "hidden_text": {"orig": "...", "ru": "..."}, "target_window": {"start_s": 1.7, "end_s": 4.2},
+                "video": "c01/clip.mp4", "audio": null, "variants": [], "references": []}]
+
+A label rating is ``{"core", "alt", "intensity", "delivery": [...], "unclear", "text_shown", "note", "listened",
+"plays"}``; ``text_shown``, ``listened`` and ``plays`` never go back once saved. Its key (``decode_mode`` "gold" or
+"verify", per clip ``bucket``/``show``/``repeat_of``/``models``/``is_trap``) is described in :mod:`ui.blind_decode`.
 
 The matching key (schema ``blind_key/1``) is ``{"schema": "blind_key/1", "legend": {name: text},
 "groups": {group_id: {"facets": {...}, "variants": {blind_id: {"name": ..., "description": ..., "facets": {...}}}}}}``.
@@ -49,6 +68,7 @@ import argparse
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -86,9 +106,14 @@ REFERENCE_WORDS = ("оригинал", "original", "ориентир", "referenc
 HTML_TEMPLATE = Path(__file__).with_name("blind_listen.html")
 DEFAULT_PORT = 7862
 SYNC_TOLERANCE_S = 0.08
+# Label packs may serve only these media files; private pack metadata is never a "clip".
+LABEL_VIDEO_EXTS = frozenset({".mp4", ".webm", ".mkv", ".mov", ".m4v"})
+LABEL_AUDIO_EXTS = frozenset({".wav", ".mp3", ".m4a", ".flac", ".ogg", ".opus"})
+PRIVATE_PACK_FILES = frozenset({KEY_NAME, RATINGS_NAME, "clips.json", MANIFEST_NAME, "gold.json",
+                                RESULTS_JSON, RESULTS_MD})
 
 PackKind = Literal["multitrack", "groups", "clips", "manifest"]
-PackMode = Literal["comparison", "single"]
+PackMode = Literal["comparison", "single", "label"]
 
 KIND_TITLES_RU: dict[str, str] = {
     "multitrack": "видео с несколькими дорожками",
@@ -134,6 +159,10 @@ class Group:
     sync: bool = False
     scale_min: int = 1
     scale_max: int = 5
+    audio: MediaItem | None = None  # label mode: the clip's own sound (with or without a video)
+    claim: str | None = None  # label mode: a model claim to verify (Phase 2)
+    hidden_text: dict[str, str] | None = None  # label mode: transcript shown only on request
+    target_window: dict[str, float] | None = None  # label mode: the utterance to judge, in seconds
 
 
 @dataclass
@@ -151,6 +180,7 @@ class Pack:
     tags: list[str] = field(default_factory=list)
     scale_labels: dict[str, str] = field(default_factory=dict)
     key_file: str = KEY_NAME
+    label_config: dict[str, Any] = field(default_factory=dict)  # label mode only (see _label_config)
 
     def group(self, group_id: str) -> Group | None:
         """The group with this id, if any."""
@@ -549,6 +579,11 @@ def _load_manifest_pack(folder: Path, rel_id: str) -> Pack | None:
     except (OSError, json.JSONDecodeError) as error:
         log.warning("bad %s in %s: %s", MANIFEST_NAME, folder, error)
         return None
+    if not isinstance(data, dict):
+        log.warning("bad %s in %s: not an object", MANIFEST_NAME, folder)
+        return None
+    if data.get("mode") == "label":
+        return _load_label_pack(folder, rel_id, data)
     mode: PackMode = "single" if data.get("mode") == "single" else "comparison"
     scale = data.get("scale") or {}
     scale_min = int(scale.get("min") or 1)
@@ -594,6 +629,130 @@ def _load_manifest_pack(folder: Path, rel_id: str) -> Pack | None:
     return Pack(rel_id, folder, str(data.get("title") or folder.name), "manifest", mode, groups,
                 description=first_line(readme), readme=readme, tags=tags, scale_labels=labels,
                 key_file=str(data.get("key_file") or KEY_NAME))
+
+
+def _as_text(value: Any, limit: int = 400) -> str:
+    return str(value)[:limit].strip() if isinstance(value, (str, int, float)) and not isinstance(value, bool) else ""
+
+
+def _label_choices(raw: Any, *, int_ids: bool = False, with_skip: bool = False) -> list[dict[str, Any]]:
+    """Valid, unique ``{"id", "label", "key"}`` choices of a label config list."""
+    choices: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in raw if isinstance(raw, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        raw_id = entry.get("id")
+        choice_id: int | str
+        if int_ids and isinstance(raw_id, int) and not isinstance(raw_id, bool):
+            choice_id = raw_id
+        else:
+            choice_id = _as_text(raw_id, 60)
+        if choice_id == "" or str(choice_id) in seen:
+            continue
+        seen.add(str(choice_id))
+        choice: dict[str, Any] = {"id": choice_id, "label": _as_text(entry.get("label")) or str(choice_id),
+                                  "key": _as_text(entry.get("key"), 12)}
+        if with_skip:
+            choice["skip_intensity"] = bool(entry.get("skip_intensity"))
+        choices.append(choice)
+    return choices
+
+
+def _label_config(raw: Any) -> dict[str, Any] | None:
+    """Sanitised ``label_config`` of a label pack (None when it has no choices)."""
+    raw = raw if isinstance(raw, dict) else {}
+    choices = _label_choices(raw.get("choices"), with_skip=True)
+    if not choices:
+        return None
+    delivery = [{"id": c["id"], "label": c["label"]} for c in _label_choices(raw.get("delivery_tags"))]
+    allow_unclear = raw.get("allow_unclear")
+    hide_text = raw.get("hide_text_by_default")
+    return {
+        "primary_label": _as_text(raw.get("primary_label")) or "Основная эмоция",
+        "choices": choices,
+        "intensity_label": _as_text(raw.get("intensity_label")) or "Сила",
+        "intensity_choices": _label_choices(raw.get("intensity_choices"), int_ids=True),
+        "delivery_label": _as_text(raw.get("delivery_label")) or "Подача",
+        "delivery_tags": delivery,
+        "allow_alt": bool(raw.get("allow_alt", False)),
+        "allow_unclear": True if allow_unclear is None else bool(allow_unclear),
+        "hide_text_by_default": True if hide_text is None else bool(hide_text),
+    }
+
+
+def _hidden_text(raw: Any) -> dict[str, str] | None:
+    if not isinstance(raw, dict):
+        return None
+    text = {"orig": _as_text(raw.get("orig"), 4000), "ru": _as_text(raw.get("ru"), 4000)}
+    return text if text["orig"] or text["ru"] else None
+
+
+def _target_window(raw: Any) -> dict[str, float] | None:
+    if not isinstance(raw, dict):
+        return None
+    try:
+        start = float(raw.get("start_s"))  # type: ignore[arg-type]
+        end = float(raw.get("end_s"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(start) and math.isfinite(end)) or start < 0 or end <= start:
+        return None
+    return {"start_s": round(start, 3), "end_s": round(end, 3)}
+
+
+def _label_media(folder: Path, relative: Any, allowed: frozenset[str]) -> Path | None:
+    """A label clip's media file: inside the pack, an allowed extension, never private pack metadata."""
+    path = _safe_member(folder, str(relative or ""))
+    if path is None:
+        return None
+    if path.name.lower() in PRIVATE_PACK_FILES:
+        log.warning("label pack refers to a private file, ignored: %s", relative)
+        return None
+    if path.suffix.lower() not in allowed:
+        log.warning("label media with an unsupported extension ignored: %s", relative)
+        return None
+    return path
+
+
+def _load_label_pack(folder: Path, rel_id: str, data: dict[str, Any]) -> Pack | None:
+    """A ``"mode": "label"`` manifest: one clip per group, no variants needed."""
+    config = _label_config(data.get("label_config"))
+    if config is None:
+        log.warning("label pack %s has no label_config.choices", folder)
+        return None
+    groups: list[Group] = []
+    seen: set[str] = set()
+    for number, raw in enumerate(data.get("groups") or []):
+        if not isinstance(raw, dict):
+            continue
+        group_id = str(raw.get("id") or f"c{number + 1:02d}")
+        if group_id in seen:
+            log.warning("duplicate group id %s in %s ignored", group_id, folder)
+            continue
+        group = Group(group_id, str(raw.get("title") or group_id), str(raw.get("text") or raw.get("caption") or ""),
+                      scale_min=0, scale_max=0)
+        video = _label_media(folder, raw.get("video"), LABEL_VIDEO_EXTS)
+        if video is not None:
+            group.video = MediaItem("video", "Видео", "video", path=video)
+        audio = _label_media(folder, raw.get("audio"), LABEL_AUDIO_EXTS)
+        if audio is not None:
+            group.audio = MediaItem("audio", "Звук", "audio", path=audio, duration=wav_duration(audio))
+        if group.video is None and group.audio is None:
+            log.warning("label clip %s has no playable video/audio, skipped", group_id)
+            continue
+        claim = _as_text(raw.get("claim"), 1000)
+        group.claim = claim or None
+        group.hidden_text = _hidden_text(raw.get("hidden_text"))
+        group.target_window = _target_window(raw.get("target_window"))
+        seen.add(group_id)
+        groups.append(group)
+    if not groups:
+        return None
+    readme = str(data.get("description") or "") or _readme(folder)
+    return Pack(rel_id, folder, str(data.get("title") or folder.name), "manifest", "label", groups,
+                description=first_line(readme), readme=readme, key_file=str(data.get("key_file") or KEY_NAME),
+                label_config=config)
 
 
 # --------------------------------------------------------------------------------------------- manifest writer
@@ -789,6 +948,104 @@ def write_pack_manifest(pack_dir: str | Path, title: str, groups: list[ManifestG
     return manifest_path
 
 
+@dataclass
+class LabelItem:
+    """A clip for :func:`write_label_manifest`: ``name`` and ``meta`` go only to the key."""
+
+    name: str  # source id, unique; never shown
+    video: str | Path | None = None
+    audio: str | Path | None = None
+    claim: str | None = None  # Phase 2: the claim banner text (it is what the listener verifies)
+    hidden_text: dict[str, str] | None = None
+    target_window: tuple[float, float] | None = None
+    text: str = ""
+    bucket: str = ""
+    show: str = ""
+    repeat_of: str | None = None  # ``name`` of the clip this one silently repeats
+    is_trap: bool = False
+    models: list[Any] = field(default_factory=list)
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+def _spread_repeats(items: list[LabelItem], rng: random.Random, tries: int = 200) -> list[LabelItem]:
+    """Shuffle so that no repeat sits right next to its original (when the pack allows it)."""
+    order = list(items)
+    for _ in range(tries):
+        rng.shuffle(order)
+        position = {item.name: n for n, item in enumerate(order)}
+        if all(item.repeat_of is None or abs(position[item.name] - position.get(item.repeat_of, -10)) > 1
+               for item in order):
+            break
+    return order
+
+
+def write_label_manifest(pack_dir: str | Path, title: str, items: list[LabelItem], label_config: dict[str, Any], *,
+                         decode_mode: Literal["gold", "verify"] = "gold", description: str = "",
+                         seed: int | None = None, copy_files: bool = True, shuffle: bool = True) -> Path:
+    """Build a blind ``label`` pack: neutral ids ``c01``.., shuffled order, media copied to ``<id>/clip.<ext>``.
+
+    The manifest holds only what the listener may see (media, claim, hidden transcript, target window); names,
+    buckets, shows, repeats, traps and models go to ``key.json``. Returns the manifest path.
+    """
+    if _label_config(label_config) is None:
+        raise ValueError("label_config needs at least one choice")
+    if decode_mode not in ("gold", "verify"):
+        raise ValueError(f"unknown decode_mode {decode_mode!r}")
+    names = [item.name for item in items]
+    if len(set(names)) != len(names):
+        raise ValueError("LabelItem names must be unique")
+    missing = {item.repeat_of for item in items if item.repeat_of is not None} - set(names)
+    if missing:
+        raise ValueError(f"repeat_of names unknown clips: {sorted(missing)}")
+    pack_dir = Path(pack_dir)
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(seed)
+    order = _spread_repeats(items, rng) if shuffle else list(items)
+    width = max(2, len(str(len(order))))
+    blind_id = {item.name: f"c{n + 1:0{width}d}" for n, item in enumerate(order)}
+
+    def place(source: str | Path, group_id: str, stem: str) -> str:
+        source_path = Path(source)
+        if not source_path.is_absolute():
+            source_path = pack_dir / source_path
+        if not copy_files:
+            return os.path.relpath(source_path.resolve(), pack_dir.resolve())
+        target = pack_dir / group_id / f"{stem}{source_path.suffix.lower()}"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if source_path.resolve() != target.resolve():
+            shutil.copy2(source_path, target)
+        return target.relative_to(pack_dir).as_posix()
+
+    manifest_groups: list[dict[str, Any]] = []
+    key_items: dict[str, Any] = {}
+    for number, item in enumerate(order):
+        group_id = blind_id[item.name]
+        window = None
+        if item.target_window is not None:
+            window = {"start_s": float(item.target_window[0]), "end_s": float(item.target_window[1])}
+        manifest_groups.append({
+            "id": group_id, "title": f"Клип {number + 1}", "text": item.text, "claim": item.claim,
+            "hidden_text": item.hidden_text, "target_window": window,
+            "video": place(item.video, group_id, "clip") if item.video is not None else None,
+            "audio": place(item.audio, group_id, "clip_audio") if item.audio is not None else None,
+            "variants": [], "references": [],
+        })
+        key_items[group_id] = {
+            "name": item.name, "bucket": item.bucket, "show": item.show,
+            "repeat_of": blind_id[item.repeat_of] if item.repeat_of is not None else None,
+            "is_trap": item.is_trap, "models": list(item.models), "claim": item.claim, "meta": dict(item.meta),
+            "video_source": str(item.video) if item.video is not None else None,
+            "audio_source": str(item.audio) if item.audio is not None else None,
+        }
+    manifest = {"schema": "blind_pack/1", "title": title, "description": description, "mode": "label",
+                "label_config": label_config, "key_file": KEY_NAME, "groups": manifest_groups}
+    key = {"schema": "blind_key/1", "decode_mode": decode_mode, "seed": seed, "items": key_items}
+    manifest_path = pack_dir / MANIFEST_NAME
+    write_text_atomic(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+    write_text_atomic(pack_dir / KEY_NAME, json.dumps(key, ensure_ascii=False, indent=2) + "\n")
+    return manifest_path
+
+
 # --------------------------------------------------------------------------------------------- ratings
 
 
@@ -847,9 +1104,83 @@ def clean_group_state(group: Group, state: Any) -> dict[str, Any]:
             "listened": listened, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
 
 
+def _choice_ids(choices: list[dict[str, Any]]) -> list[Any]:
+    return [c["id"] for c in choices]
+
+
+def _valid_choice(value: Any, choices: list[dict[str, Any]]) -> Any:
+    """``value`` when it is one of the choice ids (same type, booleans never), else None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    for choice_id in _choice_ids(choices):
+        if type(choice_id) is type(value) and choice_id == value:
+            return value
+    return None
+
+
+def _skips_intensity(config: dict[str, Any], core: Any) -> bool:
+    return any(c["id"] == core and c.get("skip_intensity") for c in config.get("choices") or [])
+
+
+def label_complete(config: dict[str, Any], state: Any) -> bool:
+    """A label clip is done when marked unclear, or has a valid core (+ intensity when the choice needs one)."""
+    if not isinstance(state, dict):
+        return False
+    if state.get("unclear") is True:
+        return True
+    core = _valid_choice(state.get("core"), config.get("choices") or [])
+    if core is None:
+        return False
+    intensities = config.get("intensity_choices") or []
+    if not intensities or _skips_intensity(config, core):
+        return True
+    return _valid_choice(state.get("intensity"), intensities) is not None
+
+
+def clean_label_state(config: dict[str, Any], group: Group, state: Any,
+                      previous: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Keep only valid fields of a label-mode rating; ``text_shown``/``listened``/``plays`` never go back."""
+    state = state if isinstance(state, dict) else {}
+    previous = previous if isinstance(previous, dict) else {}
+    choices = config.get("choices") or []
+    unclear = bool(config.get("allow_unclear", True)) and state.get("unclear") is True
+    core = None if unclear else _valid_choice(state.get("core"), choices)
+    alt = None
+    if core is not None and config.get("allow_alt"):
+        alt = _valid_choice(state.get("alt"), choices)
+        if alt == core:
+            alt = None
+    intensity = None
+    if core is not None and not _skips_intensity(config, core):
+        intensity = _valid_choice(state.get("intensity"), config.get("intensity_choices") or [])
+    wanted = state.get("delivery") if isinstance(state.get("delivery"), list) else []
+    delivery = [tag["id"] for tag in config.get("delivery_tags") or [] if tag["id"] in wanted]
+    text_shown = group.hidden_text is not None and (state.get("text_shown") is True
+                                                    or previous.get("text_shown") is True)
+    plays = state.get("plays")
+    plays = plays if isinstance(plays, int) and not isinstance(plays, bool) and plays >= 0 else 0
+    old_plays = previous.get("plays") if isinstance(previous.get("plays"), int) else 0
+    return {"core": core, "alt": alt, "intensity": intensity, "delivery": delivery, "unclear": unclear,
+            "text_shown": text_shown, "note": _clean_text(state.get("note"), 4000),
+            "listened": state.get("listened") is True or previous.get("listened") is True,
+            "plays": min(max(plays, old_plays), 100000), "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+
+
+def sanitized_label_state(pack: Pack, group: Group, state: Any) -> dict[str, Any]:
+    """A saved label rating re-checked against the pack's config (invalid unclear/alt/core dropped)."""
+    cleaned = clean_label_state(pack.label_config, group, state)
+    raw = state if isinstance(state, dict) else {}
+    cleaned["updated_at"] = raw.get("updated_at")
+    return cleaned
+
+
 def pack_progress(pack: Pack, ratings: dict[str, Any]) -> dict[str, int]:
-    """How much is rated: complete groups (comparison) or rated clips (single)."""
+    """How much is rated: complete groups (comparison), rated clips (single) or labelled clips (label)."""
     saved = ratings.get("groups") or {}
+    if pack.mode == "label":
+        done = sum(1 for g in pack.groups
+                   if g.id in saved and label_complete(pack.label_config, sanitized_label_state(pack, g, saved[g.id])))
+        return {"done": done, "total": len(pack.groups)}
     if pack.mode == "single":
         total = sum(len(g.variants) for g in pack.groups)
         done = sum(1 for g in pack.groups for v in g.variants if v.id in (saved.get(g.id) or {}).get("scores", {}))
@@ -882,7 +1213,11 @@ class RatingsStore:
         """Replace one group's state; returns the whole document."""
         with self._lock:
             data = load_ratings(self.path, self.pack)
-            data["groups"][group.id] = clean_group_state(group, state)
+            if self.pack.mode == "label":
+                previous = data["groups"].get(group.id)
+                data["groups"][group.id] = clean_label_state(self.pack.label_config, group, state, previous)
+            else:
+                data["groups"][group.id] = clean_group_state(group, state)
             self._write(data)
             return data
 
@@ -1050,7 +1385,7 @@ class BlindListenApp:
                 v.path is not None and v.path.is_file() for v in group.variants
             ):
                 dups = find_duplicate_variants(group.variants)
-            groups.append({
+            view: dict[str, Any] = {
                 "index": g_index, "id": group.id, "title": group.title, "caption": group.caption,
                 "sync": group.sync, "needs_prepare": group.source is not None,
                 "duplicates": dups,
@@ -1058,13 +1393,23 @@ class BlindListenApp:
                 "video": ({"url": f"/media/{index}/{g_index}/video/0"} if group.video is not None else None),
                 "variants": [item_view(item, "v", n) for n, item in enumerate(group.variants)],
                 "references": [item_view(item, "r", n) for n, item in enumerate(group.references)],
-            })
-        return {"index": index, "id": pack.rel_id or pack.dir.name, "title": pack.title,
-                "description": pack.description, "readme": pack.readme, "kind": pack.kind,
-                "kind_title": KIND_TITLES_RU[pack.kind], "mode": pack.mode, "tags": pack.tags,
-                "scale_labels": pack.scale_labels, "unique_ranks": bool(ratings.get("unique_ranks")),
-                "decoded": self.is_decoded(index), "progress": pack_progress(pack, ratings),
-                "ratings": ratings.get("groups") or {}, "groups": groups}
+            }
+            if pack.mode == "label":
+                view.update({
+                    "audio": ({"url": f"/media/{index}/{g_index}/audio/0", "duration": group.audio.duration}
+                              if group.audio is not None else None),
+                    "claim": group.claim, "hidden_text": group.hidden_text, "target_window": group.target_window,
+                })
+            groups.append(view)
+        result = {"index": index, "id": pack.rel_id or pack.dir.name, "title": pack.title,
+                  "description": pack.description, "readme": pack.readme, "kind": pack.kind,
+                  "kind_title": KIND_TITLES_RU[pack.kind], "mode": pack.mode, "tags": pack.tags,
+                  "scale_labels": pack.scale_labels, "unique_ranks": bool(ratings.get("unique_ranks")),
+                  "decoded": self.is_decoded(index), "progress": pack_progress(pack, ratings),
+                  "ratings": ratings.get("groups") or {}, "groups": groups}
+        if pack.mode == "label":
+            result["label_config"] = pack.label_config
+        return result
 
     def media_path(self, pack_index: int, group_index: int, role: str, number: int) -> Path:
         """File behind a media URL (builds the multitrack cache on first use)."""
@@ -1076,6 +1421,8 @@ class BlindListenApp:
             self.prepare_group(pack_index, group_index)
         if role == "video":
             item = group.video
+        elif role == "audio":
+            item = group.audio
         else:
             items = group.variants if role == "v" else group.references if role == "r" else []
             item = items[number] if 0 <= number < len(items) else None

@@ -8,6 +8,7 @@ import math
 import os
 import pathlib
 import re
+import shutil
 import struct
 import subprocess
 import threading
@@ -618,3 +619,485 @@ def test_help_prints_without_a_format_error(capsys: pytest.CaptureFixture[str]) 
     with pytest.raises(SystemExit) as exit_info:
         blind_listen.main(["--help"])
     assert exit_info.value.code == 0 and "100%" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------------------------------ label mode
+
+EMOTION_CONFIG: dict[str, Any] = {
+    "primary_label": "Основная эмоция",
+    "choices": [{"id": "anger", "label": "Злость", "key": "1"}, {"id": "joy", "label": "Радость", "key": "2"},
+                {"id": "sad", "label": "Грусть", "key": "3"},
+                {"id": "neutral", "label": "Нейтрально", "key": "4", "skip_intensity": True},
+                {"id": "anger", "label": "дубль"}, {"label": "без id"}],
+    "intensity_label": "Сила",
+    "intensity_choices": [{"id": 1, "label": "слабо", "key": "q"}, {"id": 2, "label": "средне", "key": "w"},
+                          {"id": 3, "label": "сильно", "key": "e"}],
+    "delivery_tags": [{"id": "tense", "label": "Напряжённо"}, {"id": "shout", "label": "Крик"}],
+    "allow_alt": True,
+}
+VERIFY_CONFIG: dict[str, Any] = {
+    "primary_label": "Оценка утверждения",
+    "choices": [{"id": "confirmed", "label": "Да, так и есть"}, {"id": "wrong_emotion", "label": "Не та эмоция"},
+                {"id": "false_alarm", "label": "Ложная тревога: нейтрально"},
+                {"id": "unclear", "label": "Не разобрать"}],
+    "allow_unclear": False,
+}
+LABEL_SECRETS = ("SECRET_clip_source", "SECRET_bucket", "SECRET_show", "SECRET_model_x")
+
+
+def make_label_pack(folder: Path, sources: Path, *, mode: str = "gold") -> Path:
+    """A label pack written by write_label_manifest: 4 clips, one hidden repeat (gold) or claims + traps (verify)."""
+    (sources / "v.mp4").parent.mkdir(parents=True, exist_ok=True)
+    (sources / "v.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 200)  # served as bytes, never decoded
+    items = []
+    for number in range(4):
+        audio = make_wav(sources / f"SECRET_clip_source_{number}.wav", 0.5, 300 + 50 * number)
+        items.append(blind_listen.LabelItem(
+            f"SECRET_clip_source_{number}", video=sources / "v.mp4" if number == 0 else None, audio=audio,
+            hidden_text={"orig": f"line {number}", "ru": f"реплика {number}"} if number < 2 else None,
+            target_window=(0.1, 0.4) if number == 0 else None, bucket=f"SECRET_bucket_{number % 2}",
+            show="SECRET_show", claim=f"Утверждение модели: злость {number}" if mode == "verify" else None,
+            models=["SECRET_model_x", {"name": "model_y"}] if mode == "verify" and number < 2 else [],
+            is_trap=mode == "verify" and number >= 2))
+    if mode == "gold":
+        items.append(blind_listen.LabelItem("SECRET_clip_source_0_again", audio=items[0].audio,
+                                            bucket="SECRET_bucket_0", show="SECRET_show",
+                                            repeat_of="SECRET_clip_source_0"))
+    config = EMOTION_CONFIG if mode == "gold" else VERIFY_CONFIG
+    decode_mode: Any = mode
+    blind_listen.write_label_manifest(folder, "Разметка эмоций", items, config, decode_mode=decode_mode, seed=5)
+    return folder
+
+
+def label_ids(folder: Path) -> dict[str, str]:
+    """Source name → blind group id (read from the key, as only the test may)."""
+    key = json.loads((folder / "key.json").read_text(encoding="utf-8"))
+    return {entry["name"]: gid for gid, entry in key["items"].items()}
+
+
+def test_label_manifest_discovery_and_config(tmp_path: Path) -> None:
+    folder = make_label_pack(tmp_path / "label", tmp_path / "src")
+    manifest_text = (folder / "blind_pack.json").read_text(encoding="utf-8")
+    assert not any(secret in manifest_text for secret in LABEL_SECRETS)
+    pack = discover(folder).packs[0]
+    assert (pack.kind, pack.mode) == ("manifest", "label")
+    assert [g.id for g in pack.groups] == ["c01", "c02", "c03", "c04", "c05"]
+    assert [g.title for g in pack.groups] == [f"Клип {n}" for n in range(1, 6)]
+    assert all(not g.variants and g.audio is not None for g in pack.groups)
+    config = pack.label_config
+    assert [c["id"] for c in config["choices"]] == ["anger", "joy", "sad", "neutral"]  # dup and id-less dropped
+    assert config["choices"][3]["skip_intensity"] is True and config["choices"][0]["skip_intensity"] is False
+    assert [c["id"] for c in config["intensity_choices"]] == [1, 2, 3]
+    assert config["allow_alt"] is True and config["allow_unclear"] is True and config["hide_text_by_default"] is True
+    ids = label_ids(folder)
+    first = pack.group(ids["SECRET_clip_source_0"])
+    assert first is not None and first.video is not None and first.target_window == {"start_s": 0.1, "end_s": 0.4}
+    assert first.hidden_text == {"orig": "line 0", "ru": "реплика 0"}
+    repeat = pack.group(ids["SECRET_clip_source_0_again"])
+    assert repeat is not None and abs(pack.groups.index(repeat) - pack.groups.index(first)) > 1  # not adjacent
+
+
+def test_label_manifest_validation(tmp_path: Path) -> None:
+    folder = tmp_path / "label"
+    make_wav(folder / "a.wav")
+    make_wav(tmp_path / "outside.wav")
+    base = {"schema": "blind_pack/1", "mode": "label", "label_config": {"choices": [{"id": "x", "label": "X"}]}}
+    write_json(folder / "blind_pack.json", {**base, "groups": [
+        {"id": "c01", "audio": "a.wav", "target_window": {"start_s": 3, "end_s": 1}, "hidden_text": {"orig": ""},
+         "variants": []},
+        {"id": "c02", "audio": "../outside.wav"},  # escapes the pack: no media → skipped
+        {"id": "c01", "audio": "a.wav"},  # duplicate id
+        {"id": "c03", "audio": "a.wav", "target_window": {"start_s": "nan", "end_s": 2}, "claim": "  "},
+    ]})
+    pack = discover(folder).packs[0]
+    assert [g.id for g in pack.groups] == ["c01", "c03"]
+    assert all(g.target_window is None and g.hidden_text is None and g.claim is None for g in pack.groups)
+    assert pack.label_config["intensity_choices"] == [] and pack.label_config["allow_alt"] is False
+    write_json(folder / "blind_pack.json", {**base, "label_config": {"choices": []},
+                                            "groups": [{"id": "c01", "audio": "a.wav"}]})
+    with pytest.raises(ValueError):
+        discover(folder)  # a label pack without choices is not a pack
+    with pytest.raises(ValueError, match="repeat_of"):
+        blind_listen.write_label_manifest(tmp_path / "bad", "t", [blind_listen.LabelItem("a", audio=folder / "a.wav",
+                                                                                         repeat_of="zzz")],
+                                          EMOTION_CONFIG)
+
+
+def test_label_state_cleaning_and_progress() -> None:
+    config = blind_listen._label_config(EMOTION_CONFIG)
+    assert config is not None
+    group = blind_listen.Group("c01", "Клип 1", hidden_text={"orig": "x", "ru": "y"})
+    clean = blind_listen.clean_label_state
+    st = clean(config, group, {"core": "anger", "alt": "anger", "intensity": "2", "delivery": ["shout", "x", "tense"],
+                               "text_shown": True, "note": "n", "listened": True, "plays": 3})
+    assert (st["core"], st["alt"], st["intensity"]) == ("anger", None, None)  # alt == core dropped, "2" != 2
+    assert st["delivery"] == ["tense", "shout"] and st["text_shown"] and st["plays"] == 3
+    assert not blind_listen.label_complete(config, st)
+    st = clean(config, group, {"core": "anger", "alt": "sad", "intensity": 2, "text_shown": False, "plays": 1,
+                               "listened": False}, previous=st)
+    assert (st["alt"], st["intensity"], st["text_shown"], st["plays"], st["listened"]) == ("sad", 2, True, 3, True)
+    assert blind_listen.label_complete(config, st)
+    st = clean(config, group, {"core": "neutral", "intensity": 3})
+    assert st["intensity"] is None and blind_listen.label_complete(config, st)  # skip_intensity choice
+    st = clean(config, group, {"core": "joy", "alt": "sad", "intensity": 1, "unclear": True, "delivery": ["tense"]})
+    assert (st["core"], st["alt"], st["intensity"]) == (None, None, None)
+    assert st["unclear"] is True and st["delivery"] == ["tense"]
+    assert blind_listen.label_complete(config, st)
+    for bad in ({"core": True}, {"core": "nope"}, {"unclear": "yes"}, None, {"plays": -4}, {"plays": True}):
+        cleaned = clean(config, group, bad)
+        assert cleaned["core"] is None and cleaned["plays"] == 0 and not blind_listen.label_complete(config, cleaned)
+    no_text = blind_listen.Group("c02", "Клип 2")
+    assert clean(config, no_text, {"text_shown": True})["text_shown"] is False
+    verify = blind_listen._label_config(VERIFY_CONFIG)
+    assert verify is not None
+    assert clean(verify, group, {"unclear": True})["unclear"] is False  # allow_unclear: false
+    assert blind_listen.label_complete(verify, clean(verify, group, {"core": "unclear", "intensity": 1}))
+    no_alt = {**config, "allow_alt": False}
+    assert clean(no_alt, group, {"core": "anger", "alt": "sad"})["alt"] is None
+
+
+def test_label_pack_http_isolation_media_and_ratings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "root"
+    make_label_pack(root / "01_gold", tmp_path / "src_gold")
+    make_label_pack(root / "02_verify", tmp_path / "src_verify", mode="verify")
+    make_groups_pack(root / "03_groups")
+    touched: list[str] = []
+    real_path_open = pathlib.Path.open
+    real_read_text = pathlib.Path.read_text
+
+    def guarded_path_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.name == "key.json":
+            touched.append(str(self))
+        return real_path_open(self, *args, **kwargs)
+
+    def guarded_read_text(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.name == "key.json":
+            touched.append(str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "open", guarded_path_open)
+    monkeypatch.setattr(pathlib.Path, "read_text", guarded_read_text)
+    app = BlindListenApp(root, state_root=tmp_path / "state")
+    srv = Server(app)
+    try:
+        summary = srv.get_json("/api/packs")
+        assert [p["mode"] for p in summary["packs"]] == ["label", "label", "comparison"]
+        bodies = [json.dumps(summary, ensure_ascii=False)]
+        view = srv.get_json("/api/pack?pack=0")
+        bodies.append(json.dumps(view, ensure_ascii=False))
+        assert view["label_config"]["choices"][0]["id"] == "anger" and view["progress"] == {"done": 0, "total": 5}
+        assert "label_config" not in srv.get_json("/api/pack?pack=2")  # old modes unchanged
+        for group in view["groups"]:
+            assert group["variants"] == [] and group["audio"]["url"].endswith("/audio/0")
+            status, headers, body = srv.request(group["audio"]["url"], headers={"Range": "bytes=0-9"})
+            assert status == 206 and len(body) == 10 and headers["Content-Type"] == "audio/wav"
+            if group["video"]:
+                status, headers, _ = srv.request(group["video"]["url"])
+                assert status == 200 and headers["Content-Type"] == "video/mp4"
+        with_video = next(g for g in view["groups"] if g["video"])
+        assert with_video["target_window"] == {"start_s": 0.1, "end_s": 0.4}
+        assert with_video["hidden_text"]["ru"] == "реплика 0" and with_video["claim"] is None
+        assert srv.request("/media/0/0/v/0")[0] == 404  # no variants in label mode
+        verify_view = srv.get_json("/api/pack?pack=1")
+        bodies.append(json.dumps(verify_view, ensure_ascii=False))
+        assert all(g["claim"].startswith("Утверждение модели") for g in verify_view["groups"])
+        assert verify_view["label_config"]["intensity_choices"] == []
+
+        gid = with_video["id"]
+        status, _, body = srv.request("/api/ratings", {"pack": 0, "group": gid, "state": {
+            "core": "joy", "intensity": 2, "text_shown": True, "plays": 2, "listened": True}})
+        reply = json.loads(body)
+        assert status == 200 and reply["progress"] == {"done": 1, "total": 5}
+        assert reply["state"]["core"] == "joy" and reply["state"]["text_shown"] is True
+        reply = json.loads(srv.request("/api/ratings", {"pack": 0, "group": gid, "state": {
+            "core": "joy", "intensity": 2, "text_shown": False, "plays": 0}})[2])
+        assert reply["state"]["text_shown"] is True and reply["state"]["plays"] == 2 and reply["state"]["listened"]
+        bodies.append(json.dumps(srv.get_json("/api/ratings?pack=0"), ensure_ascii=False))
+        assert touched == []
+        for text in bodies:
+            assert not any(secret in text for secret in LABEL_SECRETS)
+        status, _, body = srv.request("/api/decode", {"pack": 0, "confirm": True})
+        assert status == 200 and touched
+        assert "SECRET_clip_source_0" in json.loads(body)["markdown"]
+        assert (tmp_path / "state" / "01_gold" / "gold.json").is_file()
+    finally:
+        srv.close()
+
+
+def test_decode_label_gold(tmp_path: Path) -> None:
+    folder = make_label_pack(tmp_path / "label", tmp_path / "src")
+    pack = discover(folder).packs[0]
+    ids = label_ids(folder)
+    src = {n: ids[f"SECRET_clip_source_{n}"] for n in range(4)}
+    groups = {
+        src[0]: {"core": "anger", "alt": "sad", "intensity": 2, "delivery": ["tense"], "text_shown": True,
+                 "note": "злится"},
+        ids["SECRET_clip_source_0_again"]: {"core": "sad", "alt": None, "intensity": 2},
+        src[1]: {"core": "neutral", "unclear": False},
+        src[2]: {"unclear": True, "core": None},
+        src[3]: {"core": "joy"},  # no intensity yet: not complete
+    }
+    results = decode(pack, groups, tmp_path / "out")
+    assert results["mode"] == "label" and results["decode_mode"] == "gold"
+    assert results["progress"] == {"done": 4, "total": 5}
+    cons = results["summary"]["self_consistency"]
+    assert (cons["pairs"], cons["pairs_rated"], cons["judged"]) == (1, 1, 1)
+    assert cons["exact_agree"] == 0 and cons["soft_agree"] == 1 and cons["soft_rate"] == 1.0
+    assert cons["intensity_judged"] == 0
+    overall = results["summary"]["overall"]
+    assert overall["rated"] == 4 and overall["unclear"] == 1 and overall["text_shown_rate"] == 0.25
+    by_bucket = results["summary"]["by_bucket"]
+    assert set(by_bucket) == {"SECRET_bucket_0", "SECRET_bucket_1"}
+    assert by_bucket["SECRET_bucket_0"]["n"] == 2 and by_bucket["SECRET_bucket_0"]["unclear"] == 1
+    assert by_bucket["SECRET_bucket_1"]["rated"] == 1  # clip 3 has no intensity yet
+    assert results["summary"]["by_show"]["SECRET_show"]["rated"] == 3
+    assert results["summary"]["core_counts"] == {"anger": 1, "neutral": 1}
+    gold = json.loads((tmp_path / "out" / "gold.json").read_text(encoding="utf-8"))
+    assert gold["schema"] == "blind_listen.gold/1" and len(gold["items"]) == 4  # repeat folded into original
+    first = next(item for item in gold["items"] if item["group"] == src[0])
+    assert first["name"] == "SECRET_clip_source_0" and first["core"] == "anger" and first["text_shown"] is True
+    assert [r["core"] for r in first["repeats"]] == ["sad"]
+    md = (tmp_path / "out" / "results_decoded.md").read_text(encoding="utf-8")
+    assert "Согласие с самим собой" in md and "Злость / Грусть, сила средне" in md and "злится" in md
+    assert "По корзинам" in md and "По шоу" in md
+
+
+def test_decode_label_verify(tmp_path: Path) -> None:
+    folder = make_label_pack(tmp_path / "label", tmp_path / "src", mode="verify")
+    pack = discover(folder).packs[0]
+    ids = label_ids(folder)
+    src = {n: ids[f"SECRET_clip_source_{n}"] for n in range(4)}
+    results = decode(pack, {src[0]: {"core": "confirmed"}, src[1]: {"core": "false_alarm"},
+                            src[2]: {"core": "confirmed"}, src[3]: {"core": "confirmed"}}, tmp_path)
+    assert results["decode_mode"] == "verify" and not (tmp_path / "gold.json").exists()
+    models = {m["name"]: m for m in results["summary"]["by_model"]}
+    assert set(models) == {"SECRET_model_x", "model_y"}
+    x = models["SECRET_model_x"]
+    assert (x["n"], x["rated"], x["confirmed"], x["false_alarm"]) == (2, 2, 1, 1) and x["confirmed_rate"] == 0.5
+    trap = results["summary"]["trap_check"]
+    assert (trap["traps"], trap["confirmed"], trap["threshold"], trap["warn"]) == (2, 2, 1, True)
+    md = (tmp_path / "results_decoded.md").read_text(encoding="utf-8")
+    assert "Ловушки: подтверждено 2 из 2" in md and "| **SECRET_model_x** | 2 из 2 | 1 (50%)" in md
+    results = decode(pack, {src[0]: {"core": "wrong_emotion"}, src[2]: {"core": "false_alarm"}}, tmp_path)
+    trap = results["summary"]["trap_check"]
+    assert not trap["warn"] and results["summary"]["by_model"][0]["not_rated"] == 1
+
+
+def test_label_trap_threshold_two_of_five() -> None:
+    def rows(confirmed: int) -> list[dict[str, Any]]:
+        return [{"is_trap": True, "verdict": "confirmed" if n < confirmed else "false_alarm", "models": [],
+                 "complete": True, "unclear": False, "text_shown": False, "group": f"c{n}"} for n in range(5)]
+
+    assert blind_decode._verify_summary(rows(1))["trap_check"]["warn"] is False
+    check = blind_decode._verify_summary(rows(2))["trap_check"]
+    assert check["warn"] is True and check["threshold"] == 2
+
+
+def test_label_key_modes() -> None:
+    assert blind_decode.normalize_label_key({"schema": "blind_key/1"}).decode_mode == "gold"
+    with pytest.raises(ValueError, match="decode_mode"):
+        blind_decode.normalize_label_key({})  # not a blind_key/1 key: the mode must be explicit
+    key = blind_decode.normalize_label_key({"decode_mode": "verify", "groups": [{"id": "c01", "models": ["m"]}]})
+    assert key.decode_mode == "verify" and key.items == {"c01": {"id": "c01", "models": ["m"]}}
+    with pytest.raises(ValueError):
+        blind_decode.normalize_label_key({"decode_mode": "other"})
+
+
+def test_page_script_is_valid_javascript(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    html = blind_listen.HTML_TEMPLATE.read_text(encoding="utf-8")
+    script = re.search(r"<script>(.*)</script>", html, re.S)
+    assert script is not None and "labelKeydown" in script.group(1)
+    (tmp_path / "page.js").write_text(script.group(1), encoding="utf-8")
+    assert subprocess.run([node, "--check", str(tmp_path / "page.js")], capture_output=True).returncode == 0
+
+
+# ------------------------------------------------------------------------------------------ wave 2 hardening
+
+
+def edit_key(folder: Path, change: Any) -> None:
+    key = json.loads((folder / "key.json").read_text(encoding="utf-8"))
+    change(key)
+    write_json(folder / "key.json", key)
+
+
+def test_label_media_extensions_and_private_files(tmp_path: Path) -> None:
+    folder = tmp_path / "label"
+    make_wav(folder / "a.wav")
+    make_wav(folder / "c03" / "clip.wav")
+    (folder / "v.mp4").write_bytes(b"0" * 64)
+    (folder / "notes.txt").write_text("x", encoding="utf-8")
+    write_json(folder / "key.json", {"schema": "blind_key/1", "decode_mode": "gold", "items": {}})
+    write_json(folder / "gold.json", {})
+    base = {"schema": "blind_pack/1", "mode": "label", "label_config": {"choices": [{"id": "x", "label": "X"}]}}
+    write_json(folder / "blind_pack.json", {**base, "groups": [
+        {"id": "c01", "audio": "key.json"},  # private key: never a clip
+        {"id": "c02", "video": "gold.json", "audio": "ratings.json"},
+        {"id": "c03", "video": "c03/clip.wav", "audio": "notes.txt"},  # wav is not a video, txt not audio
+        {"id": "c04", "video": "v.mp4", "audio": "a.wav"},
+        {"id": "c05", "audio": "blind_pack.json"},
+    ]})
+    pack = discover(folder).packs[0]
+    assert [g.id for g in pack.groups] == ["c04"]
+    assert pack.groups[0].video is not None and pack.groups[0].audio is not None
+    # the private-name check holds even for a name with an allowed media extension set
+    for name in blind_listen.PRIVATE_PACK_FILES:
+        assert blind_listen._label_media(folder, name, frozenset({".json", ".md"})) is None
+    assert blind_listen._label_media(folder, "a.wav", blind_listen.LABEL_AUDIO_EXTS) is not None
+    assert blind_listen._label_media(folder, "a.wav", blind_listen.LABEL_VIDEO_EXTS) is None
+
+
+def trap_rows(verdicts: list[str]) -> list[dict[str, Any]]:
+    return [{"is_trap": True, "verdict": v, "models": [], "complete": v != "not_rated", "unclear": v == "unclear",
+             "text_shown": False, "group": f"t{n}"} for n, v in enumerate(verdicts)]
+
+
+def test_label_trap_check_statuses() -> None:
+    check = blind_decode.trap_check
+    passed = check(trap_rows(["confirmed", "false_alarm", "false_alarm", "wrong_emotion", "false_alarm"]))
+    assert (passed["status"], passed["decisive"], passed["traps"], passed["warn"]) == ("pass", 5, 5, False)
+    warned = check(trap_rows(["confirmed", "confirmed", "not_rated", "not_rated", "not_rated"]))
+    assert warned["status"] == "warning" and warned["threshold"] == 2 and warned["warn"] is True
+    nothing = check(trap_rows(["not_rated"] * 5))
+    assert nothing["status"] == "insufficient_evidence" and nothing["decisive"] == 0
+    unclear = check(trap_rows(["unclear"] * 4 + ["false_alarm"]))
+    assert unclear["status"] == "insufficient_evidence" and (unclear["decisive"], unclear["rated"]) == (1, 5)
+    edge = check(trap_rows(["false_alarm", "false_alarm", "false_alarm", "unclear", "not_rated"]))
+    assert edge["status"] == "pass" and edge["decisive_needed"] == 3  # ceil(0.5 * 5)
+    assert check([])["status"] == "insufficient_evidence"
+    md = blind_decode.render_markdown({"mode": "label", "decode_mode": "verify", "title": "t", "pack": "p",
+                                       "progress": {"done": 0, "total": 5}, "groups": [],
+                                       "summary": {"trap_check": unclear, "by_model": []}})
+    assert "недостаточно данных" in md and "решительных ответов 1 из 5" in md
+
+
+def test_label_key_strict_validation(tmp_path: Path) -> None:
+    folder = make_label_pack(tmp_path / "label", tmp_path / "src")
+    pack = discover(folder).packs[0]
+    ids = label_ids(folder)
+    original, repeat = ids["SECRET_clip_source_0"], ids["SECRET_clip_source_0_again"]
+    other = ids["SECRET_clip_source_1"]
+    blind_decode.load_label_key(pack)  # the written key is valid
+    edit_key(folder, lambda k: k["items"].pop(other))
+    with pytest.raises(ValueError, match=f"нет в ключе: {other}"):
+        decode(pack, {}, tmp_path / "out")
+    assert not (tmp_path / "out" / "results_decoded.json").exists()
+    make_label_pack(folder, tmp_path / "src")
+    ids = label_ids(folder)
+    original, repeat = ids["SECRET_clip_source_0"], ids["SECRET_clip_source_0_again"]
+    cases = {"неизвестный клип": "c99", "сам клип": repeat}
+    for message, target in cases.items():
+        edit_key(folder, lambda k, t=target: k["items"][repeat].__setitem__("repeat_of", t))
+        with pytest.raises(ValueError, match=message):
+            blind_decode.load_label_key(pack)
+    edit_key(folder, lambda k: (k["items"][repeat].__setitem__("repeat_of", original),
+                                k["items"][original].__setitem__("repeat_of", repeat)))
+    with pytest.raises(ValueError, match="цепочка или цикл"):
+        blind_decode.load_label_key(pack)
+    verify = make_label_pack(tmp_path / "verify", tmp_path / "src_v", mode="verify")
+    vpack = discover(verify).packs[0]
+    claim = label_ids(verify)["SECRET_clip_source_0"]
+    edit_key(verify, lambda k: k["items"][claim].__setitem__("models", []))
+    with pytest.raises(ValueError, match="нет models"):
+        blind_decode.load_label_key(vpack)
+    # missing ratings are fine: an unrated pack decodes
+    make_label_pack(verify, tmp_path / "src_v", mode="verify")
+    assert decode(vpack, {}, tmp_path / "vout")["summary"]["trap_check"]["status"] == "insufficient_evidence"
+
+
+def test_label_ratings_sanitized_before_progress_and_decode(tmp_path: Path) -> None:
+    verify = make_label_pack(tmp_path / "verify", tmp_path / "src_v", mode="verify")
+    vpack = discover(verify).packs[0]
+    ids = label_ids(verify)
+    claim, trap = ids["SECRET_clip_source_0"], ids["SECRET_clip_source_2"]
+    bad = {claim: {"unclear": True}, trap: {"unclear": True, "core": "confirmed"}}  # allow_unclear: false
+    assert blind_listen.pack_progress(vpack, {"groups": bad}) == {"done": 1, "total": 4}
+    results = decode(vpack, bad, tmp_path / "vout")
+    rows = {r["group"]: r for r in results["groups"]}
+    assert rows[claim]["verdict"] == "not_rated" and rows[claim]["unclear"] is False
+    assert rows[trap]["verdict"] == "confirmed"  # the invalid unclear flag does not hide the confirmation
+    assert results["progress"] == {"done": 1, "total": 4}
+    gold = make_label_pack(tmp_path / "gold", tmp_path / "src_g")
+    gpack = discover(gold).packs[0]
+    gids = label_ids(gold)
+    groups = {gids["SECRET_clip_source_0"]: {"core": "anger", "alt": "anger", "intensity": 2},
+              gids["SECRET_clip_source_1"]: {"core": "nope", "unclear": "yes"}}
+    assert blind_listen.pack_progress(gpack, {"groups": groups}) == {"done": 1, "total": 5}
+    rows = {r["group"]: r for r in decode(gpack, groups, tmp_path / "gout")["groups"]}
+    assert rows[gids["SECRET_clip_source_0"]]["alt"] is None  # alt == core dropped
+    assert rows[gids["SECRET_clip_source_1"]]["core"] is None and not rows[gids["SECRET_clip_source_1"]]["complete"]
+
+
+def test_gold_meta_flat_and_no_text_repeat_agreement(tmp_path: Path) -> None:
+    folder = make_label_pack(tmp_path / "label", tmp_path / "src")
+    pack = discover(folder).packs[0]
+    ids = label_ids(folder)
+    original, repeat = ids["SECRET_clip_source_0"], ids["SECRET_clip_source_0_again"]
+    edit_key(folder, lambda k: k["items"][original].__setitem__("meta", {"acoustics": "clean", "speaker": "s1"}))
+    groups = {original: {"core": "anger", "intensity": 2}, repeat: {"core": "anger", "intensity": 2}}
+    results = decode(pack, groups, tmp_path / "out")
+    cons = results["summary"]["self_consistency"]
+    assert (cons["judged"], cons["exact_agree"]) == (1, 1)
+    assert (cons["no_text"]["judged"], cons["no_text"]["exact_agree"]) == (1, 1)
+    assert "unclear" in cons["unclear_policy"]
+    gold = json.loads((tmp_path / "out" / "gold.json").read_text(encoding="utf-8"))
+    item = next(i for i in gold["items"] if i["group"] == original)
+    assert item["meta"]["acoustics"] == "clean" and item["meta"]["speaker"] == "s1" and "meta" not in item["meta"]
+    assert gold["self_consistency"]["no_text"]["judged"] == 1
+    md = (tmp_path / "out" / "results_decoded.md").read_text(encoding="utf-8")
+    assert "Без открытого текста" in md and "Правило для «не разобрать»" in md
+    # text opened on one side: counted overall, left out of the no-text agreement
+    groups[original]["text_shown"] = True
+    cons = decode(pack, groups, tmp_path / "out2")["summary"]["self_consistency"]
+    assert cons["judged"] == 1 and cons["no_text"]["judged"] == 0 and cons["no_text"]["pairs"] == 0
+
+
+def page_script() -> str:
+    html = blind_listen.HTML_TEMPLATE.read_text(encoding="utf-8")
+    script = re.search(r"<script>(.*)</script>", html, re.S)
+    assert script is not None
+    return script.group(1)
+
+
+def js_function(script: str, name: str) -> str:
+    start = script.index(f"function {name}(")
+    end = script.index("\n}\n", start)
+    return script[start:end]
+
+
+def test_page_label_hotkeys_question_mark_and_shift_guard() -> None:
+    body = js_function(page_script(), "labelKeydown")
+    question = body.index('e.key === "?"')
+    assert question < body.index("choiceKey(") and question < body.index("intensityKey(")
+    shift_guard = body.index("if (!e.shiftKey)")
+    assert shift_guard < body.index("choiceKey(") and shift_guard < body.index("intensityKey(")
+
+
+def test_page_save_queue_keyed_by_pack_and_decode_drains() -> None:
+    script = page_script()
+    assert "function saveKey(pack, groupId)" in script
+    save_now = js_function(script, "saveNow")
+    assert "saveKey(pack, group.id)" in save_now and "S.inflightState[key]" in save_now
+    assert "groupState(group, pack)" in save_now and "pack.index" in save_now
+    assert not re.search(r"S\.(pending|inflight|saveTimers)\[group\.id\]", script)  # no pack-less keys left
+    flush = js_function(script, "flushSaves")
+    assert "S.inflightState" in flush and "sendBeacon" in flush and "=== true" in flush
+    assert flush.index("if (sent") > flush.index("sendBeacon")
+    assert 'addEventListener("pagehide", flushSaves)' in script
+    drain = js_function(script, "drainSaves")
+    assert "S.inflight" in drain and "S.pending" in drain and "throw new Error" in drain
+    decode_handler = script[script.index('$("#doDec").onclick'):]
+    decode_handler = decode_handler[:decode_handler.index("\n  };")]
+    assert decode_handler.index("btn.disabled = true") < decode_handler.index("await drainSaves(pack)")
+    assert decode_handler.index("await drainSaves(pack)") < decode_handler.index('api("/api/decode"')
+    assert "return;" in decode_handler[:decode_handler.index('api("/api/decode"')]  # a failed write aborts
+
+
+def test_page_playback_sync_and_errors() -> None:
+    script = page_script()
+    assert "const LABEL_SYNC_S = 0.05;" in script and "> 0.12" not in script.split("class LabelPlayer")[1]
+    assert "this.video.muted = !!group.audio;" in script  # video alone keeps its own sound
+    assert ".play().catch(() => {})" not in script  # no silently swallowed playback failures
+    assert "function setPlaybackError" in script and script.count("watchMediaErrors(") >= 5

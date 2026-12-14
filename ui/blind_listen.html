@@ -132,6 +132,33 @@ details.readme pre { white-space: pre-wrap; font: 13px/1.45 inherit; margin: 8px
 .keys { font-size: 12px; color: var(--muted); line-height: 1.8; }
 kbd { border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; background: var(--panel); font: 12px ui-monospace, monospace; }
 .wait { color: var(--muted); padding: 30px; text-align: center; }
+/* label mode */
+.claim { border: 2px solid var(--accent); background: var(--accent-soft); border-radius: 10px; padding: 10px 14px; margin: 10px 0 0; font-size: 17px; font-weight: 650; }
+.tw { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 8px; font-size: 13px; color: var(--muted); }
+.tw .tw-state { padding: 2px 10px; border-radius: 999px; border: 1px solid var(--border); }
+.tw .tw-state.in { background: var(--good); border-color: var(--good); color: #fff; font-weight: 600; }
+.twbar { position: relative; height: 8px; border-radius: 4px; background: var(--panel-2); border: 1px solid var(--border); margin-top: 6px; overflow: hidden; }
+.twbar .band { position: absolute; top: 0; bottom: 0; background: var(--good); opacity: .45; }
+.twbar .cur { position: absolute; top: -1px; bottom: -1px; width: 2px; background: var(--accent); }
+.htext { margin-top: 10px; }
+.htext .tx { margin-top: 8px; padding: 8px 12px; border-left: 3px solid var(--border); background: var(--panel-2); border-radius: 6px; font-size: 14px; }
+.htext .tx div + div { margin-top: 4px; }
+.htext .tx small { color: var(--muted); margin-right: 6px; }
+.lsec { margin-top: 12px; }
+.lsec:first-child { margin-top: 0; }
+.lsec h3 { font-size: 14px; margin: 0 0 6px; color: var(--muted); font-weight: 600; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.choices { display: flex; gap: 6px; flex-wrap: wrap; }
+.choice { display: inline-flex; gap: 8px; align-items: center; border: 1px solid var(--border); background: var(--panel); border-radius: 8px; padding: 7px 12px; font-weight: 600; }
+.choice:hover { border-color: var(--accent); }
+.choice .k { font: 11px ui-monospace, monospace; color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; }
+.choice.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.choice.on .k { color: #fff; border-color: rgba(255,255,255,.6); }
+.choice.alt { border-color: var(--warn); box-shadow: inset 0 0 0 2px var(--warn); }
+.choice.alt::after { content: "либо"; font-size: 11px; color: var(--warn); font-weight: 600; }
+.choice.dim { opacity: .5; }
+.choice.unclear.on { background: var(--warn); border-color: var(--warn); }
+.altmode { color: var(--warn); font-weight: 600; }
+.donebadge { font-weight: 600; }
 @media (max-width: 860px) {
   .layout { grid-template-columns: 1fr; padding: 10px; }
   aside.groups { position: static; max-height: 220px; }
@@ -186,6 +213,29 @@ applyTheme(theme);
 $("#themeBtn").onclick = () => { theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length]; store.set("blindListen.theme", theme); applyTheme(theme); };
 
 /* ---------------------------------------------------------------- player */
+/* Playback failures are always shown: a clip that silently does not play would be rated as "heard". */
+function setPlaybackError(text) {
+  setSaved(text, true);
+  const host = $("#playerHost"); if (!host) return;
+  let el = host.querySelector(".play-err");
+  if (!el) { el = document.createElement("div"); el.className = "banner err play-err"; host.prepend(el); }
+  el.textContent = text;
+}
+function playFailed(what) {
+  return (err) => {
+    if (err && err.name === "AbortError") return;  // play() interrupted by pause()/seek: normal
+    setPlaybackError(`Не удалось воспроизвести ${what}: ${err && err.message ? err.message : err}`);
+  };
+}
+function watchMediaErrors(el, what) {
+  el.addEventListener("error", () => {
+    if (!el.getAttribute("src")) return;  // destroy() clears src on purpose
+    const code = el.error ? el.error.code : 0;
+    const reason = {1: "загрузка прервана", 2: "ошибка сети", 3: "не удалось декодировать", 4: "формат не поддерживается"}[code] || "неизвестная ошибка";
+    setPlaybackError(`Не удалось загрузить ${what}: ${reason}`);
+  });
+}
+
 class Player {
   constructor(group, host, hooks) {
     this.group = group; this.hooks = hooks; this.items = new Map(); this.order = [];
@@ -196,10 +246,12 @@ class Player {
     if (group.video) {
       this.video = document.createElement("video");
       this.video.src = group.video.url; this.video.muted = true; this.video.playsInline = true; this.video.preload = "auto";
+      watchMediaErrors(this.video, "видео");
       host.appendChild(this.video);
     }
     const add = (item, role, index) => {
       const el = new Audio(); el.preload = item.sync ? "auto" : "metadata"; el.src = item.url;
+      watchMediaErrors(el, `звук «${item.label || item.id}»`);
       const key = `${role}${index}`;
       this.items.set(key, {key, el, sync: !!item.sync, id: item.id, role});
       this.order.push(key);
@@ -237,7 +289,7 @@ class Player {
   playSync() {
     const t = this.master.currentTime;
     this.alignSync(t);
-    for (const el of this.syncEls()) el.play().catch(() => {});
+    for (const el of this.syncEls()) el.play().catch(playFailed(el === this.video ? "видео" : "звук"));
   }
   play() {
     const c = this.cur(); if (!c) return;
@@ -246,7 +298,7 @@ class Player {
       this.playSync();
     } else {
       if (c.el.ended) c.el.currentTime = this.loopA ?? 0;
-      c.el.play().catch(() => {});
+      c.el.play().catch(playFailed("звук"));
     }
     this.hooks.onChange();
   }
@@ -268,7 +320,7 @@ class Player {
       if (prev && prev.key === key && !next.el.ended) start = autoplay ? 0 : next.el.currentTime;
       next.el.currentTime = start;
       this.active = key;
-      if (autoplay) next.el.play().catch(() => {});
+      if (autoplay) next.el.play().catch(playFailed("звук"));
     }
     this.hooks.onChange();
   }
@@ -296,7 +348,7 @@ class Player {
           if (el === this.master) continue;
           const drift = Math.abs(el.currentTime - t);
           if (drift > (el === active ? 0.12 : 0.05)) el.currentTime = t;
-          if (el.paused && !el.ended) el.play().catch(() => {});
+          if (el.paused && !el.ended) el.play().catch(playFailed(el === this.video ? "видео" : "звук"));
         }
       }
       if (this.loopB !== null && this.time() >= this.loopB) this.seekTo(this.loopA);
@@ -313,7 +365,8 @@ class Player {
 }
 
 /* ---------------------------------------------------------------- app state */
-const S = {summary: null, packIndex: 0, pack: null, groupIndex: 0, player: null, prepared: {}, saveTimers: {}, pending: {}, decodedNow: false,
+const S = {summary: null, packIndex: 0, pack: null, groupIndex: 0, player: null, prepared: {}, saveTimers: {}, pending: {}, inflight: {}, inflightState: {}, saveErrors: {}, decodedNow: false,
+  altMode: false, textOpen: false,
   volume: Number(store.get("blindListen.volume", 1)), muted: !!store.get("blindListen.muted", false), rankNote: ""};
 
 function applyVolume(vol, muted) {
@@ -329,8 +382,11 @@ function applyVolume(vol, muted) {
   if (btn) { btn.textContent = (S.muted || S.volume === 0) ? "🔇" : S.volume < 0.45 ? "🔉" : "🔊"; btn.classList.toggle("on", S.muted); }
 }
 
-function groupState(group) {
-  const all = S.pack.ratings;
+function isLabel() { return !!(S.pack && S.pack.mode === "label"); }
+
+function groupState(group, pack = S.pack) {
+  if (pack.mode === "label") return labelState(group, pack);
+  const all = pack.ratings;
   if (!all[group.id]) all[group.id] = {scores: {}, notes: {}, tags: {}, comment: "", listened: []};
   const st = all[group.id];
   st.scores = st.scores || {}; st.notes = st.notes || {}; st.tags = st.tags || {}; st.listened = st.listened || []; st.comment = st.comment || "";
@@ -338,6 +394,7 @@ function groupState(group) {
 }
 
 function groupStatus(group) {
+  if (isLabel()) return labelStatus(group);
   const st = S.pack.ratings[group.id];
   const scores = st && st.scores ? st.scores : {};
   const n = group.variants.filter((v) => scores[v.id] !== undefined).length;
@@ -346,44 +403,97 @@ function groupStatus(group) {
 }
 
 function progressText(p, mode) {
+  if (mode === "label") return `размечено ${p.done} / ${p.total}`;
   const unit = mode === "single" ? "клипов" : "групп";
   return `оценено ${p.done} из ${p.total} ${unit}`;
 }
 
-function scheduleSave(group) {
-  S.pending[group.id] = true;
-  clearTimeout(S.saveTimers[group.id]);
+/* Saves are keyed by (pack, group): two packs may both have a "c01", and a save queued in one pack must never
+   be sent with another pack's index or state. Every entry keeps its owning pack object. */
+function saveKey(pack, groupId) { return `${pack.index}\u241f${groupId}`; }
+function packOfKey(key) { return key.slice(0, key.indexOf("\u241f")); }
+function markPending(group, pack = S.pack) { S.pending[saveKey(pack, group.id)] = {pack, group}; }
+function isPending(group, pack = S.pack) { return !!S.pending[saveKey(pack, group.id)]; }
+
+function scheduleSave(group, pack = S.pack) {
+  const key = saveKey(pack, group.id);
+  markPending(group, pack);
+  clearTimeout(S.saveTimers[key]);
   setSaved("Сохраняю…");
-  S.saveTimers[group.id] = setTimeout(() => saveNow(group), 350);
+  S.saveTimers[key] = setTimeout(() => saveNow(group, pack), 350);
 }
 
-async function saveNow(group) {
-  clearTimeout(S.saveTimers[group.id]);
-  if (!S.pending[group.id]) return;
-  const packIndex = S.pack.index;
-  const state = groupState(group);
-  try {
-    const res = await api("/api/ratings", {pack: packIndex, group: group.id, state});
-    S.pending[group.id] = false;
-    if (S.pack && S.pack.index === packIndex) S.pack.progress = res.progress;
-    const tab = S.summary.packs[packIndex]; if (tab) tab.progress = res.progress;
-    renderTabs(); renderGroupList(); renderFooter();
-    setSaved(`Сохранено ✓ ${new Date().toLocaleTimeString("ru-RU")}`);
-  } catch (err) {
-    setSaved(`Не сохранено: ${err.message}. Повторю через 3 с`, true);
-    S.saveTimers[group.id] = setTimeout(() => saveNow(group), 3000);
+/* Send one group's queued state; resolves true when nothing is left unsaved for it, false on a failed write. */
+async function saveNow(group, pack = S.pack) {
+  const key = saveKey(pack, group.id);
+  clearTimeout(S.saveTimers[key]);
+  while (S.inflight[key]) await S.inflight[key];  // one request per (pack, group) at a time, in order
+  if (!S.pending[key]) return !S.saveErrors[key];
+  delete S.pending[key];  // changes made while the request runs queue it again
+  const packIndex = pack.index;
+  const state = JSON.parse(JSON.stringify(groupState(group, pack)));
+  S.inflightState[key] = {pack: packIndex, group: group.id, state};
+  const run = (async () => {
+    try {
+      const res = await api("/api/ratings", {pack: packIndex, group: group.id, state});
+      delete S.saveErrors[key];
+      pack.progress = res.progress;
+      const tab = S.summary.packs[packIndex]; if (tab) tab.progress = res.progress;
+      renderTabs();
+      if (S.pack === pack) { renderGroupList(); renderFooter(); }
+      setSaved(`Сохранено ✓ ${new Date().toLocaleTimeString("ru-RU")}`);
+      return true;
+    } catch (err) {
+      if (!S.pending[key]) S.pending[key] = {pack, group};
+      S.saveErrors[key] = err.message || String(err);
+      setSaved(`Не сохранено: ${S.saveErrors[key]}. Повторю через 3 с`, true);
+      S.saveTimers[key] = setTimeout(() => saveNow(group, pack), 3000);
+      return false;
+    }
+  })();
+  S.inflight[key] = run;
+  try { return await run; } finally {
+    if (S.inflight[key] === run) { delete S.inflight[key]; delete S.inflightState[key]; }
   }
 }
 
+/* Wait for every queued and in-flight save of one pack; throws when any write failed. */
+async function drainSaves(pack) {
+  const mine = (obj) => Object.keys(obj).filter((k) => obj[k] && packOfKey(k) === String(pack.index));
+  for (let round = 0; round < 3; round += 1) {
+    await Promise.all(mine(S.inflight).map((k) => S.inflight[k]));
+    const queued = mine(S.pending);
+    if (!queued.length) break;
+    const results = await Promise.all(queued.map((k) => saveNow(S.pending[k].group, S.pending[k].pack)));
+    if (results.includes(false)) break;
+  }
+  const failed = mine(S.saveErrors);
+  const left = mine(S.pending).concat(mine(S.inflight));
+  if (failed.length || left.length) {
+    const ids = [...new Set(failed.concat(left))].map((k) => k.slice(k.indexOf("\u241f") + 1));
+    const reason = failed.length ? S.saveErrors[failed[0]] : "запись ещё не завершена";
+    throw new Error(`не все оценки сохранены (${ids.join(", ")}): ${reason}`);
+  }
+}
+
+/* Page closing: send every queued state and every in-flight snapshot (its request may be cut off). */
 function flushSaves() {
-  if (!S.pack) return;
-  for (const group of S.pack.groups) {
-    if (!S.pending[group.id]) continue;
-    const body = JSON.stringify({pack: S.pack.index, group: group.id, state: groupState(group)});
-    try { navigator.sendBeacon("/api/ratings", new Blob([body], {type: "application/json"})); S.pending[group.id] = false; } catch { /* page is closing */ }
+  const bodies = {};
+  for (const [key, entry] of Object.entries(S.inflightState)) {
+    if (entry) bodies[key] = {pack: entry.pack, group: entry.group, state: entry.state};
+  }
+  for (const [key, entry] of Object.entries(S.pending)) {
+    if (entry) bodies[key] = {pack: entry.pack.index, group: entry.group.id, state: groupState(entry.group, entry.pack)};
+  }
+  for (const [key, body] of Object.entries(bodies)) {
+    let sent = false;
+    try { sent = navigator.sendBeacon("/api/ratings", new Blob([JSON.stringify(body)], {type: "application/json"})) === true; }
+    catch { sent = false; /* page is closing */ }
+    if (sent && S.pending[key]) delete S.pending[key];
   }
 }
 window.addEventListener("beforeunload", flushSaves);
+window.addEventListener("pagehide", flushSaves);
 
 function setSaved(text, error = false) {
   const el = $("#saved"); if (!el) return;
@@ -416,7 +526,7 @@ function renderGroupList() {
     const b = document.createElement("button");
     b.className = "g" + (i === S.groupIndex ? " active" : "");
     const mark = status === "full" ? "●" : status === "part" ? "◐" : "○";
-    const comment = (S.pack.ratings[g.id] || {}).comment ? " ✎" : "";
+    const comment = (S.pack.ratings[g.id] || {})[isLabel() ? "note" : "comment"] ? " ✎" : "";
     b.innerHTML = `<span class="st ${status}">${mark}</span><span class="nm">${esc(g.title)}${comment}<span class="cap">${esc(g.caption)}</span></span>`;
     b.onclick = () => openGroup(i);
     box.appendChild(b);
@@ -450,6 +560,7 @@ function dupBannerHtml(group) {
 }
 
 function renderGroup() {
+  if (isLabel()) { renderLabelGroup(); return; }
   const main = $("#main");
   if (S.player) { S.player.destroy(); S.player = null; }
   S.rankNote = "";
@@ -756,7 +867,7 @@ function openGroup(i) {
 }
 
 async function openPack(index) {
-  if (S.pack) { for (const g of S.pack.groups) if (S.pending[g.id]) await saveNow(g); }
+  if (S.pack) { const old = S.pack; for (const g of old.groups) if (isPending(g, old)) saveNow(g, old); }  // keyed by pack: safe to finish in the background
   if (S.player) { S.player.destroy(); S.player = null; }
   S.packIndex = index;
   store.set(`blindListen.pack.${S.summary.title}`, index);
@@ -776,10 +887,11 @@ $("#overlay").addEventListener("click", (e) => { if (e.target.id === "overlay") 
 function confirmDecode() {
   const pack = S.pack; const p = pack.progress;
   const unrated = pack.mode === "single" ? [] : pack.groups.filter((g) => groupStatus(g) !== "full").map((g) => g.title);
+  const unitLeft = pack.mode === "label" ? "Не размечены" : "Не до конца оценены";
   const left = p.total - p.done;
   openModal(`<h3>Расшифровать ключи набора «${esc(pack.title)}»?</h3>
     <p>Сейчас ${esc(progressText(p, pack.mode))}.${left > 0 ? ` <b>Не оценено ещё ${left}.</b>` : " Всё оценено."}</p>
-    ${unrated.length ? `<p style="color:var(--muted);font-size:13px">Не до конца оценены: ${unrated.slice(0, 20).map(esc).join(", ")}${unrated.length > 20 ? "…" : ""}</p>` : ""}
+    ${unrated.length ? `<p style="color:var(--muted);font-size:13px">${unitLeft}: ${unrated.slice(0, 20).map(esc).join(", ")}${unrated.length > 20 ? "…" : ""}</p>` : ""}
     <p>После расшифровки вы увидите, какой вариант какой. Честно переслушать этот набор вслепую уже не получится.
        Итоги сохранятся в <code>results_decoded.md</code> и <code>results_decoded.json</code> рядом с оценками.</p>
     <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
@@ -788,8 +900,17 @@ function confirmDecode() {
     </div>`);
   $("#cancelDec").onclick = closeModal;
   $("#doDec").onclick = async () => {
-    for (const g of pack.groups) if (S.pending[g.id]) await saveNow(g);
-    $("#doDec").disabled = true; $("#doDec").textContent = "Расшифровываю…";
+    const btn = $("#doDec");
+    if (btn.disabled) return;
+    btn.disabled = true; btn.textContent = "Сохраняю оценки…";
+    try { await drainSaves(pack); }
+    catch (err) {
+      setSaved(`Не сохранено: ${err.message}`, true);
+      openModal(`<h3>Расшифровка отменена</h3><p>Сначала нужно сохранить все оценки, иначе итоги будут неполными: ${esc(err.message)}</p>
+        <p>Проверьте, что сервер работает, и попробуйте ещё раз.</p><button class="btn" onclick="closeModal()">Закрыть</button>`);
+      return;
+    }
+    btn.textContent = "Расшифровываю…";
     try {
       const res = await api("/api/decode", {pack: pack.index, confirm: true});
       pack.decoded = true; S.summary.packs[pack.index].decoded = true;
@@ -858,6 +979,7 @@ function renderMarkdown(md) {
 
 /* ---------------------------------------------------------------- keys */
 function showHelp() {
+  if (isLabel()) { showLabelHelp(); return; }
   openModal(`<h3>Горячие клавиши</h3>
     <div class="keys">
       <kbd>Пробел</kbd> пуск / пауза<br>
@@ -881,6 +1003,7 @@ document.addEventListener("keydown", (e) => {
   }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   if ($("#overlay").classList.contains("open")) { if (e.key === "Escape") closeModal(); return; }
+  if (isLabel()) { labelKeydown(e); return; }
   const p = S.player; const group = S.pack && S.pack.groups[S.groupIndex];
   const code = e.code;
   const focused = document.activeElement;
@@ -903,6 +1026,416 @@ document.addEventListener("keydown", (e) => {
   else if (code === "Equal" || code === "NumpadAdd") { e.preventDefault(); applyVolume(S.volume + 0.1, false); }
   else if (e.key === "?") { showHelp(); }
 });
+
+
+/* ---------------------------------------------------------------- label mode */
+const LABEL_SYNC_S = 0.05;  // max video/audio drift before the video is re-seeked
+class LabelPlayer {
+  /* One clip: a video with its own sound, an audio file, or a muted video driven by a separate audio file. */
+  constructor(group, host, hooks) {
+    this.hooks = hooks; this.destroyed = false; this.listenedTime = 0; this.lastTick = null;
+    this.video = null; this.audio = null;
+    if (group.video) {
+      this.video = document.createElement("video");
+      this.video.src = group.video.url; this.video.playsInline = true; this.video.preload = "auto";
+      // video only: it plays with its own sound (native A/V sync); with a separate audio file it stays muted
+      this.video.muted = !!group.audio;
+      watchMediaErrors(this.video, "видео");
+      host.appendChild(this.video);
+      this.video.addEventListener("click", () => this.toggle());
+    }
+    if (group.audio) {
+      this.audio = new Audio(); this.audio.preload = "auto"; this.audio.src = group.audio.url;
+      watchMediaErrors(this.audio, "звук");
+    }
+    this.master = this.audio || this.video;
+    this.master.addEventListener("play", () => this.hooks.onPlay());
+    this.master.addEventListener("ended", () => { this.pause(); this.hooks.onListened(); this.hooks.onChange(); });
+    this.master.addEventListener("loadedmetadata", () => this.hooks.onChange());
+    this.timer = setInterval(() => this.tick(), 100);
+  }
+  els() { return [this.audio, this.video].filter(Boolean); }
+  setVolume(vol, muted) { this.master.volume = muted ? 0 : Math.max(0, Math.min(1, vol)); }
+  destroy() {
+    this.destroyed = true; clearInterval(this.timer); this.pause();
+    for (const el of this.els()) { el.removeAttribute("src"); el.load(); }
+    if (this.video) this.video.remove();
+  }
+  isPlaying() { return !this.master.paused && !this.master.ended; }
+  time() { return this.master.currentTime || 0; }
+  duration() { return isFinite(this.master.duration) ? this.master.duration : 0; }
+  pause() { for (const el of this.els()) el.pause(); }
+  play() {
+    if (this.master.ended || (this.duration() && this.time() >= this.duration() - 0.05)) this.seekTo(0);
+    const t = this.time();
+    for (const el of this.els()) {
+      if (el !== this.master && Math.abs(el.currentTime - t) > 0.03) el.currentTime = t;
+      el.play().catch(playFailed(el === this.video ? "видео" : "звук"));
+    }
+    this.hooks.onChange();
+  }
+  toggle() { if (this.isPlaying()) { this.pause(); this.hooks.onChange(); } else this.play(); }
+  seekTo(t) {
+    const d = this.duration(); t = Math.max(0, d ? Math.min(t, d - 0.01) : t);
+    for (const el of this.els()) el.currentTime = t;
+    this.hooks.onChange();
+  }
+  seek(delta) { this.seekTo(this.time() + delta); }
+  playFrom(t) { this.pause(); this.seekTo(t); this.play(); }
+  tick() {
+    if (this.destroyed) return;
+    const now = performance.now();
+    if (this.isPlaying()) {
+      // separate audio drives a muted video: keep them within LABEL_SYNC_S (a video alone needs no correction)
+      if (this.video && this.audio && Math.abs(this.video.currentTime - this.audio.currentTime) > LABEL_SYNC_S) this.video.currentTime = this.audio.currentTime;
+      if (this.video && this.audio && this.video.paused && !this.video.ended) this.video.play().catch(playFailed("видео"));
+      if (this.lastTick !== null) {
+        this.listenedTime += (now - this.lastTick) / 1000;
+        if (this.listenedTime >= Math.min(1.5, Math.max(0.3, this.duration() * 0.5))) this.hooks.onListened();
+      }
+    }
+    this.lastTick = this.isPlaying() ? now : null;
+    this.hooks.onTick();
+  }
+}
+
+const DEFAULT_INTENSITY_KEYS = ["q", "w", "e"];
+function cfg() { return S.pack.label_config || {choices: []}; }
+function choiceKey(c, i) { return c.key || (i < 9 ? String(i + 1) : ""); }
+function intensityKey(c, i) { return c.key || DEFAULT_INTENSITY_KEYS[i] || ""; }
+function keyMatches(e, key) {
+  if (!key) return false;
+  const k = String(key).toLowerCase();
+  if (/^[0-9]$/.test(k)) return e.code === `Digit${k}` || e.code === `Numpad${k}`;
+  if (/^[a-z]$/.test(k)) return e.code === `Key${k.toUpperCase()}`;
+  return e.key.toLowerCase() === k;
+}
+function sameId(a, b) { return a !== null && a !== undefined && a === b; }
+function findChoice(id) { return (cfg().choices || []).find((c) => sameId(c.id, id)) || null; }
+function needsIntensity(st) {
+  const c = findChoice(st.core);
+  return !!(c && !c.skip_intensity && (cfg().intensity_choices || []).length);
+}
+
+function labelState(group, pack = S.pack) {
+  const all = pack.ratings;
+  const st = all[group.id] || (all[group.id] = {});
+  if (st.core === undefined) st.core = null;
+  if (st.alt === undefined) st.alt = null;
+  if (st.intensity === undefined) st.intensity = null;
+  if (!Array.isArray(st.delivery)) st.delivery = [];
+  st.unclear = st.unclear === true; st.text_shown = st.text_shown === true; st.listened = st.listened === true;
+  st.note = typeof st.note === "string" ? st.note : "";
+  st.plays = Number.isInteger(st.plays) ? st.plays : 0;
+  return st;
+}
+
+function labelComplete(st) {
+  if (!st) return false;
+  if (st.unclear === true) return true;
+  const c = findChoice(st.core);
+  if (!c) return false;
+  const ints = cfg().intensity_choices || [];
+  if (!ints.length || c.skip_intensity) return true;
+  return ints.some((i) => sameId(i.id, st.intensity));
+}
+
+function labelStatus(group) {
+  const st = S.pack.ratings[group.id];
+  if (labelComplete(st)) return "full";
+  if (st && (st.core !== null && st.core !== undefined || (st.delivery || []).length || st.note)) return "part";
+  return "none";
+}
+
+function labelChanged(group, {now = true} = {}) {
+  markPending(group);
+  if (now) { setSaved("Сохраняю…"); saveNow(group); } else scheduleSave(group);
+  renderLabelControls(group); renderGroupList(); renderDoneBadge(group);
+}
+
+function pickChoice(group, id) {
+  const st = labelState(group);
+  if (S.altMode && st.core !== null && !st.unclear) {
+    if (!sameId(st.core, id)) st.alt = sameId(st.alt, id) ? null : id;
+    S.altMode = false;
+  } else {
+    S.altMode = false;
+    if (sameId(st.core, id)) { st.core = null; st.alt = null; st.intensity = null; }
+    else {
+      st.core = id; st.unclear = false;
+      if (sameId(st.alt, id)) st.alt = null;
+      if (!needsIntensity(st)) st.intensity = null;
+    }
+  }
+  labelChanged(group);
+}
+
+function pickIntensity(group, id) {
+  const st = labelState(group);
+  if (st.unclear || !needsIntensity(st)) return;
+  st.intensity = sameId(st.intensity, id) ? null : id;
+  labelChanged(group);
+}
+
+function toggleDelivery(group, id) {
+  const st = labelState(group);
+  st.delivery = st.delivery.includes(id) ? st.delivery.filter((d) => d !== id)
+    : (cfg().delivery_tags || []).map((t) => t.id).filter((t) => t === id || st.delivery.includes(t));
+  labelChanged(group);
+}
+
+function toggleUnclear(group) {
+  if (!cfg().allow_unclear) return;
+  const st = labelState(group);
+  st.unclear = !st.unclear;
+  if (st.unclear) { st.core = null; st.alt = null; st.intensity = null; S.altMode = false; }
+  labelChanged(group);
+}
+
+function toggleAltMode(group) {
+  const st = labelState(group);
+  if (!cfg().allow_alt) return;
+  if (st.core === null || st.unclear) { S.altMode = false; setSaved("Сначала выберите основной вариант, потом запасной (A)."); return; }
+  S.altMode = !S.altMode;
+  renderLabelControls(group);
+}
+
+function revealText(group, show) {
+  if (!group.hidden_text) return;
+  S.textOpen = show === undefined ? !S.textOpen : show;
+  const st = labelState(group);
+  if (S.textOpen && !st.text_shown) { st.text_shown = true; labelChanged(group); }
+  renderHiddenText(group);
+}
+
+function renderHiddenText(group) {
+  const box = $("#htext"); if (!box) return;
+  const ht = group.hidden_text;
+  if (!ht) { box.innerHTML = ""; return; }
+  const st = labelState(group);
+  const mark = st.text_shown ? ' <span class="badge warn" title="Отмечено в оценке: текст реплики открывали">текст открывали</span>' : "";
+  let html = `<button class="icon-btn" id="textBtn" title="Показать / скрыть текст реплики (T)">${S.textOpen ? "Скрыть текст" : "Показать текст"} <kbd>T</kbd></button>${mark}`;
+  if (S.textOpen) {
+    html += '<div class="tx">' + (ht.orig ? `<div><small>Оригинал</small>${esc(ht.orig)}</div>` : "") +
+      (ht.ru ? `<div><small>Перевод</small>${esc(ht.ru)}</div>` : "") + "</div>";
+  }
+  box.innerHTML = html;
+  $("#textBtn").onclick = () => revealText(group);
+}
+
+function renderDoneBadge(group) {
+  const el = $("#doneBadge"); if (!el) return;
+  const done = labelComplete(labelState(group));
+  el.className = "badge donebadge " + (done ? "ok" : "");
+  el.textContent = done ? "Готово ✓" : "Не размечено";
+}
+
+function renderLabelControls(group) {
+  const box = $("#labelBox"); if (!box) return;
+  const c = cfg(); const st = labelState(group);
+  const choices = (c.choices || []).map((ch, i) => {
+    const k = choiceKey(ch, i);
+    const cls = ["choice", sameId(st.core, ch.id) ? "on" : "", sameId(st.alt, ch.id) ? "alt" : "", st.unclear ? "dim" : ""].join(" ");
+    return `<button class="${cls}" data-choice="${i}" title="${esc(ch.label)}${k ? ` (${esc(k.toUpperCase())})` : ""}">${k ? `<span class="k">${esc(k.toUpperCase())}</span>` : ""}${esc(ch.label)}</button>`;
+  }).join("");
+  let html = `<div class="lsec"><h3>${esc(c.primary_label)}${S.altMode ? ' <span class="altmode">— выберите запасной вариант («либо так, либо так»)</span>' : ""}</h3><div class="choices">${choices}</div></div>`;
+  const extras = [];
+  if (c.allow_alt) {
+    const altChoice = findChoice(st.alt);
+    extras.push(`<button class="choice${S.altMode ? " on" : ""}" id="altBtn" title="Либо так, либо так: следующий выбор станет запасным (A)"><span class="k">A</span>Либо так, либо так${altChoice ? `: ${esc(altChoice.label)}` : ""}</button>`);
+  }
+  if (c.allow_unclear) extras.push(`<button class="choice unclear${st.unclear ? " on" : ""}" id="unclearBtn" title="Не разобрать (U)"><span class="k">U</span>Не разобрать</button>`);
+  if (extras.length) html += `<div class="lsec"><div class="choices">${extras.join("")}</div></div>`;
+  const ints = c.intensity_choices || [];
+  if (ints.length) {
+    const active = needsIntensity(st) && !st.unclear;
+    const hint = active ? "" : st.unclear ? " · не нужна" : st.core !== null ? " · для этого выбора не нужна" : " · сначала выберите основной вариант";
+    html += `<div class="lsec"><h3>${esc(c.intensity_label)}<span style="font-weight:400">${hint}</span></h3><div class="choices">` + ints.map((it, i) => {
+      const k = intensityKey(it, i);
+      return `<button class="choice${sameId(st.intensity, it.id) ? " on" : ""}${active ? "" : " dim"}" data-int="${i}" ${active ? "" : "disabled"}>${k ? `<span class="k">${esc(k.toUpperCase())}</span>` : ""}${esc(it.label)}</button>`;
+    }).join("") + "</div></div>";
+  }
+  const tags = c.delivery_tags || [];
+  if (tags.length) {
+    html += `<div class="lsec"><h3>${esc(c.delivery_label)} <span style="font-weight:400">· можно несколько</span></h3><div class="choices">` +
+      tags.map((t, i) => `<button class="chip${st.delivery.includes(t.id) ? " on" : ""}" data-tag="${i}">${esc(t.label)}</button>`).join("") + "</div></div>";
+  }
+  box.innerHTML = html;
+  box.querySelectorAll("[data-choice]").forEach((b) => { b.onclick = () => pickChoice(group, c.choices[Number(b.dataset.choice)].id); });
+  box.querySelectorAll("[data-int]").forEach((b) => { b.onclick = () => pickIntensity(group, ints[Number(b.dataset.int)].id); });
+  box.querySelectorAll("[data-tag]").forEach((b) => { b.onclick = () => toggleDelivery(group, tags[Number(b.dataset.tag)].id); });
+  const ab = $("#altBtn"); if (ab) ab.onclick = () => toggleAltMode(group);
+  const ub = $("#unclearBtn"); if (ub) ub.onclick = () => toggleUnclear(group);
+}
+
+function renderLabelGroup() {
+  const main = $("#main");
+  if (S.player) { S.player.destroy(); S.player = null; }
+  const pack = S.pack; const group = pack.groups[S.groupIndex];
+  if (!group) { main.innerHTML = '<div class="wait">В наборе нет клипов.</div>'; return; }
+  S.altMode = false;
+  const st = labelState(group);
+  S.textOpen = !!group.hidden_text && cfg().hide_text_by_default === false;
+  let readme = pack.readme ? `<details class="readme"><summary>Описание набора (README)</summary><pre>${esc(pack.readme)}</pre></details>` : "";
+  if (S.summary.readme) readme += `<details class="readme"><summary>Общее описание всех наборов</summary><pre>${esc(S.summary.readme)}</pre></details>`;
+  const decodedBanner = pack.decoded ? '<div class="banner">Ключи этого набора уже раскрыты: разметка дальше — не слепая.</div>' : "";
+  const tw = group.target_window;
+  const twHtml = tw ? `<div class="tw"><span>Целевая реплика: <b>${esc(tw.start_s.toFixed(1))}–${esc(tw.end_s.toFixed(1))} с</b></span>
+      <span class="tw-state" id="twState">вне реплики</span>
+      <button class="icon-btn" id="jumpBtn" title="К началу целевой реплики (G)">⇥ К реплике <kbd>G</kbd></button></div>` : "";
+  main.innerHTML = `
+    ${decodedBanner}
+    <section class="card">
+      <div class="ghead">
+        <div><h2>${esc(group.title)}</h2>${group.caption ? `<div class="cap">${esc(group.caption)}</div>` : ""}</div>
+        <div class="nav">
+          <span class="badge" id="doneBadge"></span>
+          <button class="icon-btn" id="prevG" title="Предыдущий клип ( [ )">←</button>
+          <span>${S.groupIndex + 1} из ${pack.groups.length}</span>
+          <button class="icon-btn" id="nextG" title="Следующий клип ( ] или Enter )">→</button>
+        </div>
+      </div>
+      ${group.claim ? `<div class="claim">${esc(group.claim)}</div>` : ""}
+      <div id="playerHost" style="margin-top:10px"></div>
+      <div class="transport">
+        <button class="play" id="playBtn">▶ Пуск</button>
+        <button class="icon-btn" id="replayBtn" title="С начала (R)">⟲ С начала</button>
+        <span class="time"><span id="timeLbl">0:00.0 / 0:00.0</span></span>
+        <input type="range" id="seekBar" min="0" max="1" step="0.01" value="0" aria-label="Позиция">
+        <span class="vol" title="Громкость воспроизведения (M — без звука, - / + — тише/громче)">
+          <button class="icon-btn" id="muteBtn" aria-label="Выключить звук">🔊</button>
+          <input type="range" id="volBar" min="0" max="100" step="1" value="${Math.round(S.volume * 100)}" aria-label="Громкость">
+          <span class="vlbl" id="volLbl">${Math.round((S.muted ? 0 : S.volume) * 100)}%</span>
+        </span>
+      </div>
+      ${tw ? '<div class="twbar" id="twBar"><div class="band" id="twBand"></div><div class="cur" id="twCur"></div></div>' : ""}
+      ${twHtml}
+      <div class="htext" id="htext"></div>
+      ${readme}
+    </section>
+    <section class="card">
+      <div id="labelBox"></div>
+      <div class="lsec"><textarea class="comment" id="lnote" placeholder="Заметка к клипу (необязательно)…">${esc(st.note)}</textarea></div>
+    </section>
+    <section class="card footer" id="footer"></section>`;
+  $("#prevG").onclick = () => moveGroup(-1);
+  $("#nextG").onclick = () => moveGroup(1);
+  $("#lnote").oninput = (e) => { st.note = e.target.value; labelChanged(group, {now: false}); };
+  const jb = $("#jumpBtn"); if (jb) jb.onclick = () => jumpToTarget(group);
+  renderLabelControls(group);
+  renderHiddenText(group);
+  renderDoneBadge(group);
+  renderFooter();
+  if (S.textOpen && !st.text_shown) { st.text_shown = true; labelChanged(group); }
+  startLabelPlayer(group);
+}
+
+function startLabelPlayer(group) {
+  const host = $("#playerHost");
+  if (!group.video && !group.audio) { host.innerHTML = '<div class="banner">У этого клипа нет ни видео, ни звука.</div>'; return; }
+  const pack = S.pack;
+  const player = new LabelPlayer(group, host, {
+    onChange: updateLabelTransport,
+    onTick: updateLabelTransport,
+    onPlay: () => { const st = labelState(group, pack); st.plays += 1; scheduleSave(group, pack); },
+    onListened: () => { const st = labelState(group, pack); if (!st.listened) { st.listened = true; scheduleSave(group, pack); } },
+  });
+  S.player = player;
+  applyVolume(S.volume, S.muted);
+  $("#playBtn").onclick = () => player.toggle();
+  $("#replayBtn").onclick = () => player.playFrom(0);
+  const vbar = $("#volBar"); if (vbar) vbar.oninput = (e) => applyVolume(Number(e.target.value) / 100, false);
+  const mbtn = $("#muteBtn"); if (mbtn) mbtn.onclick = () => applyVolume(S.volume, !S.muted);
+  const bar = $("#seekBar");
+  bar.oninput = () => player.seekTo(Number(bar.value));
+  updateLabelTransport();
+}
+
+function jumpToTarget(group) {
+  if (!S.player || !group.target_window) return;
+  S.player.playFrom(group.target_window.start_s);
+}
+
+function updateLabelTransport() {
+  const p = S.player; if (!p) return;
+  const t = p.time(); const d = p.duration();
+  const bar = $("#seekBar"); if (!bar) return;
+  if (document.activeElement !== bar) { bar.max = String(d || 1); bar.value = String(t); }
+  $("#timeLbl").textContent = `${fmt(t)} / ${fmt(d)}`;
+  $("#playBtn").textContent = p.isPlaying() ? "❚❚ Пауза" : "▶ Пуск";
+  const group = S.pack.groups[S.groupIndex]; const tw = group && group.target_window;
+  if (!tw) return;
+  const inside = t >= tw.start_s && t <= tw.end_s;
+  const state = $("#twState");
+  if (state) { state.classList.toggle("in", inside); state.textContent = inside ? "● идёт целевая реплика" : (t < tw.start_s ? "до реплики" : "после реплики"); }
+  if (d > 0) {
+    const band = $("#twBand"); const cur = $("#twCur");
+    if (band) { band.style.left = `${Math.min(100, tw.start_s / d * 100)}%`; band.style.width = `${Math.max(0, Math.min(tw.end_s, d) - tw.start_s) / d * 100}%`; }
+    if (cur) cur.style.left = `${Math.min(100, t / d * 100)}%`;
+  }
+}
+
+function nextLabelClip() {
+  const group = S.pack.groups[S.groupIndex];
+  if (group && isPending(group)) saveNow(group);
+  const n = S.pack.groups.length;
+  if (S.groupIndex + 1 < n) { openGroup(S.groupIndex + 1); return; }
+  const firstOpen = S.pack.groups.findIndex((g) => !labelComplete(S.pack.ratings[g.id]));
+  if (firstOpen >= 0 && firstOpen !== S.groupIndex) openGroup(firstOpen);
+  else setSaved(firstOpen < 0 ? "Все клипы размечены ✓ — можно расшифровать ключи." : "Это последний клип.");
+}
+
+function labelKeydown(e) {
+  const p = S.player; const group = S.pack && S.pack.groups[S.groupIndex];
+  if (!group) return;
+  const focused = document.activeElement;
+  if (focused && focused.tagName === "BUTTON" && (e.code === "Space" || e.code === "Enter")) focused.blur();
+  // "?" first: on the Russian layout it is Shift+7, which must open help, not pick choice 7
+  if (e.key === "?") { e.preventDefault(); showHelp(); return; }
+  const c = cfg();
+  if (!e.shiftKey) {  // Shift+digit/letter is never a choice or intensity hotkey
+    const ci = (c.choices || []).findIndex((ch, i) => keyMatches(e, choiceKey(ch, i)));
+    if (ci >= 0) { e.preventDefault(); pickChoice(group, c.choices[ci].id); return; }
+    const ii = (c.intensity_choices || []).findIndex((it, i) => keyMatches(e, intensityKey(it, i)));
+    if (ii >= 0) { e.preventDefault(); pickIntensity(group, c.intensity_choices[ii].id); return; }
+  }
+  const code = e.code;
+  if (code === "Space") { e.preventDefault(); if (p) p.toggle(); }
+  else if (code === "KeyR") { e.preventDefault(); if (p) p.playFrom(0); }
+  else if (code === "KeyG") { e.preventDefault(); jumpToTarget(group); }
+  else if (code === "KeyT") { e.preventDefault(); revealText(group); }
+  else if (code === "KeyA") { e.preventDefault(); toggleAltMode(group); }
+  else if (code === "KeyU") { e.preventDefault(); toggleUnclear(group); }
+  else if (code === "Enter" || code === "NumpadEnter") { e.preventDefault(); nextLabelClip(); }
+  else if (code === "ArrowLeft") { e.preventDefault(); if (p) p.seek(-3); }
+  else if (code === "ArrowRight") { e.preventDefault(); if (p) p.seek(3); }
+  else if (code === "BracketLeft") { e.preventDefault(); moveGroup(-1); }
+  else if (code === "BracketRight") { e.preventDefault(); moveGroup(1); }
+  else if (code === "KeyM") { e.preventDefault(); applyVolume(S.volume, !S.muted); }
+  else if (code === "Minus" || code === "NumpadSubtract") { e.preventDefault(); applyVolume(S.volume - 0.1, false); }
+  else if (code === "Equal" || code === "NumpadAdd") { e.preventDefault(); applyVolume(S.volume + 0.1, false); }
+  else if (code === "Escape") { if (S.altMode) { S.altMode = false; renderLabelControls(group); } }
+}
+
+function showLabelHelp() {
+  const c = cfg();
+  const choiceKeys = (c.choices || []).map((ch, i) => choiceKey(ch, i)).filter(Boolean);
+  const intKeys = (c.intensity_choices || []).map((it, i) => intensityKey(it, i)).filter(Boolean);
+  openModal(`<h3>Горячие клавиши</h3>
+    <div class="keys">
+      <kbd>Пробел</kbd> пуск / пауза · <kbd>R</kbd> с начала${S.pack.groups.some((g) => g.target_window) ? " · <kbd>G</kbd> к началу целевой реплики" : ""}<br>
+      ${choiceKeys.length ? `${choiceKeys.map((k) => `<kbd>${esc(k.toUpperCase())}</kbd>`).join(" ")} — ${esc(c.primary_label)}<br>` : ""}
+      ${intKeys.length ? `${intKeys.map((k) => `<kbd>${esc(k.toUpperCase())}</kbd>`).join(" ")} — ${esc(c.intensity_label)}<br>` : ""}
+      ${c.allow_alt ? "<kbd>A</kbd> «либо так, либо так»: следующий выбор станет запасным<br>" : ""}
+      ${c.allow_unclear ? "<kbd>U</kbd> не разобрать<br>" : ""}
+      <kbd>T</kbd> показать / скрыть текст реплики (отметится в оценке, что текст открывали)<br>
+      <kbd>Enter</kbd> следующий клип · <kbd>[</kbd> / <kbd>]</kbd> предыдущий / следующий<br>
+      <kbd>←</kbd> / <kbd>→</kbd> перемотка на 3 секунды · <kbd>M</kbd> без звука · <kbd>-</kbd> / <kbd>+</kbd> громкость<br>
+      Клавиши не срабатывают, пока курсор стоит в поле заметки (<kbd>Esc</kbd> — выйти из поля).
+    </div>
+    <p style="font-size:13px;color:var(--muted)">Каждый выбор сохраняется сразу. Клип готов, когда выбран основной вариант${(c.intensity_choices || []).length ? " и сила" : ""}${c.allow_unclear ? " или нажато «Не разобрать»" : ""}.</p>
+    <button class="btn" onclick="closeModal()">Понятно</button>`);
+}
 
 /* ---------------------------------------------------------------- start */
 (async function start() {
