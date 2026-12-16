@@ -403,7 +403,8 @@ def test_registry_specs() -> None:
     expected = {"cached_acoustic", "sensevoice_target", "sensevoice_context", "emotion2vec_large",
                 "emotion2vec_base", "gemma4_e2b_audio", "gemma4_e2b_av", "gemma4_e2b_av_text",
                 "voxtral_mini_3b_audio", "voxtral_mini_3b_audio_text", "qwen25_omni_7b_audio", "qwen25_omni_7b_av",
-                "qwen2_audio_dpo", "qwen2_audio_stock", "r1_omni_05b"}
+                "qwen25_omni_7b_av_text", "qwen25_omni_7b_av_logit", "qwen25_omni_7b_av_logit_2step",
+                "qwen25_omni_7b_av_fastgen", "qwen2_audio_dpo", "qwen2_audio_stock", "r1_omni_05b"}
     assert set(ebr.ARM_REGISTRY) == expected
     for spec in ebr.ARM_REGISTRY.values():
         assert spec.adapter in ebr.ADAPTERS and spec.audio_mode in ebr.AUDIO_MODES
@@ -413,6 +414,13 @@ def test_registry_specs() -> None:
     assert ebr.ARM_REGISTRY["r1_omni_05b"].audio_mode == "context"  # reads clip_video, which has context audio
     assert ebr.ARM_REGISTRY["qwen2_audio_dpo"].options.get("pclm") is True
     assert not ebr.ARM_REGISTRY["qwen2_audio_stock"].options.get("pclm")
+    logit = ebr.ARM_REGISTRY["qwen25_omni_7b_av_logit"].options
+    assert logit["logit_mode"] is True and logit["max_image_side"] == 336 and not logit.get("two_step_delivery")
+    assert ebr.ARM_REGISTRY["qwen25_omni_7b_av_logit_2step"].options["two_step_delivery"] is True
+    fastgen = ebr.ARM_REGISTRY["qwen25_omni_7b_av_fastgen"].options
+    assert fastgen["stop_on_newline"] is True and fastgen["max_image_side"] == 336 and not fastgen.get("logit_mode")
+    for arm in ("qwen25_omni_7b_audio", "qwen25_omni_7b_av", "qwen25_omni_7b_av_text"):
+        assert not ebr.ARM_REGISTRY[arm].options  # the original Qwen-Omni arms keep their old behaviour
     with pytest.raises(KeyError):
         ebr.make_adapter("nope", "cpu")
 
@@ -624,8 +632,9 @@ def _saved_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
 
 @pytest.mark.parametrize("change", [
     {"apply_base_guards": True}, {"repeats": 3}, {"seed": 1}, {"device": "cuda"}, {"min_confidence": 0.4},
-    {"clips_sha256": "0" * 64}, {"gids": ["c01", "c02"]},
-], ids=["guards", "repeats", "seed", "device", "min_confidence", "clips_sha", "gids"])
+    {"clips_sha256": "0" * 64}, {"gids": ["c01", "c02"]}, {"prompt_sha256": "a" * 64},
+    {"spec_options": {"max_image_side": 336}},
+], ids=["guards", "repeats", "seed", "device", "min_confidence", "clips_sha", "gids", "prompt_sha", "spec_options"])
 def test_existing_run_rejects_changed_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                change: dict[str, Any]) -> None:
     path, settings = _saved_settings(tmp_path, monkeypatch)
@@ -788,3 +797,278 @@ def test_real_pack_schema_if_present() -> None:
                          for c in clips)
     pred = ebr.finalize_prediction(clips[0], OUTPUTS["c01"])
     assert pred["cue"] == int(clips[0]["cue"]) and pred["raw"]["base_guards"] == clips[0]["base_guards"]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Qwen2.5-Omni fast arms: digit logit scoring, one-line stop, two-step delivery
+
+
+def _digit_logits(**by_digit: float) -> list[float]:
+    """Ten logits, 0.0 except the given ``d<digit>=value`` entries."""
+    logits = [0.0] * 10
+    for key, value in by_digit.items():
+        logits[int(key[1:])] = value
+    return logits
+
+
+def test_logit_digits_cover_nonspeech_and_cores() -> None:
+    assert ebr.LOGIT_DIGIT_LABELS == ("nonspeech", *CORE_EMOTIONS)
+    for digit, label in enumerate(ebr.LOGIT_DIGIT_LABELS):
+        assert f"{digit}={label} " in ebr.LOGIT_TASK_PROMPT
+    assert ebr.LOGIT_TASK_PROMPT.endswith("Reply with ONLY one digit 0-9.")
+
+
+def test_logit_distribution_emotion() -> None:
+    baseline = {"z_rms": 2.5}
+    out = ebr.parse_logit_emotion_distribution(_digit_logits(d3=6.0, d1=4.0), baseline)
+    assert out["core"] == "anger" and not out["nonspeech"] and not out["parse_failed"]
+    assert set(out["scores"]) == set(CORE_EMOTIONS)
+    assert math.isclose(sum(out["scores"].values()), 1.0, rel_tol=1e-9)
+    assert out["confidence"] == pytest.approx(max(out["scores"].values()))
+    assert out["intensity"] == 3 and out["intensity"] == ebr.intensity_from_baseline(baseline, out["confidence"])
+    assert out["raw_output"].startswith("digit=3|p_nonspeech=")
+    assert "music" not in out["events"]
+    assert out["events"]["nonspeech"] + out["events"]["speech"] == pytest.approx(1.0)
+    pred = ebr.finalize_prediction({"cue": 1}, out)
+    assert pred["raw"]["core"] == "anger" and not pred["raw"]["parse_failed"] and not pred["raw"]["nonspeech"]
+
+
+def test_logit_distribution_neutral_has_no_intensity() -> None:
+    out = ebr.parse_logit_emotion_distribution(_digit_logits(d1=5.0))
+    assert out["core"] == "neutral" and out["intensity"] is None and not out["nonspeech"]
+    assert out["raw_output"].startswith("digit=1|")
+
+
+def test_logit_distribution_nonspeech_digit_zero() -> None:
+    out = ebr.parse_logit_emotion_distribution(_digit_logits(d0=8.0, d5=1.0))
+    assert out["nonspeech"] is True and out["core"] == "neutral" and out["intensity"] is None
+    assert "music" not in out["events"]
+    assert out["scores"] == {} and out["confidence"] == pytest.approx(out["events"]["nonspeech"])
+    assert out["raw_output"].startswith("digit=0|p_nonspeech=")
+    pred = ebr.finalize_prediction({"cue": 1}, out)
+    assert pred["guard"] == ["music"] and pred["raw"]["nonspeech"]
+
+
+def test_logit_distribution_nonspeech_threshold_without_argmax() -> None:
+    # p0 ~= 0.40 while joy (p5 ~= 0.44) is the argmax: a lower threshold still calls it non-speech
+    out = ebr.parse_logit_emotion_distribution(_digit_logits(d0=3.0, d5=3.1), nonspeech_min=0.35)
+    assert out["nonspeech"] is True
+    assert ebr.parse_logit_emotion_distribution(_digit_logits(d0=3.0, d5=3.1))["core"] == "joy"
+    out = ebr.parse_logit_emotion_distribution(_digit_logits(d0=4.0, d5=5.0))
+    assert out["core"] == "joy" and not out["nonspeech"]
+
+
+def test_logit_distribution_alt_runner_up() -> None:
+    out = ebr.parse_logit_emotion_distribution(_digit_logits(d5=3.0, d6=2.8))
+    assert out["core"] == "joy" and out["alt"] == "surprise"
+    assert ebr.finalize_prediction({"cue": 1}, out)["alt"] == "surprise"
+    clear = ebr.parse_logit_emotion_distribution(_digit_logits(d5=9.0))
+    assert clear["alt"] is None  # runner-up below ALT_MIN_SCORE
+
+
+def test_logit_distribution_tie_break_is_lowest_digit() -> None:
+    out = ebr.parse_logit_emotion_distribution(_digit_logits(d2=4.0, d4=4.0))
+    assert out["core"] == "sad" and out["alt"] == "fear"
+    again = ebr.parse_logit_emotion_distribution(_digit_logits(d4=4.0, d2=4.0))
+    assert again == out
+
+
+@pytest.mark.parametrize("logits", [[1.0] * 9, [0.0] * 9 + [float("nan")]])
+def test_logit_distribution_bad_input_fails_parse(logits: list[float]) -> None:
+    out = ebr.parse_logit_emotion_distribution(logits)
+    assert out["parse_failed"] and out["core"] == "unknown"
+
+
+def test_parse_delivery_step() -> None:
+    assert ebr.parse_delivery_step("int=3|del=shout, tense") == (3, ["shout", "tense"], [])
+    assert ebr.parse_delivery_step("int=5|del=none") == (3, [], [])
+    assert ebr.parse_delivery_step("del=whisper") == (None, ["whisper"], [])
+    assert ebr.parse_delivery_step("int=2\ndel=shout") == (2, [], [])  # ignores extra lines after newline
+    assert ebr.parse_delivery_step("I think the speaker is angry") is None
+
+
+def test_load_frames_keys_and_resize(tmp_path: Path) -> None:
+    image_mod = pytest.importorskip("PIL.Image")
+    paths = {}
+    for key in ("start", "mid", "end"):
+        paths[key] = str(tmp_path / f"{key}.png")
+        image_mod.new("RGB", (1280, 720)).save(paths[key])
+    clip = {"frames": paths}
+    full = ebr.load_frames(clip)
+    assert len(full) == 3 and full[0].size == (1280, 720)
+    small = ebr.load_frames(clip, ("mid",), 336)
+    assert len(small) == 1 and small[0].size == (336, 189)
+    with pytest.raises(TypeError, match="not str"):
+        ebr.load_frames(clip, "mid")
+
+
+class _FakeTokenizer:
+    VOCAB = {"<|im_end|>": 151645, "\n": 198, "\n\n": 271, " \n": 715, **{str(d): 15 + d for d in range(10)}}
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [self.VOCAB[text]] if text in self.VOCAB else [1, 2]
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        return self.VOCAB.get(token, -1)
+
+
+class _FakeProcessor:
+    def __init__(self, lines: list[str]) -> None:
+        self.tokenizer = _FakeTokenizer()
+        self.lines = lines
+
+    def batch_decode(self, ids: Any, skip_special_tokens: bool = True) -> list[str]:
+        return [self.lines.pop(0)]
+
+
+def _fake_qwen(arm_id: str, monkeypatch: pytest.MonkeyPatch, *, lines: list[str] | None = None,
+               logits10: list[float] | None = None) -> tuple[ebr.QwenOmniAdapter, list[Any], list[str | None]]:
+    """A QwenOmniAdapter with a fake model: records generation configs and the prompts it was encoded with."""
+    torch = pytest.importorskip("torch")
+    configs: list[Any] = []
+    prompts: list[str | None] = []
+
+    class Cfg:
+        do_sample, temperature, top_p, top_k, num_beams, max_new_tokens, eos_token_id = True, 0.7, 0.9, 5, 1, 8, None
+
+    class Model:
+        generation_config = Cfg()
+        dtype = None
+        device = "cpu"
+        forward_kwargs: list[dict[str, Any]] = []
+
+        def __init__(self) -> None:
+            self.forward_kwargs = []
+
+        def generate(self, input_ids: Any, generation_config: Any, **_: Any) -> Any:
+            configs.append(generation_config)
+            return torch.cat([input_ids, torch.tensor([[7, 8]])], dim=1)
+
+        def __call__(self, input_ids: Any, **kwargs: Any) -> Any:
+            self.forward_kwargs.append(dict(kwargs))
+            logits = torch.zeros((1, input_ids.shape[1], 200))
+            for digit, value in enumerate(logits10 or [0.0] * 10):
+                logits[0, -1, 15 + digit] = value
+            return type("Out", (), {"logits": logits})()
+
+    adapter = ebr.make_adapter(arm_id, "cpu")
+    assert isinstance(adapter, ebr.QwenOmniAdapter)
+    adapter.model, adapter.processor = Model(), _FakeProcessor(list(lines or []))
+
+    def encode(clip: Mapping[str, Any], prompt: str | None = None) -> dict[str, Any]:
+        prompts.append(prompt)
+        return {"input_ids": torch.tensor([[1, 2, 3]])}
+
+    monkeypatch.setattr(adapter, "_encode", encode)
+    return adapter, configs, prompts
+
+
+def test_stop_on_newline_sets_eos_and_short_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter, configs, _ = _fake_qwen("qwen25_omni_7b_av_fastgen", monkeypatch,
+                                     lines=["core=anger|int=2|del=tense|conf=0.8\n\ncore=joy|int=3|del=shout"])
+    out = adapter.predict({"cue": 1})
+    assert out["core"] == "anger" and out["intensity"] == 2 and out["delivery"] == ["tense"]
+    (cfg,) = configs
+    assert cfg.eos_token_id == [151645, 198, 271, 715]
+    assert cfg.max_new_tokens == ebr.STOP_ON_NEWLINE_MAX_NEW_TOKENS == 40
+    assert cfg.do_sample is False and cfg.temperature is None
+    assert adapter.model.generation_config.eos_token_id is None  # a copy, the model is untouched
+
+
+def test_default_qwen_arm_keeps_old_generation(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter, configs, _ = _fake_qwen("qwen25_omni_7b_av", monkeypatch, lines=["core=joy|int=1|del=none|conf=0.6"])
+    assert adapter.predict({"cue": 1})["core"] == "joy"
+    assert configs[0].eos_token_id is None and configs[0].max_new_tokens == ebr.MAX_NEW_TOKENS
+    assert "core=<label>" in adapter._prompt({"cue": 1})
+
+
+def test_logit_mode_single_forward_no_generation(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter, configs, _ = _fake_qwen("qwen25_omni_7b_av_logit", monkeypatch, logits10=_digit_logits(d7=6.0))
+    out = adapter.predict({"cue": 1})
+    assert out["core"] == "disgust" and configs == []
+    assert adapter.model.forward_kwargs == [{"use_cache": False}]
+    assert ebr.LOGIT_TASK_PROMPT in adapter._prompt({"cue": 1})
+
+
+def test_logit_mode_rejects_uses_text() -> None:
+    spec = ebr.ArmSpec("bad_logit", "Qwen/Qwen2.5-Omni-7B", "QwenOmniAdapter", uses_text=True,
+                       options={"logit_mode": True})
+    with pytest.raises(ValueError, match="uses_text"):
+        ebr.QwenOmniAdapter(spec, "cpu")._prompt({"cue": 1})
+
+
+def test_two_step_delivery_parses_second_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter, configs, prompts = _fake_qwen("qwen25_omni_7b_av_logit_2step", monkeypatch,
+                                           lines=["int=3|del=shout"], logits10=_digit_logits(d3=6.0))
+    out = adapter.predict({"cue": 1})
+    assert out["core"] == "anger" and out["intensity"] == 3 and out["delivery"] == ["shout"]
+    (cfg,) = configs
+    assert cfg.max_new_tokens == ebr.DELIVERY_STEP_MAX_NEW_TOKENS == 24
+    assert cfg.eos_token_id == [151645, 198, 271, 715]
+    assert prompts[1] is not None and "dominant emotion in this clip is anger" in prompts[1]
+
+
+def test_two_step_delivery_malformed_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    baseline = {"z_rms": 2.5}
+    logits = _digit_logits(d3=6.0, d1=4.0)
+    step1 = ebr.parse_logit_emotion_distribution(logits, baseline)
+    assert step1["intensity"] == 3  # proves z_rms baseline drove intensity, not confidence fallback
+    adapter, _, _ = _fake_qwen("qwen25_omni_7b_av_logit_2step", monkeypatch,
+                               lines=["the speaker sounds really upset"], logits10=logits)
+    out = adapter.predict({"cue": 1, "baseline": baseline})
+    assert out["core"] == "anger" and out["parse_failed"] is False
+    assert out["scores"] == step1["scores"] and out["confidence"] == step1["confidence"]
+    assert out["delivery"] == [] and out["intensity"] == 3
+    assert "step2_failed=" in out["raw_output"]
+    pred = ebr.finalize_prediction({"cue": 1}, out)
+    assert pred["raw"]["parse_failed"] is False and pred["raw"]["core"] == "anger"
+
+
+@pytest.mark.parametrize("logits", [_digit_logits(d1=6.0), _digit_logits(d0=6.0)])
+def test_two_step_skips_neutral_and_nonspeech(monkeypatch: pytest.MonkeyPatch, logits: list[float]) -> None:
+    adapter, configs, _ = _fake_qwen("qwen25_omni_7b_av_logit_2step", monkeypatch, logits10=logits)
+    assert adapter.predict({"cue": 1})["core"] == "neutral"
+    assert configs == []  # no second decoding for neutral / non-speech clips
+
+
+def test_arm_prompt_sha256_tracks_llm_and_logit_arms() -> None:
+    assert ebr.arm_prompt_sha256(ebr.ARM_REGISTRY["emotion2vec_base"]) is None
+    gen = ebr.arm_prompt_sha256(ebr.ARM_REGISTRY["qwen25_omni_7b_av"])
+    logit = ebr.arm_prompt_sha256(ebr.ARM_REGISTRY["qwen25_omni_7b_av_logit"])
+    two = ebr.arm_prompt_sha256(ebr.ARM_REGISTRY["qwen25_omni_7b_av_logit_2step"])
+    assert gen and logit and two and len({gen, logit, two}) == 3
+
+
+def test_gemma_and_voxtral_encode_messages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+
+    audio = tmp_path / "clip.wav"
+    audio.write_bytes(b"")
+    clip = {"cue": 1, "target": str(audio), "frames": {}}
+    monkeypatch.setattr(ebr, "load_wav", lambda _: np.zeros(160, dtype=np.float32))
+    seen: list[tuple[Any, dict[str, Any]]] = []
+
+    class Proc:
+        def apply_chat_template(self, messages: Any, **kwargs: Any) -> dict[str, Any]:
+            seen.append((messages, kwargs))
+            return {"input_ids": [[1, 2]]}
+
+    gemma = ebr.make_adapter("gemma4_e2b_audio", "cpu")
+    assert isinstance(gemma, ebr.Gemma4Adapter)
+    gemma.processor = Proc()
+    gemma._encode(clip)
+    g_msgs, g_kw = seen.pop()
+    assert len(g_msgs) == 1 and g_msgs[0]["role"] == "user"
+    assert [c["type"] for c in g_msgs[0]["content"]] == ["audio", "text"]
+    assert ebr.LLM_SYSTEM_PROMPT in g_msgs[0]["content"][1]["text"]
+    assert g_kw["enable_thinking"] is False and g_kw["tokenize"] is True and g_kw["return_dict"] is True
+
+    vox = ebr.make_adapter("voxtral_mini_3b_audio", "cpu")
+    assert isinstance(vox, ebr.VoxtralAdapter)
+    vox.processor = Proc()
+    vox._encode(clip)
+    v_msgs, v_kw = seen.pop()
+    assert len(v_msgs) == 1 and v_msgs[0]["role"] == "user"
+    assert v_msgs[0]["content"][0] == {"type": "audio", "path": str(audio)}
+    assert ebr.LLM_SYSTEM_PROMPT in v_msgs[0]["content"][1]["text"]
+    assert v_kw["tokenize"] is True and v_kw["return_dict"] is True

@@ -223,17 +223,30 @@ def load_wav(path: str | Path) -> np.ndarray:
     return np.ascontiguousarray(audio, dtype=np.float32)
 
 
-def load_frames(clip: Mapping[str, Any]) -> list[Any]:
-    """The start / mid / end keyframes as RGB PIL images (missing frames are skipped)."""
+FRAME_KEYS = ("start", "mid", "end")
+
+
+def load_frames(clip: Mapping[str, Any], keys: Sequence[str] = FRAME_KEYS,
+                max_side: int | None = None) -> list[Any]:
+    """The chosen keyframes (default start / mid / end) as RGB PIL images (missing frames are skipped).
+
+    ``max_side`` shrinks each frame to fit a ``max_side`` x ``max_side`` box (aspect kept, never enlarged).
+    """
+    if isinstance(keys, str):
+        raise TypeError(f"frame keys must be a sequence of frame names, not str ({keys!r})")
     from PIL import Image
 
     frames = clip.get("frames") or {}
     images = []
-    for key in ("start", "mid", "end"):
+    for key in keys:
         path = frames.get(key)
         if path and Path(path).exists():
             with Image.open(path) as image:
-                images.append(image.convert("RGB"))
+                rgb = image.convert("RGB")
+            if max_side:
+                rgb = rgb.copy()
+                rgb.thumbnail((int(max_side), int(max_side)))
+            images.append(rgb)
     return images
 
 
@@ -264,10 +277,10 @@ def intensity_from_baseline(baseline: Mapping[str, Any] | None, fallback_prob: f
 # shared LLM prompt and parser
 
 LLM_SYSTEM_PROMPT = (
-    "You are an expert in vocal emotion. Judge the speaker's emotion ONLY from how it sounds: tone of voice, "
-    "prosody, breath, pitch, pace, voice quality, and the visible facial expression when images are given. "
-    "NEVER judge from the literal meaning of the words: someone calmly saying \"I'm furious\" is neutral; someone "
-    "snapping \"Okay, fine\" through gritted teeth is anger, intensity 1, tense."
+    "You are an expert in vocal and audiovisual emotion recognition. Judge the speaker's emotion ONLY from how it "
+    "sounds and looks: tone of voice, prosody, breath, pitch, pace, voice quality, and the visible facial expression "
+    "when images are given. NEVER rely blindly on literal emotion words in the speech: calm delivery is neutral "
+    "even when emotion words are spoken."
 )
 
 LLM_TASK_PROMPT = (
@@ -411,6 +424,135 @@ def build_llm_user_prompt(clip: Mapping[str, Any], *, with_images: bool, with_te
         parts.append("Transcript for context only (never infer the emotion from the words):\n" + "\n".join(lines))
     parts.append(LLM_TASK_PROMPT)
     return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# single-pass digit scoring (``logit_mode``) and the optional short intensity / delivery step
+
+# digit d is the answer token for LOGIT_DIGIT_LABELS[d]: 0 = no speaking voice, 1..9 = CORE_EMOTIONS in order
+LOGIT_DIGIT_LABELS: tuple[str, ...] = ("nonspeech", *CORE_EMOTIONS)
+LOGIT_NONSPEECH_MIN = 0.50
+LOGIT_TASK_PROMPT = (
+    "Classify the speaker's dominant emotion from vocal tone, prosody, and facial expression into ONE digit:\n"
+    "0=nonspeech (no speaking voice: only music, instruments, silence or noise)\n"
+    "1=neutral (ordinary calm speech, even if emotional words are said)\n"
+    "2=sad (sorrow, downcast, regret, choked up)\n"
+    "3=anger (irritation, frustration, annoyance, rage, squeezed/tense anger)\n"
+    "4=fear (anxiety, panic, worry, nervousness, scared)\n"
+    "5=joy (happiness, excitement, delight, triumph)\n"
+    "6=surprise (shock, disbelief, startled, amazed)\n"
+    "7=disgust (contempt, revulsion, scorn)\n"
+    "8=amusement (laughing, joking, playful, sarcastic smirk)\n"
+    "9=weary (exhausted, tired, heavy sigh, relieved exhale)\n"
+    "Reply with ONLY one digit 0-9."
+)
+# step 2 of ``two_step_delivery``: a short line of strength and delivery for an already chosen core
+DELIVERY_STEP_MAX_NEW_TOKENS = 24
+# ``stop_on_newline``: one answer line with several delivery tags is ~28-35 tokens; stops at EOS or first newline
+STOP_ON_NEWLINE_MAX_NEW_TOKENS = 40
+
+
+def _first_nonempty_line(text: str) -> str:
+    """Only the first non-empty line, so continuation after an unstopped merged newline cannot leak into parsing."""
+    for line in str(text).splitlines():
+        if line.strip():
+            return line.strip()
+    return str(text).strip()
+
+
+def _softmax(values: np.ndarray) -> np.ndarray:
+    shifted = values - np.max(values)
+    exp = np.exp(shifted)
+    return exp / exp.sum()
+
+
+def parse_logit_emotion_distribution(logits10: Sequence[float], baseline: Mapping[str, Any] | None = None,
+                                     *, nonspeech_min: float = LOGIT_NONSPEECH_MIN) -> ModelOutput:
+    """Map the next-token logits of the digits ``0..9`` to a prediction.
+
+    ``probs10`` is the softmax over all ten digits. Digit 0 winning, or ``probs10[0] >= nonspeech_min``, means
+    no speaking voice (core neutral, ``nonspeech``). Otherwise the softmax over digits 1..9 is the 9-class
+    distribution ``scores``; ties go to the lower digit (``CORE_EMOTIONS`` order), so the result is deterministic.
+    ``alt`` is the runner-up core when its probability reaches ``ALT_MIN_SCORE``.
+    """
+    logits = np.asarray([float(x) for x in logits10], dtype=np.float64)
+    if logits.shape != (len(LOGIT_DIGIT_LABELS),) or not np.all(np.isfinite(logits)):
+        return {"core": "unknown", "intensity": None, "delivery": [], "confidence": 0.0,
+                "raw_output": f"bad_logits={list(logits10)!r}", "parse_failed": True, "nonspeech": False}
+    probs10 = _softmax(logits)
+    p_nonspeech = float(probs10[0])
+    events = {"nonspeech": p_nonspeech, "speech": float(1.0 - p_nonspeech)}
+    best10 = int(np.argmax(probs10))  # first maximum = lowest digit on ties
+    if best10 == 0 or p_nonspeech >= nonspeech_min:
+        return {"core": "neutral", "intensity": None, "delivery": [], "confidence": p_nonspeech,
+                "raw_output": f"digit=0|p_nonspeech={p_nonspeech:.4f}", "parse_failed": False,
+                "nonspeech": True, "events": events, "scores": {}}
+    probs9 = _softmax(logits[1:])
+    order = sorted(range(len(CORE_EMOTIONS)), key=lambda i: (-float(probs9[i]), i))
+    best, runner = order[0], order[1]
+    core = CORE_EMOTIONS[best]
+    confidence = float(probs9[best])
+    alt = CORE_EMOTIONS[runner] if float(probs9[runner]) >= ALT_MIN_SCORE else None
+    intensity = None if core == "neutral" else intensity_from_baseline(baseline, confidence)
+    return {"core": core, "alt": alt, "intensity": intensity, "delivery": [], "confidence": confidence,
+            "scores": {c: float(p) for c, p in zip(CORE_EMOTIONS, probs9)}, "events": events,
+            "raw_output": f"digit={best + 1}|p_nonspeech={p_nonspeech:.4f}", "parse_failed": False,
+            "nonspeech": False}
+
+
+def build_delivery_step_prompt(core: str) -> str:
+    """Step-2 prompt: only strength and delivery tags for the emotion chosen in step 1."""
+    return (
+        f"The speaker's dominant emotion in this clip is {core}.\n"
+        "int: its emotional strength, 1 = restrained/subtle, 2 = noticeable, 3 = strong/intense "
+        "(strength, NOT loudness).\n"
+        "del: delivery tags from exactly this list, comma separated, or none: "
+        "whisper, shout, voice_break, laugh, breath, tense, sarcastic, hesitant, pleading, firm, face_only.\n"
+        "Answer with ONE line only, no markdown, no explanation:\n"
+        "int=<1-3>|del=<comma_tags_or_none>"
+    )
+
+
+def parse_delivery_step(text: str) -> tuple[int | None, list[str], list[str]] | None:
+    """``(intensity 1..3 or None, delivery tags, rejected words)`` of a step-2 line; None when it is unusable.
+
+    The line counts as parsed when it has a numeric ``int=`` or a ``del=`` field; a missing / non-numeric
+    ``int`` gives intensity None (the caller falls back to the baseline estimate).
+    """
+    cleaned = re.sub(r"<think>.*?</think>", " ", str(text), flags=re.IGNORECASE | re.DOTALL)
+    cleaned = _first_nonempty_line(cleaned).replace("`", " ").replace("*", " ")
+    fields: dict[str, str] = {}
+    for key, value in _KV_RE.findall(cleaned):
+        fields.setdefault(_KEY_ALIASES[key.lower()], value.strip())
+    match = re.search(r"\d+", fields.get("int", ""))
+    if match is None and "del" not in fields:
+        return None
+    intensity = min(3, max(1, int(match.group()))) if match else None
+    delivery, invalid = normalize_delivery(fields.get("del", ""))
+    return intensity, delivery, invalid
+
+
+def apply_delivery_step(out: ModelOutput, text: str, baseline: Mapping[str, Any] | None = None) -> ModelOutput:
+    """Merge a step-2 line into a step-1 logit prediction; the core and scores never change.
+
+    A malformed line keeps the baseline intensity and empty delivery, and never sets ``parse_failed``.
+    """
+    merged: ModelOutput = dict(out)  # type: ignore[assignment]
+    parsed = parse_delivery_step(text)
+    step = str(text).replace("\n", " ").strip()
+    if parsed is None:
+        merged["raw_output"] = f"{out.get('raw_output', '')}|step2_failed={step}"
+        merged["delivery"] = []
+        merged["intensity"] = intensity_from_baseline(baseline, out.get("confidence"))
+        return merged
+    merged["raw_output"] = f"{out.get('raw_output', '')}|step2={step}"
+    intensity, delivery, invalid = parsed
+    merged["intensity"] = (intensity if intensity is not None
+                           else intensity_from_baseline(baseline, out.get("confidence")))
+    merged["delivery"] = delivery
+    if invalid:
+        merged["invalid_tags"] = invalid
+    return merged
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -897,9 +1039,8 @@ class Gemma4Adapter(ChatLLMAdapter):
             clip, self.spec.audio_mode))}]
         if self.spec.use_images:
             content += [{"type": "image", "image": image} for image in load_frames(clip)]
-        content.append({"type": "text", "text": self._prompt(clip)})
-        messages = [{"role": "system", "content": [{"type": "text", "text": LLM_SYSTEM_PROMPT}]},
-                    {"role": "user", "content": content}]
+        content.append({"type": "text", "text": LLM_SYSTEM_PROMPT + "\n\n" + self._prompt(clip)})
+        messages = [{"role": "user", "content": content}]
         return dict(self.processor.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt",
             enable_thinking=False))
@@ -921,11 +1062,25 @@ class VoxtralAdapter(ChatLLMAdapter):
             {"type": "audio", "path": clip_audio_path(clip, self.spec.audio_mode)},
             {"type": "text", "text": LLM_SYSTEM_PROMPT + "\n\n" + self._prompt(clip)},
         ]}]
-        return dict(self.processor.apply_chat_template(messages, return_tensors="pt"))
+        return dict(self.processor.apply_chat_template(
+            messages, tokenize=True, return_dict=True, return_tensors="pt"))
 
 
 class QwenOmniAdapter(ChatLLMAdapter):
-    """Qwen/Qwen2.5-Omni-7B Thinker only (no Talker), 4-bit NF4 unless the model id is a GPTQ checkpoint."""
+    """Qwen/Qwen2.5-Omni-7B Thinker only (no Talker), 4-bit NF4 unless the model id is a GPTQ checkpoint.
+
+    ``spec.options`` (all optional; without them the arm behaves as before):
+
+    * ``max_image_side``: shrink each keyframe to fit this square box (e.g. 336) before encoding;
+    * ``frame_keys``: which keyframes to send (default ``("start", "mid", "end")``);
+    * ``stop_on_newline``: stop greedy generation at ``<|im_end|>`` or the first newline (the Thinker's own
+      ``eos_token_id`` is None, so it otherwise fills all ``MAX_NEW_TOKENS``), with at most
+      ``STOP_ON_NEWLINE_MAX_NEW_TOKENS`` new tokens;
+    * ``logit_mode``: no generation; one forward pass scores the ten single-token digits ``0..9``
+      (``LOGIT_TASK_PROMPT``) and ``parse_logit_emotion_distribution`` turns them into a calibrated distribution;
+    * ``two_step_delivery`` (with ``logit_mode``): for an emotional, speaking clip, a second short greedy line
+      ``int=<1-3>|del=<tags>`` given the chosen core; a malformed line keeps the baseline intensity.
+    """
 
     bnb_skip_modules = ("audio_tower", "visual", "multi_modal_projector")
 
@@ -950,17 +1105,110 @@ class QwenOmniAdapter(ChatLLMAdapter):
             self.model = full.thinker
         self.model.eval()
 
-    def _encode(self, clip: Mapping[str, Any]) -> dict[str, Any]:
+    # --- options ---------------------------------------------------------------------------------------------
+
+    def _option(self, name: str, default: Any = None) -> Any:
+        return (self.spec.options or {}).get(name, default)
+
+    def _frames(self, clip: Mapping[str, Any]) -> list[Any]:
+        if not self.spec.use_images:
+            return []
+        raw_keys = self._option("frame_keys")
+        if isinstance(raw_keys, str):
+            raise TypeError(f"{self.spec.arm_id}: frame_keys must be a sequence, not str ({raw_keys!r})")
+        keys = tuple(raw_keys or FRAME_KEYS)
+        return load_frames(clip, keys, self._option("max_image_side"))
+
+    def _prompt(self, clip: Mapping[str, Any]) -> str:
+        if not self._option("logit_mode"):
+            return super()._prompt(clip)
+        if self.spec.uses_text:
+            raise ValueError(f"{self.spec.arm_id}: logit_mode does not support uses_text=True")
+        parts = []
+        if self.spec.use_images:
+            parts.append("The images are keyframes of the clip; the speaker may be visible.")
+        parts.append(LOGIT_TASK_PROMPT)
+        return "\n\n".join(parts)
+
+    # --- tokens ----------------------------------------------------------------------------------------------
+
+    def _tokenizer(self) -> Any:
+        return getattr(self.processor, "tokenizer", self.processor)
+
+    def _single_token_id(self, text: str) -> int:
+        ids = list(self._tokenizer().encode(text, add_special_tokens=False))
+        if len(ids) != 1:
+            raise RuntimeError(f"{self.spec.arm_id}: {text!r} is not a single token ({ids})")
+        return int(ids[0])
+
+    def _stop_token_ids(self) -> list[int]:
+        """``<|im_end|>``, ``"\\n"``, plus any single-token merged newlines (``"\\n\\n"``, ``" \\n"``)."""
+        im_end = self._tokenizer().convert_tokens_to_ids("<|im_end|>")
+        if not isinstance(im_end, int) or im_end < 0:
+            raise RuntimeError(f"{self.spec.arm_id}: tokenizer has no <|im_end|> token")
+        stop_ids = [int(im_end), self._single_token_id("\n")]
+        for extra in ("\n\n", " \n"):
+            ids = list(self._tokenizer().encode(extra, add_special_tokens=False))
+            if len(ids) == 1 and int(ids[0]) not in stop_ids:
+                stop_ids.append(int(ids[0]))
+        return stop_ids
+
+    def _digit_token_ids(self) -> list[int]:
+        return [self._single_token_id(str(d)) for d in range(len(LOGIT_DIGIT_LABELS))]
+
+    def _generation_config(self, max_new_tokens: int | None = None, *, stop_on_newline: bool = False) -> Any:
+        if stop_on_newline:
+            config = greedy_config(self.model, max_new_tokens or STOP_ON_NEWLINE_MAX_NEW_TOKENS)
+            config.eos_token_id = self._stop_token_ids()
+            return config
+        return greedy_config(self.model, max_new_tokens or MAX_NEW_TOKENS)
+
+    # --- encoding / prediction -------------------------------------------------------------------------------
+
+    def _encode(self, clip: Mapping[str, Any], prompt: str | None = None) -> dict[str, Any]:
         path = clip_audio_path(clip, self.spec.audio_mode)
-        images = load_frames(clip) if self.spec.use_images else []
+        images = self._frames(clip)
         content: list[dict[str, Any]] = [{"type": "audio", "audio": path}]
         content += [{"type": "image", "image": image} for image in images]
-        content.append({"type": "text", "text": self._prompt(clip)})
+        content.append({"type": "text", "text": prompt if prompt is not None else self._prompt(clip)})
         conversation = [{"role": "system", "content": [{"type": "text", "text": LLM_SYSTEM_PROMPT}]},
                         {"role": "user", "content": content}]
         text = self.processor.apply_chat_template(conversation, add_generation_prompt=True, tokenize=False)
         return dict(self.processor(text=text, audio=[load_wav(path)], images=images or None,
                                    return_tensors="pt", padding=True))
+
+    def _generate_text(self, clip: Mapping[str, Any], config: Any, prompt: str | None = None) -> str:
+        import torch
+
+        inputs = move_inputs(self._encode(clip, prompt), self._input_device(), getattr(self.model, "dtype", None))
+        with torch.inference_mode():
+            out = self.model.generate(**inputs, generation_config=config)
+        return self._decode(out[:, inputs["input_ids"].shape[1]:])
+
+    def _predict_logits(self, clip: Mapping[str, Any]) -> ModelOutput:
+        import torch
+
+        digit_ids = self._digit_token_ids()
+        inputs = move_inputs(self._encode(clip), self._input_device(), getattr(self.model, "dtype", None))
+        with torch.inference_mode():
+            out = self.model(**inputs, use_cache=False)
+        logits10 = out.logits[0, -1, digit_ids].float().cpu().tolist()
+        del out, inputs
+        pred = parse_logit_emotion_distribution(logits10, clip.get("baseline"))
+        if (self._option("two_step_delivery") and not pred.get("parse_failed") and not pred.get("nonspeech")
+                and pred.get("core") != "neutral"):
+            config = self._generation_config(DELIVERY_STEP_MAX_NEW_TOKENS, stop_on_newline=True)
+            line = self._generate_text(clip, config, build_delivery_step_prompt(str(pred["core"])))
+            pred = apply_delivery_step(pred, line, clip.get("baseline"))
+        return pred
+
+    def predict(self, clip: Mapping[str, Any]) -> ModelOutput:
+        if self._option("logit_mode"):
+            return self._predict_logits(clip)
+        stop = bool(self._option("stop_on_newline"))
+        config = self._generation_config(stop_on_newline=stop)
+        text = self._generate_text(clip, config)
+        return parse_llm_emotion_response(_first_nonempty_line(text) if stop else text)
 
 
 PCLM_PREFIXES = ("pclm.", "sound_mid_mm_projectors.")
@@ -1094,6 +1342,15 @@ ARM_REGISTRY: dict[str, ArmSpec] = {spec.arm_id: spec for spec in (
             uses_text=True),
     ArmSpec("qwen25_omni_7b_audio", _QWEN_OMNI, "QwenOmniAdapter"),
     ArmSpec("qwen25_omni_7b_av", _QWEN_OMNI, "QwenOmniAdapter", modalities=("audio", "image"), use_images=True),
+    ArmSpec("qwen25_omni_7b_av_text", _QWEN_OMNI, "QwenOmniAdapter", modalities=("audio", "image", "text"),
+            use_images=True, uses_text=True),
+    # fast A/V arms: 3 keyframes shrunk to 336 px; one-pass digit scoring, + a short delivery line, or one-line decoding
+    ArmSpec("qwen25_omni_7b_av_logit", _QWEN_OMNI, "QwenOmniAdapter", modalities=("audio", "image"),
+            use_images=True, options={"max_image_side": 336, "logit_mode": True}),
+    ArmSpec("qwen25_omni_7b_av_logit_2step", _QWEN_OMNI, "QwenOmniAdapter", modalities=("audio", "image"),
+            use_images=True, options={"max_image_side": 336, "logit_mode": True, "two_step_delivery": True}),
+    ArmSpec("qwen25_omni_7b_av_fastgen", _QWEN_OMNI, "QwenOmniAdapter", modalities=("audio", "image"),
+            use_images=True, options={"max_image_side": 336, "stop_on_newline": True}),
     ArmSpec("qwen2_audio_dpo", "IHP-Lab/Qwen2-Audio_PCLM_DPO", "Qwen2AudioAdapter", options={"pclm": True}),
     ArmSpec("qwen2_audio_stock", "Qwen/Qwen2-Audio-7B-Instruct", "Qwen2AudioAdapter"),
     ArmSpec("r1_omni_05b", "StarJiaxing/R1-Omni-0.5B", "R1OmniAdapter", modalities=("audio", "video"),
@@ -1324,7 +1581,28 @@ def validate_run_document(doc: Mapping[str, Any]) -> list[str]:
 
 
 # settings that must match before a saved run counts as "this run already done"
-RUN_IDENTITY_KEYS = ("device", "repeats", "min_confidence", "apply_base_guards", "seed", "clips_sha256", "gids")
+RUN_IDENTITY_KEYS = ("device", "repeats", "min_confidence", "apply_base_guards", "seed", "clips_sha256", "gids",
+                     "prompt_sha256", "spec_options")
+
+
+def arm_prompt_sha256(spec: ArmSpec) -> str | None:
+    """Hash of the prompt templates used by ``spec`` (None for non-LLM arms), to invalidate stale cached runs."""
+    if spec.adapter == "R1OmniAdapter":
+        parts = (R1_OMNI_PROMPT,)
+    else:
+        cls = ADAPTERS.get(spec.adapter)
+        if cls is None or not issubclass(cls, ChatLLMAdapter):
+            return None
+        if spec.options.get("logit_mode"):
+            step2 = build_delivery_step_prompt("{core}") if spec.options.get("two_step_delivery") else ""
+            parts = (LLM_SYSTEM_PROMPT, LOGIT_TASK_PROMPT, step2)
+        else:
+            parts = (LLM_SYSTEM_PROMPT, LLM_TASK_PROMPT)
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
+
+
+def _json_options(options: Mapping[str, Any]) -> dict[str, Any]:
+    return json.loads(json.dumps(dict(options), sort_keys=True))
 
 
 def file_sha256(path: str | Path) -> str:
@@ -1424,6 +1702,7 @@ def run_arm(arm_id: str, clips: Sequence[dict[str, Any]], *, out_dir: Path, devi
         "clips": clips_path, "clips_sha256": file_sha256(clips_path), "gids": gids, "device": device,
         "repeats": repeats, "min_confidence": min_confidence, "apply_base_guards": apply_base_guards,
         "seed": seed, "max_new_tokens": MAX_NEW_TOKENS, "env": spec.env,
+        "prompt_sha256": arm_prompt_sha256(spec), "spec_options": _json_options(spec.options),
         "python_executable": sys.executable, "python_prefix": sys.prefix,
     }
     if not overwrite and existing_run_ok(path, settings, _versions(), spec.model_id):
