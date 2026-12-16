@@ -1,0 +1,790 @@
+"""Parsers, mappers, guard policy, determinism harness and the run document contract (no models loaded)."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+from research import emotion_bench_run as ebr
+from research.emotion_taxonomy import CORE_EMOTIONS, DELIVERY_TAGS
+
+_REAL_ENABLE = ebr.enable_determinism
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# fixtures
+
+
+@pytest.fixture(autouse=True)
+def _no_global_determinism(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``main`` would switch torch to deterministic kernels for the whole test session."""
+    monkeypatch.setattr(ebr, "enable_determinism", lambda seed=0: None)
+
+
+def _clip(gid: str, cue: int = 1, **extra: Any) -> dict[str, Any]:
+    clip = {"gid": gid, "cue": cue, "text": "Okay, fine.", "previous_text": "Prev.", "next_text": "Next.",
+            "base_guards": [], "baseline": {"z_rms": 0.5, "z_f0": None}, "show": "Survivor", "family": "survivor",
+            "target": f"/nonexistent/{gid}/clip_target.wav", "context": f"/nonexistent/{gid}/clip_context.wav",
+            "frames": {"start": "", "mid": "", "end": ""}, "target_window": {"start_s": 1.0, "end_s": 2.0}}
+    clip.update(extra)
+    return clip
+
+
+class FakeAdapter(ebr.EmotionAdapter):
+    """Deterministic table of outputs; ``flaky`` changes chosen clips after the first pass."""
+
+    def __init__(self, outputs: Mapping[str, ebr.ModelOutput], flaky: Mapping[str, ebr.ModelOutput] | None = None
+                 ) -> None:
+        super().__init__(ebr.ArmSpec("fake", "fake/model", "FakeAdapter"), device="cpu")
+        self.outputs, self.flaky = outputs, flaky or {}
+        self.calls: dict[str, int] = {}
+        self.loaded = 0
+
+    def load(self) -> None:
+        self.loaded += 1
+
+    def predict(self, clip: Mapping[str, Any]) -> ebr.ModelOutput:
+        gid = clip["gid"]
+        self.calls[gid] = self.calls.get(gid, 0) + 1
+        if self.calls[gid] > 1 and gid in self.flaky:
+            return dict(self.flaky[gid])  # type: ignore[return-value]
+        return dict(self.outputs[gid])  # type: ignore[return-value]
+
+
+OUTPUTS: dict[str, ebr.ModelOutput] = {
+    "c01": {"core": "anger", "intensity": 2, "delivery": ["tense", "shout"], "confidence": 0.8,
+            "scores": {"anger": 0.8, "fear": 0.15, "neutral": 0.05}, "raw_output": "core=anger|int=2"},
+    "c02": {"core": "neutral", "intensity": None, "delivery": [], "confidence": 0.9,
+            "scores": {"neutral": 0.9, "sad": 0.1}},
+    "c03": {"core": "joy", "intensity": 1, "delivery": ["laugh"], "confidence": 0.6,
+            "events": {"music": 0.9, "speech": 0.05}},
+}
+
+
+def _fake_clock() -> Any:
+    state = {"t": 0.0}
+
+    def clock() -> float:
+        state["t"] += 0.01
+        return state["t"]
+
+    return clock
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# LLM parser
+
+
+def test_parse_valid_line() -> None:
+    out = ebr.parse_llm_emotion_response("core=anger|int=1|del=tense|conf=0.85")
+    assert out["core"] == "anger" and out["intensity"] == 1 and out["delivery"] == ["tense"]
+    assert out["confidence"] == pytest.approx(0.85) and not out["parse_failed"] and not out["nonspeech"]
+
+
+def test_parse_multi_tags_canonical_order_and_synonyms() -> None:
+    out = ebr.parse_llm_emotion_response("core=fear|int=3|del=shouting, voice_break,whisper|conf=0.7")
+    assert out["delivery"] == ["whisper", "shout", "voice_break"]
+
+
+def test_parse_neutral_zero_intensity() -> None:
+    out = ebr.parse_llm_emotion_response("core=neutral|int=0|del=none|conf=0.9")
+    assert out["core"] == "neutral" and out["intensity"] is None and out["delivery"] == []
+
+
+def test_parse_nonspeech_flag() -> None:
+    out = ebr.parse_llm_emotion_response("core=neutral|int=0|del=none|nonspeech=1")
+    assert out["nonspeech"] is True and out["core"] == "neutral" and not out["parse_failed"]
+    assert out["confidence"] == ebr.LLM_DEFAULT_CONFIDENCE
+
+
+def test_parse_noisy_text_markdown_and_think() -> None:
+    text = ("<think>The voice is trembling...</think>\nSure! Here is the answer:\n"
+            "```\n**core: Sadness | intensity: 2 | delivery: voice_break | confidence: 72**\n```\nHope that helps.")
+    out = ebr.parse_llm_emotion_response(text)
+    assert out["core"] == "sad" and out["intensity"] == 2 and out["delivery"] == ["voice_break"]
+    assert out["confidence"] == pytest.approx(0.72)
+    assert out["raw_output"] == text
+
+
+def test_parse_invalid_tags_filtered() -> None:
+    out = ebr.parse_llm_emotion_response("core=joy|int=2|del=laugh,giddy,sarcastic|conf=0.5")
+    assert out["delivery"] == ["laugh", "sarcastic"] and out["invalid_tags"] == ["giddy"]
+
+
+def test_parse_emotional_core_clamps_intensity() -> None:
+    assert ebr.parse_llm_emotion_response("core=anger|int=0|del=none")["intensity"] == 1
+    assert ebr.parse_llm_emotion_response("core=anger|int=7|del=none")["intensity"] == 3
+    assert ebr.parse_llm_emotion_response("core=anger|del=none")["intensity"] == 1
+    assert ebr.parse_llm_emotion_response("core=anger|int=2|conf=1.7")["confidence"] == pytest.approx(0.017)
+
+
+@pytest.mark.parametrize("text", ["", "I cannot determine that.", "core=banana|int=2", "the emotion is mixed and"
+                                  " depends on the context of the scene"])
+def test_parse_malformed_falls_back(text: str) -> None:
+    out = ebr.parse_llm_emotion_response(text)
+    assert out["core"] == "unknown" and out["parse_failed"] is True and out["confidence"] == 0.0
+    pred = ebr.finalize_prediction(_clip("x"), out)
+    assert pred["guard"] == ["low_confidence"] and pred["core"] == "neutral" and pred["confidence"] == 0.0
+    assert pred["raw"]["core"] == "unknown" and pred["raw"]["parse_failed"] is True
+    assert pred["final"]["tts_mood"] == "neutral"
+
+
+def test_parse_failed_flag_overrides_a_valid_core() -> None:
+    """An adapter that says parse_failed never gets credit for the core it fell back to."""
+    out: ebr.ModelOutput = {"core": "neutral", "confidence": 0.9, "parse_failed": True, "scores": {"sad": 0.4}}
+    pred = ebr.finalize_prediction(_clip("x"), out)
+    assert pred["raw"]["core"] == "unknown" and pred["raw"]["parse_failed"] is True
+    assert pred["guard"] == ["low_confidence"] and pred["confidence"] == 0.0 and pred["alt"] == "sad"
+    doc_pred = {"x": pred}
+    assert ebr.validate_run_document({"schema": ebr.SCHEMA, "audio_mode": "target", "arm_id": "a",
+                                      "model_id": "m", "modalities": ["audio"], "uses_text": False,
+                                      "repeat_runs": 1, "memory": {}, "predictions": doc_pred,
+                                      "determinism": ebr.compare_runs([doc_pred]),
+                                      "timing": ebr.timing_summary([[1.0]], 0.0)}) == []
+
+
+def test_parse_r1_omni_answer_tag() -> None:
+    out = ebr.parse_llm_emotion_response("<think>frowning, loud</think><answer>angry</answer>")
+    assert out["core"] == "anger" and out["intensity"] == 1 and not out["parse_failed"]
+
+
+def test_prompt_contains_rules_and_optional_transcript() -> None:
+    clip = _clip("c01")
+    bare = ebr.build_llm_user_prompt(clip, with_images=False, with_text=False)
+    assert "core=<label>|int=<0-3>|del=<comma_tags_or_none>|conf=<0.0-1.0>" in bare
+    assert "nonspeech=1" in bare and "Okay, fine." not in bare
+    for core in CORE_EMOTIONS:
+        assert core in bare
+    for tag in DELIVERY_TAGS:
+        assert tag in bare
+    full = ebr.build_llm_user_prompt(clip, with_images=True, with_text=True)
+    assert "Okay, fine." in full and "frames" in full and "never infer" in full
+    assert "NEVER" in ebr.LLM_SYSTEM_PROMPT
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# SenseVoice / emotion2vec / acoustic mappers
+
+
+def test_sensevoice_angry_over_bgm_is_speech() -> None:
+    """FunASR 1.4.29: one event per utterance, so dialogue over music comes as <|BGM|> plus words."""
+    out = ebr.parse_sensevoice_tokens("<|en|><|ANGRY|><|BGM|><|woitn|>I am so mad", {"z_rms": 1.5})
+    assert out["core"] == "anger" and out["intensity"] == 2 and out["delivery"] == []
+    assert not out["nonspeech"] and out["events"]["speech"] == 1.0 and out["events"]["music"] == 1.0
+    assert out["events"]["BGM"] == 1.0
+    pred = ebr.finalize_prediction(_clip("c01"), out)
+    assert pred["guard"] == [] and pred["core"] == "anger"
+
+
+def test_sensevoice_speech_event() -> None:
+    out = ebr.parse_sensevoice_tokens("<|en|><|ANGRY|><|Speech|><|woitn|>get out", {"z_rms": 1.5})
+    assert out["core"] == "anger" and out["events"]["speech"] == 1.0 and out["events"]["music"] == 0.0
+    assert not out["nonspeech"]
+
+
+def test_sensevoice_laughter_neutral_is_amusement() -> None:
+    out = ebr.parse_sensevoice_tokens("<|en|><|NEUTRAL|><|Laughter|><|woitn|>ha ha")
+    assert out["core"] == "amusement" and out["intensity"] == 1 and out["delivery"] == ["laugh"]
+    assert out["events"]["laugh"] == 1.0 and out["events"]["Laughter"] == 1.0
+
+
+def test_sensevoice_happy_laughter_stays_joy() -> None:
+    out = ebr.parse_sensevoice_tokens("<|en|><|HAPPY|><|Laughter|><|woitn|>yes")
+    assert out["core"] == "joy" and out["delivery"] == ["laugh"]
+
+
+@pytest.mark.parametrize("tag", ["Cry", "Crying"])
+def test_sensevoice_cry_voice_break(tag: str) -> None:
+    out = ebr.parse_sensevoice_tokens(f"<|en|><|SAD|><|{tag}|><|woitn|>why would you do that")
+    assert out["core"] == "sad" and out["delivery"] == ["voice_break"]
+    assert out["events"]["cry"] == 1.0 and out["events"][tag] == 1.0 and out["events"]["speech"] == 1.0
+    assert not out["nonspeech"]
+
+
+def test_sensevoice_breath_is_sigh_key() -> None:
+    out = ebr.parse_sensevoice_tokens("<|en|><|NEUTRAL|><|Breath|><|woitn|>okay")
+    assert out["events"]["sigh"] == 1.0 and out["events"]["Breath"] == 1.0 and out["delivery"] == ["breath"]
+
+
+def test_sensevoice_event_keys_match_acoustic_arm() -> None:
+    out = ebr.parse_sensevoice_tokens("<|en|><|NEUTRAL|><|Speech|><|woitn|>hi")
+    for key in ("laugh", "cry", "sigh", "music", "speech"):
+        assert key in out["events"] and key in ebr.AST_EVENT_GROUPS
+
+
+def test_sensevoice_nospeech_bgm_is_nonspeech_and_guarded() -> None:
+    out = ebr.parse_sensevoice_tokens("<|nospeech|><|EMO_UNKNOWN|><|BGM|><|woitn|>")
+    assert out["nonspeech"] and out["events"]["music"] == 1.0 and out["events"]["speech"] == 0.0
+    pred = ebr.finalize_prediction(_clip("c14"), out)
+    assert pred["guard"] == ["music"] and pred["final"]["tts_mood"] == "neutral"
+    assert pred["raw"]["nonspeech"] is True and pred["raw"]["parse_failed"] is False
+
+
+def test_sensevoice_bgm_without_words_is_nonspeech() -> None:
+    out = ebr.parse_sensevoice_tokens("<|en|><|NEUTRAL|><|BGM|><|woitn|>  ")
+    assert out["nonspeech"] and out["events"]["speech"] == 0.0
+    assert ebr.finalize_prediction(_clip("c16"), out)["guard"] == ["music"]
+
+
+def test_sensevoice_nospeech_without_bgm_is_nonspeech() -> None:
+    out = ebr.parse_sensevoice_tokens("<|nospeech|><|EMO_UNKNOWN|><|Event_UNK|><|woitn|>")
+    assert out["nonspeech"] and out["events"]["speech"] == 0.0 and out["events"]["music"] == 0.0
+    assert ebr.finalize_prediction(_clip("c17"), out)["guard"] == ["music"]
+
+
+def test_sensevoice_emo_unknown_and_vote() -> None:
+    unknown = ebr.parse_sensevoice_tokens("<|en|><|EMO_UNKNOWN|><|Speech|><|woitn|>hm")
+    assert unknown["core"] == "neutral" and unknown["confidence"] == ebr.SENSEVOICE_UNKNOWN_CONFIDENCE
+    vote = ebr.parse_sensevoice_tokens("<|SAD|><|Speech|>a <|ANGRY|><|Speech|>b <|ANGRY|><|Speech|>c")
+    assert vote["core"] == "anger" and vote["scores"]["anger"] == pytest.approx(2 / 3)
+    assert ebr.parse_sensevoice_tokens("plain text")["parse_failed"] is True
+
+
+def test_emotion2vec_mapping() -> None:
+    labels = ["生气/angry", "厌恶/disgusted", "恐惧/fearful", "开心/happy", "中立/neutral", "其他/other",
+              "难过/sad", "吃惊/surprised", "<unk>"]
+    scores = [0.05, 0.0, 0.02, 0.6, 0.2, 0.05, 0.03, 0.03, 0.02]
+    out = ebr.map_emotion2vec_scores(labels, scores, baseline={})
+    assert out["core"] == "joy" and out["confidence"] == pytest.approx(0.6)
+    assert out["intensity"] == 2  # no z-scores: from probability
+    assert out["scores"]["neutral"] == pytest.approx(0.27)
+    assert set(out["native_scores"]) == {"angry", "disgusted", "fearful", "happy", "neutral", "other", "sad",
+                                         "surprised", "<unk>"}
+    other = ebr.map_emotion2vec_scores(labels, [0, 0, 0, 0, 0.1, 0.8, 0.05, 0.05, 0])
+    assert other["core"] == "neutral" and other["intensity"] is None
+    with pytest.raises(ValueError):
+        ebr.map_emotion2vec_scores(["angry"], [0.1, 0.2])
+
+
+def test_ast_grouping_keeps_class_level() -> None:
+    events = ebr.group_ast_events({"Whispering": 0.4, "Yell": 0.2, "Screaming": 0.7, "Music": 0.1, "Speech": 0.9})
+    assert events["whisper"] == 0.4 and events["shout"] == 0.7 and events["ast:Yell"] == 0.2
+    assert events["ast:Screaming"] == 0.7 and events["laugh"] == 0.0 and "ast:Laughter" not in events
+
+
+def test_acoustic_mapping() -> None:
+    quiet = {k: 0.0 for k in ebr.AST_EVENT_GROUPS}
+    angry = ebr.map_acoustic_emotion(0.85, 0.75, 0.2, quiet, {"z_rms": 3.0})
+    assert angry["core"] == "anger" and angry["intensity"] == 3 and "shout" in angry["delivery"]
+    calm = ebr.map_acoustic_emotion(0.5, 0.5, 0.5, quiet)
+    assert calm["core"] == "neutral" and calm["intensity"] is None
+    laugh = ebr.map_acoustic_emotion(0.5, 0.5, 0.5, {**quiet, "laugh": 0.9})
+    assert laugh["core"] == "amusement" and laugh["delivery"] == ["laugh"]
+    assert sum(laugh["scores"].values()) == pytest.approx(1.0)
+    assert ebr.map_acoustic_emotion(None, None, None, quiet)["core"] == "neutral"
+
+
+def test_intensity_from_baseline() -> None:
+    assert ebr.intensity_from_baseline({"z_rms": 0.2, "z_f0": None}) == 1
+    assert ebr.intensity_from_baseline({"z_rms": 0.2, "z_f0": 2.0}) == 2
+    assert ebr.intensity_from_baseline({"z_rms": 4.0}) == 3
+    assert ebr.intensity_from_baseline(None, fallback_prob=0.95) == 3
+    assert ebr.intensity_from_baseline(None) == 1
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# guard policy
+
+
+def test_finalize_keeps_base_guards_in_raw_only() -> None:
+    clip = _clip("c02", base_guards=["overlap", "too_short"])
+    pred = ebr.finalize_prediction(clip, OUTPUTS["c01"])
+    assert pred["core"] == "anger" and pred["guard"] == [] and pred["final"]["tts_mood"] == "angry"
+    assert pred["raw"]["base_guards"] == ["overlap", "too_short"] and pred["alt"] is None  # fear .15 < .20
+    guarded = ebr.finalize_prediction(clip, OUTPUTS["c01"], apply_base_guards=True)
+    assert guarded["guard"] == ["overlap", "too_short"] and guarded["core"] == "neutral"
+    assert guarded["raw"]["core"] == "anger" and guarded["raw"]["intensity"] == 2
+
+
+def test_finalize_low_confidence_and_music() -> None:
+    low = ebr.finalize_prediction(_clip("x"), OUTPUTS["c03"] | {"events": {}}, min_confidence=0.7)
+    assert low["guard"] == ["low_confidence"] and low["final"]["tts_mood"] == "neutral"
+    music = ebr.finalize_prediction(_clip("x"), OUTPUTS["c03"])
+    assert music["guard"] == ["music"] and music["raw"]["core"] == "joy" and music["raw"]["nonspeech"]
+
+
+def test_finalize_sanitizes_bad_output() -> None:
+    pred = ebr.finalize_prediction(_clip("x"), {"core": "rage", "intensity": 9, "delivery": ["bogus", "firm"],
+                                                "confidence": math.nan, "scores": {"bogus": 2.0, "sad": 1.5}})
+    assert pred["core"] == "neutral" and pred["raw"]["parse_failed"] and pred["confidence"] == 0.0
+    assert pred["raw"]["core"] == "unknown" and pred["guard"] == ["low_confidence"]
+    assert pred["raw"]["delivery"] == ["firm"] and pred["delivery"] == []
+    assert pred["raw"]["scores"] == {"sad": 1.0} and pred["alt"] == "sad"
+    emo = ebr.finalize_prediction(_clip("x"), {"core": "sad", "intensity": 9, "confidence": 2})
+    assert emo["intensity"] == 3 and emo["confidence"] == 1.0
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# repeat harness
+
+
+def test_repeats_deterministic() -> None:
+    clips = [_clip(g, cue=i) for i, g in enumerate(OUTPUTS)]
+    adapter = FakeAdapter(OUTPUTS)
+    result = ebr.run_arm_with_repeats(adapter, clips, repeats=3, clock=_fake_clock())
+    det = result["determinism"]
+    assert det == {"runs_compared": 3, "exact_label_match_rate": 1.0, "exact_final_match_rate": 1.0,
+                   "exact_discrete_match_rate": 1.0, "max_score_delta": 0.0, "mismatched_gids": []}
+    assert adapter.loaded == 1 and all(n == 3 for n in adapter.calls.values())
+    timing = result["timing"]
+    assert timing["n_clips"] == 3 and timing["mean_ms"] == pytest.approx(10.0)
+    assert timing["total_warm_s"] == pytest.approx(0.03)
+    assert timing["extrapolated_1200_s"] == pytest.approx(12.0) and timing["cues_per_s"] == pytest.approx(100.0)
+    assert timing["cold_load_s"] == pytest.approx(0.01)
+    assert result["memory"] == {"peak_vram_mb": 0.0, "peak_vram_reserved_mb": 0.0, "device": "cpu"}
+    assert result["predictions"]["c01"]["latency_ms"] == pytest.approx(10.0)
+
+
+def test_repeats_flaky_score_drift_only() -> None:
+    drift = dict(OUTPUTS["c01"]) | {"scores": {"anger": 0.75, "fear": 0.2, "neutral": 0.05}}
+    adapter = FakeAdapter(OUTPUTS, flaky={"c01": drift})
+    det = ebr.run_arm_with_repeats(adapter, [_clip(g) for g in OUTPUTS], repeats=3,
+                                   clock=_fake_clock())["determinism"]
+    assert det["exact_label_match_rate"] == 1.0 and det["exact_final_match_rate"] == 1.0
+    assert det["max_score_delta"] == pytest.approx(0.05) and det["mismatched_gids"] == ["c01"]
+
+
+def test_repeats_flaky_label_drift() -> None:
+    flip = {"core": "sad", "intensity": 1, "delivery": [], "confidence": 0.9, "scores": {"neutral": 0.1, "sad": 0.9}}
+    adapter = FakeAdapter(OUTPUTS, flaky={"c02": flip})
+    det = ebr.run_arm_with_repeats(adapter, [_clip(g) for g in OUTPUTS], repeats=2,
+                                   clock=_fake_clock())["determinism"]
+    assert det["runs_compared"] == 2 and det["mismatched_gids"] == ["c02"]
+    assert det["exact_label_match_rate"] == pytest.approx(2 / 3)
+    assert det["exact_final_match_rate"] == pytest.approx(2 / 3)
+    assert det["max_score_delta"] == pytest.approx(0.8)
+
+
+_BASE_C04: ebr.ModelOutput = {"core": "sad", "intensity": 2, "delivery": [], "confidence": 0.8,
+                               "scores": {"sad": 0.6, "fear": 0.3, "neutral": 0.1}}
+
+
+@pytest.mark.parametrize("flip", [
+    {"confidence": 0.3},  # guard drift: low_confidence only on the later pass (min_confidence 0.5)
+    {"scores": {"sad": 0.6, "weary": 0.3, "neutral": 0.1}},  # alt drift with the same values
+    {"events": {"music": 0.9, "speech": 0.05}, "confidence": 0.8},  # nonspeech drift
+    {"scores": {"sad": 0.6, "fear": 0.3, "neutral": 0.1, "joy": 0.0}},  # score key set drift
+    {"parse_failed": True},  # parse failure drift
+], ids=["guard", "alt", "nonspeech", "score_keys", "parse_failed"])
+def test_repeats_catch_discrete_drift(flip: dict[str, Any]) -> None:
+    flaky = dict(_BASE_C04) | flip
+    adapter = FakeAdapter({"c04": _BASE_C04}, flaky={"c04": flaky})  # type: ignore[dict-item]
+    det = ebr.run_arm_with_repeats(adapter, [_clip("c04")], repeats=2, min_confidence=0.5,
+                                   clock=_fake_clock())["determinism"]
+    assert det["mismatched_gids"] == ["c04"] and det["exact_discrete_match_rate"] == 0.0
+
+
+def test_repeats_single_pass_uses_it_for_timing() -> None:
+    result = ebr.run_arm_with_repeats(FakeAdapter(OUTPUTS), [_clip("c01")], repeats=1, clock=_fake_clock())
+    assert result["determinism"]["runs_compared"] == 1 and result["timing"]["n_clips"] == 1
+    with pytest.raises(ValueError):
+        ebr.run_arm_with_repeats(FakeAdapter(OUTPUTS), [_clip("c01")], repeats=0)
+
+
+def test_compare_runs_missing_clip() -> None:
+    pred = ebr.finalize_prediction(_clip("a"), OUTPUTS["c01"])
+    report = ebr.compare_runs([{"a": pred}, {}])
+    assert report["mismatched_gids"] == ["a"] and report["max_score_delta"] is None
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# registry, documents, CLI
+
+
+def test_registry_specs() -> None:
+    expected = {"cached_acoustic", "sensevoice_target", "sensevoice_context", "emotion2vec_large",
+                "emotion2vec_base", "gemma4_e2b_audio", "gemma4_e2b_av", "gemma4_e2b_av_text",
+                "voxtral_mini_3b_audio", "voxtral_mini_3b_audio_text", "qwen25_omni_7b_audio", "qwen25_omni_7b_av",
+                "qwen2_audio_dpo", "qwen2_audio_stock", "r1_omni_05b"}
+    assert set(ebr.ARM_REGISTRY) == expected
+    for spec in ebr.ARM_REGISTRY.values():
+        assert spec.adapter in ebr.ADAPTERS and spec.audio_mode in ebr.AUDIO_MODES
+        assert spec.uses_text == ("text" in spec.modalities)
+        assert isinstance(ebr.make_adapter(spec.arm_id, "cpu"), ebr.ADAPTERS[spec.adapter])
+    assert ebr.ARM_REGISTRY["sensevoice_context"].audio_mode == "context"
+    assert ebr.ARM_REGISTRY["r1_omni_05b"].audio_mode == "context"  # reads clip_video, which has context audio
+    assert ebr.ARM_REGISTRY["qwen2_audio_dpo"].options.get("pclm") is True
+    assert not ebr.ARM_REGISTRY["qwen2_audio_stock"].options.get("pclm")
+    with pytest.raises(KeyError):
+        ebr.make_adapter("nope", "cpu")
+
+
+def test_enable_determinism_sets_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch = pytest.importorskip("torch")
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+    monkeypatch.setenv("PYTHONHASHSEED", "x")
+    before = torch.are_deterministic_algorithms_enabled()
+    monkeypatch.setattr(torch.backends.cudnn, "benchmark", torch.backends.cudnn.benchmark)
+    monkeypatch.setattr(torch.backends.cudnn, "deterministic", torch.backends.cudnn.deterministic)
+    try:
+        _REAL_ENABLE(7)
+        assert os.environ["PYTHONHASHSEED"] == "7"
+        assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
+        assert torch.backends.cudnn.deterministic and not torch.backends.cudnn.benchmark
+        assert torch.are_deterministic_algorithms_enabled()
+        first = np.random.rand()
+        _REAL_ENABLE(7)
+        assert np.random.rand() == first
+    finally:
+        torch.use_deterministic_algorithms(before)
+
+
+def test_greedy_config_clears_sampling() -> None:
+    class Cfg:
+        do_sample, temperature, top_p, top_k, num_beams, max_new_tokens = True, 0.7, 0.9, 50, 4, 512
+
+    class Model:
+        generation_config = Cfg()
+
+    cfg = ebr.greedy_config(Model())
+    assert (cfg.do_sample, cfg.temperature, cfg.top_p, cfg.top_k, cfg.num_beams, cfg.max_new_tokens) == (
+        False, None, None, None, 1, 48)
+    assert Model.generation_config.temperature == 0.7  # copy, not mutated
+
+
+def test_r1_omni_needs_cuda_and_repo(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("R1_OMNI_REPO", raising=False)
+    monkeypatch.setitem(__import__("sys").modules, "humanomni", None)
+    with pytest.raises(RuntimeError, match="R1-Omni needs CUDA"):
+        ebr.make_adapter("r1_omni_05b", "cpu").load()
+    with pytest.raises(RuntimeError, match="R1-Omni loader unavailable"):
+        ebr.make_adapter("r1_omni_05b", "cuda").load()
+
+
+def test_qwen2_audio_dpo_fails_closed_without_pclm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The DPO arm must never load stock Qwen2AudioForConditionalGeneration (it drops the PCLM weights)."""
+    monkeypatch.delenv("PCLM_REPO", raising=False)
+    monkeypatch.delenv("PCLM_MODEL_CLASS", raising=False)
+    with pytest.raises(RuntimeError, match="PCLM"):
+        ebr.make_adapter("qwen2_audio_dpo", "cuda").load()
+    monkeypatch.setenv("PCLM_REPO", str(tmp_path / "missing"))
+    monkeypatch.setenv("PCLM_MODEL_CLASS", "pclm_model:PCLM")
+    with pytest.raises(RuntimeError, match="not a folder"):
+        ebr.make_adapter("qwen2_audio_dpo", "cuda").load()
+    monkeypatch.setenv("PCLM_REPO", str(tmp_path))
+    monkeypatch.setenv("PCLM_MODEL_CLASS", "no_such_pclm_module_xyz:PCLM")
+    with pytest.raises(RuntimeError, match="cannot import"):
+        ebr.make_adapter("qwen2_audio_dpo", "cuda").load()
+
+
+def test_pclm_weight_check() -> None:
+    assert ebr.has_pclm_weights(["model.layers.0.w", "pclm.encoder.weight"])
+    assert ebr.has_pclm_weights(["thinker.sound_mid_mm_projectors.0.weight"])
+    assert not ebr.has_pclm_weights(["audio_tower.layers.0.w", "language_model.foo_pclm.w"])
+
+
+def test_4bit_keeps_encoders_full_precision(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert ebr.Qwen2AudioAdapter.bnb_skip_modules == ("audio_tower", "multi_modal_projector")
+    assert ebr.QwenOmniAdapter.bnb_skip_modules == ("audio_tower", "visual", "multi_modal_projector")
+    transformers = pytest.importorskip("transformers")
+    seen: dict[str, Any] = {}
+
+    class FakeBnb:
+        def __init__(self, **kwargs: Any) -> None:
+            seen.update(kwargs)
+
+    monkeypatch.setattr(transformers, "BitsAndBytesConfig", FakeBnb)
+    monkeypatch.setitem(__import__("sys").modules, "bitsandbytes", object())
+    ebr.make_adapter("qwen2_audio_stock", "cuda")._bnb_4bit()
+    assert seen["llm_int8_skip_modules"] == ["audio_tower", "multi_modal_projector"] and seen["load_in_4bit"]
+    ebr.make_adapter("qwen25_omni_7b_av", "cuda")._bnb_4bit()
+    assert seen["llm_int8_skip_modules"] == ["audio_tower", "visual", "multi_modal_projector"]
+
+
+def test_resolve_device_never_falls_back_silently(monkeypatch: pytest.MonkeyPatch) -> None:
+    class NoCuda:
+        class cuda:  # noqa: N801 - mimics torch.cuda
+            @staticmethod
+            def is_available() -> bool:
+                return False
+
+    monkeypatch.setattr(ebr, "_torch", lambda: NoCuda)
+    with pytest.raises(RuntimeError, match="CUDA is unavailable"):
+        ebr.resolve_device("cuda")
+    assert ebr.resolve_device("cuda", allow_cpu_fallback=True) == "cpu"
+    assert ebr.resolve_device("cpu") == "cpu"
+    assert ebr.main(["--arms", "cached_acoustic", "--device", "cuda"]) == 2
+
+
+def test_model_revision() -> None:
+    adapter = FakeAdapter(OUTPUTS)
+    assert ebr.model_revision(adapter) is None
+
+    class Cfg:
+        _commit_hash = "abc123"
+
+    class M:
+        config = Cfg()
+
+    adapter._model = M()  # type: ignore[attr-defined]
+    assert ebr.model_revision(adapter) == "abc123"
+
+
+def _write_pack(tmp_path: Path, n: int = 3) -> Path:
+    clips = []
+    rng = np.random.default_rng(0)
+    for i in range(n):
+        gid = f"c{i + 1:02d}"
+        media = tmp_path / "media" / gid
+        media.mkdir(parents=True)
+        sf.write(media / "clip_target.wav", (rng.standard_normal(16000) * 0.01).astype(np.float32), 16000)
+        clips.append(_clip(gid, cue=100 + i, target=f"media/{gid}/clip_target.wav",
+                           context=f"media/{gid}/clip_context.wav",
+                           base_guards=["too_short"] if i == 0 else []))
+    path = tmp_path / "clips.json"
+    path.write_text(json.dumps({"schema": "emotion_clips/1", "clips": clips}), encoding="utf-8")
+    return path
+
+
+def test_load_clips_resolves_relative_and_wav(tmp_path: Path) -> None:
+    clips = ebr.load_clips(_write_pack(tmp_path))
+    assert Path(clips[0]["target"]).is_absolute() and Path(clips[0]["target"]).exists()
+    audio = ebr.load_wav(ebr.clip_audio_path(clips[0], "target"))
+    assert audio.dtype == np.float32 and audio.shape == (16000,)
+    with pytest.raises(ValueError):
+        ebr.clip_audio_path(clips[0], "both")
+    assert [c["gid"] for c in ebr.select_clips(clips, ["c03", "c01"], None)] == ["c03", "c01"]
+    assert len(ebr.select_clips(clips, None, 2)) == 2
+
+
+def _register_fake(monkeypatch: pytest.MonkeyPatch) -> None:
+    class PackFake(FakeAdapter):
+        def __init__(self, spec: ebr.ArmSpec, device: str) -> None:
+            super().__init__({"c01": OUTPUTS["c01"], "c02": OUTPUTS["c02"], "c03": OUTPUTS["c03"]})
+            self.spec, self.device = spec, device
+
+        def predict(self, clip: Mapping[str, Any]) -> ebr.ModelOutput:
+            assert ebr.load_wav(ebr.clip_audio_path(clip, self.spec.audio_mode)).size == 16000
+            return super().predict(clip)
+
+    monkeypatch.setitem(ebr.ADAPTERS, "PackFake", PackFake)
+    monkeypatch.setitem(ebr.ARM_REGISTRY, "fake_arm", ebr.ArmSpec("fake_arm", "fake/model", "PackFake"))
+
+
+def test_end_to_end_document(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                             capsys: pytest.CaptureFixture[str]) -> None:
+    _register_fake(monkeypatch)
+    clips_path = _write_pack(tmp_path)
+    out_dir = tmp_path / "runs"
+    code = ebr.main(["--clips", str(clips_path), "--arms", "fake_arm", "--out-dir", str(out_dir), "--repeats", "3",
+                     "--device", "cpu"])
+    assert code == 0
+    summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert summary["arm_id"] == "fake_arm" and summary["label_match"] == 1.0 and summary["n_clips"] == 3
+    doc = json.loads((out_dir / "fake_arm.json").read_text(encoding="utf-8"))
+    assert ebr.validate_run_document(doc) == []
+    assert doc["schema"] == "emotion_bench_run/1" and doc["repeat_runs"] == 3
+    assert doc["modalities"] == ["audio"] and doc["audio_mode"] == "target" and doc["uses_text"] is False
+    assert set(doc["predictions"]) == {"c01", "c02", "c03"}
+    first = doc["predictions"]["c01"]
+    assert first["cue"] == 100 and first["core"] == "anger" and first["guard"] == []
+    assert first["raw"]["base_guards"] == ["too_short"]
+    assert set(first["final"]) == {"tts_mood", "strength", "whisper", "shout"}
+    for key in ("core", "scores", "events", "arousal", "dominance", "valence", "raw_output"):
+        assert key in first["raw"]
+    assert doc["predictions"]["c03"]["guard"] == ["music"]
+    settings = doc["settings"]
+    assert settings["gids"] == ["c01", "c02", "c03"]
+    assert settings["clips_sha256"] == ebr.file_sha256(clips_path) and len(settings["clips_sha256"]) == 64
+    assert settings["python_executable"] == __import__("sys").executable
+    assert settings["python_prefix"] == __import__("sys").prefix
+    assert (settings["device"], settings["repeats"], settings["min_confidence"], settings["apply_base_guards"],
+            settings["seed"]) == ("cpu", 3, 0.0, False, 0)
+    assert "model_revision" in settings and settings["env"] == "emo_det_env"
+    assert doc["memory"]["device"] == "cpu" and doc["memory"]["peak_vram_reserved_mb"] == 0.0
+
+    # existing valid run is skipped, --overwrite reruns
+    mtime = (out_dir / "fake_arm.json").stat().st_mtime_ns
+    assert ebr.main(["--clips", str(clips_path), "--arms", "fake_arm", "--out-dir", str(out_dir),
+                     "--device", "cpu", "--repeats", "3"]) == 0
+    assert "skipped" in capsys.readouterr().out and (out_dir / "fake_arm.json").stat().st_mtime_ns == mtime
+    # a different clip selection is not "the same run"
+    assert ebr.main(["--clips", str(clips_path), "--arms", "fake_arm", "--out-dir", str(out_dir), "--limit", "2",
+                     "--device", "cpu", "--repeats", "1"]) == 0
+    assert len(json.loads((out_dir / "fake_arm.json").read_text())["predictions"]) == 2
+
+
+def _saved_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, dict[str, Any]]:
+    _register_fake(monkeypatch)
+    clips_path = _write_pack(tmp_path)
+    clips = ebr.load_clips(clips_path)
+    doc = ebr.run_arm("fake_arm", clips, out_dir=tmp_path / "runs", device="cpu", repeats=2, min_confidence=0.0,
+                      apply_base_guards=False, overwrite=True, seed=0, clips_path=str(clips_path))
+    assert doc is not None
+    return tmp_path / "runs" / "fake_arm.json", dict(doc["settings"])
+
+
+@pytest.mark.parametrize("change", [
+    {"apply_base_guards": True}, {"repeats": 3}, {"seed": 1}, {"device": "cuda"}, {"min_confidence": 0.4},
+    {"clips_sha256": "0" * 64}, {"gids": ["c01", "c02"]},
+], ids=["guards", "repeats", "seed", "device", "min_confidence", "clips_sha", "gids"])
+def test_existing_run_rejects_changed_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                               change: dict[str, Any]) -> None:
+    path, settings = _saved_settings(tmp_path, monkeypatch)
+    versions = ebr._versions()
+    assert ebr.existing_run_ok(path, settings, versions, "fake/model")
+    assert not ebr.existing_run_ok(path, settings | change, versions, "fake/model")
+
+
+def test_existing_run_rejects_other_versions_and_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path, settings = _saved_settings(tmp_path, monkeypatch)
+    assert not ebr.existing_run_ok(path, settings, ebr._versions() | {"torch": "0.0"}, "fake/model")
+    assert not ebr.existing_run_ok(path, settings, ebr._versions(), "other/model")
+    doc = json.loads(path.read_text())
+    del doc["settings"]["clips_sha256"]  # an old document without the new settings is never reused
+    path.write_text(json.dumps(doc))
+    assert not ebr.existing_run_ok(path, settings, ebr._versions(), "fake/model")
+
+
+def test_main_reruns_on_changed_guard_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                             capsys: pytest.CaptureFixture[str]) -> None:
+    _register_fake(monkeypatch)
+    clips_path = _write_pack(tmp_path)
+    base = ["--clips", str(clips_path), "--arms", "fake_arm", "--out-dir", str(tmp_path / "runs"), "--device",
+            "cpu", "--repeats", "1"]
+    assert ebr.main(base) == 0
+    capsys.readouterr()
+    assert ebr.main(base + ["--apply-base-guards"]) == 0
+    assert "skipped" not in capsys.readouterr().out
+    doc = json.loads((tmp_path / "runs" / "fake_arm.json").read_text())
+    assert doc["settings"]["apply_base_guards"] is True and doc["predictions"]["c01"]["guard"] == ["too_short"]
+
+
+def test_seed_reset_before_each_arm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _register_fake(monkeypatch)
+    monkeypatch.setitem(ebr.ARM_REGISTRY, "fake_arm2", ebr.ArmSpec("fake_arm2", "fake/model", "PackFake"))
+    calls: list[tuple[str, int]] = []
+    real_make = ebr.make_adapter
+    monkeypatch.setattr(ebr, "enable_determinism", lambda seed=0: calls.append(("seed", seed)))
+    monkeypatch.setattr(ebr, "make_adapter", lambda arm, dev: (calls.append(("make", 0)), real_make(arm, dev))[1])
+    assert ebr.main(["--clips", str(_write_pack(tmp_path)), "--arms", "fake_arm", "fake_arm2", "--out-dir",
+                     str(tmp_path / "runs"), "--device", "cpu", "--repeats", "1", "--seed", "5"]) == 0
+    assert calls == [("seed", 5), ("make", 0), ("seed", 5), ("make", 0)]
+
+
+def test_validate_detects_broken_document(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _register_fake(monkeypatch)
+    clips_path = _write_pack(tmp_path)
+    clips = ebr.load_clips(clips_path)
+    doc = ebr.run_arm("fake_arm", clips, out_dir=tmp_path / "runs", device="cpu", repeats=1, min_confidence=0.0,
+                      apply_base_guards=False, overwrite=True, seed=0, clips_path=str(clips_path))
+    assert doc is not None and ebr.validate_run_document(doc) == []
+    broken = json.loads(json.dumps(doc))
+    broken["predictions"]["c01"]["final"]["tts_mood"] = "happy"
+    del broken["predictions"]["c02"]["raw"]["events"]
+    broken["timing"].pop("p95_ms")
+    errors = ebr.validate_run_document(broken)
+    assert "timing.p95_ms" in errors
+    assert any(e.startswith("c01:") for e in errors) and any(e.startswith("c02:") for e in errors)
+
+
+def test_main_rejects_unknown_arm_and_lists(capsys: pytest.CaptureFixture[str]) -> None:
+    assert ebr.main(["--arms", "nope"]) == 2
+    assert ebr.main(["--list-arms"]) == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+    assert {line["arm_id"] for line in lines} == set(ebr.ARM_REGISTRY)
+
+
+def test_main_reports_failed_arm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                 capsys: pytest.CaptureFixture[str]) -> None:
+    class Broken(ebr.EmotionAdapter):
+        def load(self) -> None:
+            raise RuntimeError("no weights")
+
+    monkeypatch.setitem(ebr.ADAPTERS, "Broken", Broken)
+    monkeypatch.setitem(ebr.ARM_REGISTRY, "broken", ebr.ArmSpec("broken", "x/y", "Broken"))
+    code = ebr.main(["--clips", str(_write_pack(tmp_path)), "--arms", "broken", "--out-dir", str(tmp_path / "r"),
+                     "--device", "cpu"])
+    assert code == 1 and "no weights" in capsys.readouterr().out
+    assert not (tmp_path / "r" / "broken.json").exists()
+
+
+def test_cold_verify_with_injected_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _register_fake(monkeypatch)
+    clips_path = _write_pack(tmp_path)
+    out_dir = tmp_path / "runs"
+    assert ebr.main(["--clips", str(clips_path), "--arms", "fake_arm", "--out-dir", str(out_dir), "--device",
+                     "cpu", "--repeats", "2"]) == 0
+    seen: dict[str, Any] = {}
+
+    def runner(cmd: list[str], env: Mapping[str, str]) -> int:
+        seen["cmd"], seen["env"] = cmd, env
+        args = cmd[cmd.index("research.emotion_bench_run") + 1:]
+        return ebr.main(args)  # same process stands in for the fresh one
+
+    report = ebr.cold_verify("fake_arm", out_dir=out_dir, clips_path=str(clips_path), runner=runner)
+    assert report["passed"] and report["mismatched_gids"] == [] and report["max_score_delta"] == 0.0
+    assert report["device_match"] and report["versions_match"] and report["clips_match"]
+    assert "--gids" in seen["cmd"] and seen["env"]["PYTHONHASHSEED"] == "0"
+    assert seen["cmd"][seen["cmd"].index("--device") + 1] == "cpu"  # from the saved memory.device
+    assert seen["cmd"][0] == __import__("sys").executable
+    assert (out_dir / "fake_arm.cold_verify.json").exists()
+
+    def drifting(cmd: list[str], env: Mapping[str, str]) -> int:
+        code = runner(cmd, env)
+        out = Path(cmd[cmd.index("--out-dir") + 1]) / "fake_arm.json"
+        doc = json.loads(out.read_text())
+        doc["predictions"]["c02"]["raw"]["scores"]["neutral"] = 0.8
+        out.write_text(json.dumps(doc))
+        return code
+
+    bad = ebr.cold_verify("fake_arm", out_dir=out_dir, clips_path=str(clips_path), runner=drifting)
+    assert not bad["passed"] and bad["mismatched_gids"] == ["c02"]
+    assert bad["max_score_delta"] == pytest.approx(0.1)
+
+
+def test_cold_verify_uses_saved_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _register_fake(monkeypatch)
+    clips_path = _write_pack(tmp_path)
+    out_dir = tmp_path / "runs"
+    assert ebr.main(["--clips", str(clips_path), "--arms", "fake_arm", "--out-dir", str(out_dir), "--device",
+                     "cpu", "--repeats", "1"]) == 0
+    path = out_dir / "fake_arm.json"
+    doc = json.loads(path.read_text())
+    doc["memory"]["device"] = "cuda"
+    path.write_text(json.dumps(doc))
+    seen: list[str] = []
+
+    def runner(cmd: list[str], env: Mapping[str, str]) -> int:
+        seen.extend(cmd)
+        return 1
+
+    with pytest.raises(RuntimeError, match="exit code 1"):
+        ebr.cold_verify("fake_arm", out_dir=out_dir, clips_path=str(clips_path), device="cpu", runner=runner)
+    assert seen[seen.index("--device") + 1] == "cuda"
+
+
+@pytest.mark.parametrize("field", ["device", "versions", "clips_sha256"])
+def test_compare_run_documents_fails_on_environment_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                           field: str) -> None:
+    path, _ = _saved_settings(tmp_path, monkeypatch)
+    saved = json.loads(path.read_text())
+    assert ebr.compare_run_documents(saved, saved)["passed"]
+    fresh = json.loads(json.dumps(saved))
+    if field == "device":
+        fresh["memory"]["device"] = "cuda"
+    elif field == "versions":
+        fresh["versions"]["torch"] = "0.0"
+    else:
+        fresh["settings"]["clips_sha256"] = "f" * 64
+    report = ebr.compare_run_documents(saved, fresh)
+    assert not report["passed"] and report["mismatched_gids"] == []
+
+
+def test_real_pack_schema_if_present() -> None:
+    path = ebr.REPO_ROOT / ebr.DEFAULT_CLIPS
+    if not path.exists():
+        pytest.skip("phase1 pack not present")
+    clips = ebr.load_clips(path)
+    assert clips and all({"gid", "cue", "target", "context", "frames", "baseline", "base_guards"} <= set(c)
+                         for c in clips)
+    pred = ebr.finalize_prediction(clips[0], OUTPUTS["c01"])
+    assert pred["cue"] == int(clips[0]["cue"]) and pred["raw"]["base_guards"] == clips[0]["base_guards"]
