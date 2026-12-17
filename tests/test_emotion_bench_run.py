@@ -1039,6 +1039,13 @@ def test_arm_prompt_sha256_tracks_llm_and_logit_arms() -> None:
     assert gen and logit and two and len({gen, logit, two}) == 3
 
 
+def test_parse_llm_pipe_head_without_core_prefix() -> None:
+    out = ebr.parse_llm_emotion_response("neutral|int=0|del=none|conf=0.8")
+    assert out["core"] == "neutral" and out["parse_failed"] is False and out["confidence"] == pytest.approx(0.8)
+    bad = ebr.parse_llm_emotion_response("The speaker sounds angry and tense about this")
+    assert bad["parse_failed"] is True
+
+
 def test_gemma_and_voxtral_encode_messages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import numpy as np
 

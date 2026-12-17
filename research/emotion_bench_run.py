@@ -382,6 +382,10 @@ def parse_llm_emotion_response(text: str) -> ModelOutput:
     if core is None and "core" not in fields:
         answer = _ANSWER_RE.search(raw)
         candidates = [answer.group(1)] if answer else []
+        if fields and "|" in cleaned:
+            head = cleaned.split("|", 1)[0].strip()
+            if head and "=" not in head and ":" not in head:
+                candidates.append(head)
         candidates += re.findall(r"[A-Za-z_]+", cleaned) if len(re.findall(r"[A-Za-z_]+", cleaned)) <= 3 else []
         for candidate in candidates:
             core = normalize_core(candidate)
