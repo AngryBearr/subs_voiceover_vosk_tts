@@ -282,6 +282,12 @@ LLM_SYSTEM_PROMPT = (
     "when images are given. NEVER rely blindly on literal emotion words in the speech: calm delivery is neutral "
     "even when emotion words are spoken."
 )
+# audio-only digit scoring: the same rules without any mention of faces or images
+LLM_AUDIO_SYSTEM_PROMPT = (
+    "You are an expert in vocal emotion recognition. Judge the speaker's emotion ONLY from how it "
+    "sounds: tone of voice, prosody, breath, pitch, pace, voice quality. NEVER rely blindly on literal emotion "
+    "words in the speech: calm delivery is neutral even when emotion words are spoken."
+)
 
 LLM_TASK_PROMPT = (
     "Classify the speaker's emotion in this clip.\n"
@@ -450,6 +456,58 @@ LOGIT_TASK_PROMPT = (
     "9=weary (exhausted, tired, heavy sigh, relieved exhale)\n"
     "Reply with ONLY one digit 0-9."
 )
+_LOGIT_DEFAULT_DIGITS = LOGIT_TASK_PROMPT.split("\n", 1)[1]
+LOGIT_AUDIO_TASK_PROMPT = (
+    "Classify the speaker's dominant emotion from vocal tone and prosody ONLY into ONE digit:\n"
+    + _LOGIT_DEFAULT_DIGITS.replace("laughing, joking, playful, sarcastic smirk", "laughing, giggling, joking, playful")
+)
+# "sink" prompts (Wave 6): confusion, questioning, sarcasm and mixed or unclear feelings go to digit 6 (surprise),
+# which the TTS plays as neutral, so they stop leaking into anger / amusement. Same digits, same parser.
+_LOGIT_SINK_COMMON = (
+    "0=nonspeech (no speaking voice: only music, instruments, animal sounds, silence or noise)\n"
+    "1=neutral (ordinary calm speech, narration, news reading, matter-of-fact statement, even if emotional words "
+    "are spoken)\n"
+    "2=sad (clear sorrow, grief, downcast, crying, regret, choked up)\n"
+    "3=anger (clear anger, hostility, sharp irritation, rage \u2014 NOT questioning, confusion, urgency, or cheering)\n"
+    "4=fear (clear fear, anxiety, panic, dread, terrified)\n"
+    "5=joy (clear happiness, excitement, delight, triumph, cheering)\n"
+    "6=surprise (shock, disbelief, confusion, puzzlement, questioning, sarcasm, encouragement, or unclear/mixed "
+    "emotion)\n"
+    "7=disgust (clear contempt, revulsion, scorn)\n"
+)
+_LOGIT_SINK_TAIL = (
+    "9=weary (exhausted, heavy sigh, defeated)\n"
+    "Reply with ONLY one digit 0-9."
+)
+LOGIT_SINK_AUDIO_TASK_PROMPT = (
+    "Classify the speaker's dominant emotion from vocal tone and prosody ONLY into ONE digit:\n"
+    + _LOGIT_SINK_COMMON
+    + "8=amusement (laughing, giggling, joking, playful)\n"
+    + _LOGIT_SINK_TAIL
+)
+LOGIT_SINK_AV_TASK_PROMPT = (
+    "Classify the speaker's dominant emotion from vocal tone, prosody, and the active speaker's facial expression "
+    "(ignore listeners' faces) into ONE digit:\n"
+    + _LOGIT_SINK_COMMON
+    + "8=amusement (laughing, giggling, joking, playful \u2014 NOT merely a listener smiling)\n"
+    + _LOGIT_SINK_TAIL
+)
+LOGIT_PROMPTS: dict[tuple[bool, str], str] = {
+    (True, "default"): LOGIT_TASK_PROMPT,
+    (False, "default"): LOGIT_AUDIO_TASK_PROMPT,
+    (True, "sink"): LOGIT_SINK_AV_TASK_PROMPT,
+    (False, "sink"): LOGIT_SINK_AUDIO_TASK_PROMPT,
+}
+
+
+def logit_prompts(use_images: bool, variant: str = "default") -> tuple[str, str]:
+    """``(system prompt, digit task prompt)`` of a ``logit_mode`` arm; audio-only never mentions faces."""
+    key = (bool(use_images), str(variant))
+    if key not in LOGIT_PROMPTS:
+        raise ValueError(f"Unknown logit_prompt {variant!r}; known: default, sink")
+    return (LLM_SYSTEM_PROMPT if use_images else LLM_AUDIO_SYSTEM_PROMPT), LOGIT_PROMPTS[key]
+
+
 # step 2 of ``two_step_delivery``: a short line of strength and delivery for an already chosen core
 DELIVERY_STEP_MAX_NEW_TOKENS = 24
 # ``stop_on_newline``: one answer line with several delivery tags is ~28-35 tokens; stops at EOS or first newline
@@ -1081,7 +1139,10 @@ class QwenOmniAdapter(ChatLLMAdapter):
       ``eos_token_id`` is None, so it otherwise fills all ``MAX_NEW_TOKENS``), with at most
       ``STOP_ON_NEWLINE_MAX_NEW_TOKENS`` new tokens;
     * ``logit_mode``: no generation; one forward pass scores the ten single-token digits ``0..9``
-      (``LOGIT_TASK_PROMPT``) and ``parse_logit_emotion_distribution`` turns them into a calibrated distribution;
+      and ``parse_logit_emotion_distribution`` turns them into a calibrated distribution. The prompt comes from
+      ``logit_prompts(spec.use_images, logit_prompt)``: with images ``LOGIT_TASK_PROMPT`` (unchanged), without
+      them an audio-only system and task prompt that never mention faces;
+    * ``logit_prompt`` (with ``logit_mode``): ``"default"`` or ``"sink"`` (unclear / mixed feelings to digit 6);
     * ``two_step_delivery`` (with ``logit_mode``): for an emotional, speaking clip, a second short greedy line
       ``int=<1-3>|del=<tags>`` given the chosen core; a malformed line keeps the baseline intensity.
     """
@@ -1128,11 +1189,18 @@ class QwenOmniAdapter(ChatLLMAdapter):
             return super()._prompt(clip)
         if self.spec.uses_text:
             raise ValueError(f"{self.spec.arm_id}: logit_mode does not support uses_text=True")
+        _, task = logit_prompts(bool(self.spec.use_images), self._option("logit_prompt", "default"))
         parts = []
         if self.spec.use_images:
             parts.append("The images are keyframes of the clip; the speaker may be visible.")
-        parts.append(LOGIT_TASK_PROMPT)
+        parts.append(task)
         return "\n\n".join(parts)
+
+    def _system_prompt(self) -> str:
+        """The audio-only digit arms get a system prompt without faces; every other arm keeps the old one."""
+        if self._option("logit_mode"):
+            return logit_prompts(bool(self.spec.use_images), self._option("logit_prompt", "default"))[0]
+        return LLM_SYSTEM_PROMPT
 
     # --- tokens ----------------------------------------------------------------------------------------------
 
@@ -1175,7 +1243,7 @@ class QwenOmniAdapter(ChatLLMAdapter):
         content: list[dict[str, Any]] = [{"type": "audio", "audio": path}]
         content += [{"type": "image", "image": image} for image in images]
         content.append({"type": "text", "text": prompt if prompt is not None else self._prompt(clip)})
-        conversation = [{"role": "system", "content": [{"type": "text", "text": LLM_SYSTEM_PROMPT}]},
+        conversation = [{"role": "system", "content": [{"type": "text", "text": self._system_prompt()}]},
                         {"role": "user", "content": content}]
         text = self.processor.apply_chat_template(conversation, add_generation_prompt=True, tokenize=False)
         return dict(self.processor(text=text, audio=[load_wav(path)], images=images or None,
@@ -1324,9 +1392,91 @@ class R1OmniAdapter(EmotionAdapter):
         return parse_llm_emotion_response(str(text))
 
 
+MERALION_LABELS = ("Neutral", "Happy", "Sad", "Angry", "Fearful", "Disgusted", "Surprised")  # logits order
+MERALION_MAP: dict[str, str] = {"neutral": "neutral", "happy": "joy", "sad": "sad", "angry": "anger",
+                                "fearful": "fear", "disgusted": "disgust", "surprised": "surprise"}
+
+
+def map_meralion_output(logits7: Sequence[float], dims: Sequence[float],
+                        baseline: Mapping[str, Any] | None = None) -> ModelOutput:
+    """MERaLiON-SER's 7 logits and ``[valence, arousal, dominance]`` (0..1) as a prediction.
+
+    The softmax goes to the canonical cores (``amusement`` and ``weary`` get 0); ``native_scores`` keeps the
+    model's own 7 labels. Ties go to the earlier core in ``CORE_EMOTIONS``.
+    """
+    logits = np.asarray([float(x) for x in logits7], dtype=np.float64)
+    values = [float(x) for x in dims]
+    if logits.shape != (len(MERALION_LABELS),) or not np.all(np.isfinite(logits)):
+        raise ValueError(f"MERaLiON-SER: expected {len(MERALION_LABELS)} finite logits, got {list(logits7)!r}")
+    if len(values) != 3:
+        raise ValueError(f"MERaLiON-SER: expected 3 dims (valence, arousal, dominance), got {values!r}")
+    probs = _softmax(logits)
+    native = {label.lower(): float(p) for label, p in zip(MERALION_LABELS, probs)}
+    scores = {core: 0.0 for core in CORE_EMOTIONS}
+    for label, p in native.items():
+        scores[MERALION_MAP[label]] += p
+    core = min(CORE_EMOTIONS, key=lambda c: (-scores[c], CORE_EMOTIONS.index(c)))
+    confidence = float(scores[core])
+    valence, arousal, dominance = values
+    intensity = None if core == "neutral" else intensity_from_baseline(baseline, confidence)
+    return {"core": core, "intensity": intensity, "delivery": [], "confidence": confidence, "scores": scores,
+            "native_scores": native, "valence": valence, "arousal": arousal, "dominance": dominance,
+            "raw_output": "|".join(f"{label}={native[label.lower()]:.4f}" for label in MERALION_LABELS),
+            "parse_failed": False}
+
+
+class MeralionSerAdapter(EmotionAdapter):
+    """MERaLiON/MERaLiON-SER-v1 (Whisper-medium encoder + ECAPA heads): 7 emotions and valence / arousal /
+    dominance. Remote modelling code (``trust_remote_code``); needs ``peft`` and ``omegaconf``."""
+
+    model: Any = None
+    processor: Any = None
+
+    def load(self) -> None:
+        import functools
+        import threading
+
+        import torch
+        from transformers import AutoModelForAudioClassification, AutoProcessor
+
+        self.processor = AutoProcessor.from_pretrained(self.spec.model_id)
+        # transformers 5 builds models on the meta device; the remote code calls ``.item()`` on a
+        # ``torch.logspace`` result there, so that one call is pinned to the CPU under a lock while building
+        lock = getattr(MeralionSerAdapter, "_logspace_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            MeralionSerAdapter._logspace_lock = lock  # type: ignore[attr-defined]
+        with lock:
+            original = torch.logspace
+            torch.logspace = functools.wraps(original)(lambda *a, **k: original(*a, **{**k, "device": "cpu"}))
+            try:
+                model = AutoModelForAudioClassification.from_pretrained(self.spec.model_id, trust_remote_code=True)
+            finally:
+                torch.logspace = original
+        id2label = getattr(getattr(model, "config", None), "id2label", None)
+        if isinstance(id2label, Mapping) and len(id2label) == len(MERALION_LABELS):
+            actual = [str(id2label.get(i, id2label.get(str(i), ""))).strip().lower() for i in range(len(MERALION_LABELS))]
+            expected = [label.lower() for label in MERALION_LABELS]
+            if actual != expected:
+                raise RuntimeError(f"MERaLiON id2label order mismatch: got {actual}, expected {expected}")
+        self.model = model.to(self.device).eval()
+
+    def predict(self, clip: Mapping[str, Any]) -> ModelOutput:
+        import torch
+
+        audio = load_wav(clip_audio_path(clip, self.spec.audio_mode))
+        encoded = self.processor(audio, sampling_rate=SAMPLE_RATE, return_tensors="pt", return_attention_mask=True)
+        inputs = {key: encoded[key].to(self.device) for key in ("input_features", "attention_mask") if key in encoded}
+        with torch.inference_mode():
+            out = self.model(**inputs)
+        logits = out["logits"][0].float().cpu().numpy()
+        dims = out["dims"][0].float().cpu().tolist()
+        return map_meralion_output(logits, dims, clip.get("baseline"))
+
+
 ADAPTERS: dict[str, type[EmotionAdapter]] = {cls.__name__: cls for cls in (
     CachedAcousticAdapter, SenseVoiceAdapter, Emotion2VecAdapter, Gemma4Adapter, VoxtralAdapter,
-    QwenOmniAdapter, Qwen2AudioAdapter, R1OmniAdapter)}
+    QwenOmniAdapter, Qwen2AudioAdapter, R1OmniAdapter, MeralionSerAdapter)}
 
 _GEMMA = "google/gemma-4-E2B-it"
 _VOXTRAL = "mistralai/Voxtral-Mini-3B-2507"
@@ -1355,6 +1505,15 @@ ARM_REGISTRY: dict[str, ArmSpec] = {spec.arm_id: spec for spec in (
             use_images=True, options={"max_image_side": 336, "logit_mode": True, "two_step_delivery": True}),
     ArmSpec("qwen25_omni_7b_av_fastgen", _QWEN_OMNI, "QwenOmniAdapter", modalities=("audio", "image"),
             use_images=True, options={"max_image_side": 336, "stop_on_newline": True}),
+    # Wave 6: audio-only digit scoring (no faces anywhere in the prompts) and the "sink" digit prompts
+    ArmSpec("qwen25_omni_7b_audio_logit", _QWEN_OMNI, "QwenOmniAdapter", options={"logit_mode": True}),
+    ArmSpec("qwen25_omni_7b_audio_logit_sink", _QWEN_OMNI, "QwenOmniAdapter",
+            options={"logit_mode": True, "logit_prompt": "sink"}),
+    ArmSpec("qwen25_omni_7b_av_logit_sink", _QWEN_OMNI, "QwenOmniAdapter", modalities=("audio", "image"),
+            use_images=True, options={"max_image_side": 336, "logit_mode": True, "logit_prompt": "sink"}),
+    ArmSpec("qwen25_omni_7b_audio_logit_sink_ctx", _QWEN_OMNI, "QwenOmniAdapter", audio_mode="context",
+            options={"logit_mode": True, "logit_prompt": "sink"}),
+    ArmSpec("meralion_ser_v1", "MERaLiON/MERaLiON-SER-v1", "MeralionSerAdapter"),
     ArmSpec("qwen2_audio_dpo", "IHP-Lab/Qwen2-Audio_PCLM_DPO", "Qwen2AudioAdapter", options={"pclm": True}),
     ArmSpec("qwen2_audio_stock", "Qwen/Qwen2-Audio-7B-Instruct", "Qwen2AudioAdapter"),
     ArmSpec("r1_omni_05b", "StarJiaxing/R1-Omni-0.5B", "R1OmniAdapter", modalities=("audio", "video"),
@@ -1599,7 +1758,9 @@ def arm_prompt_sha256(spec: ArmSpec) -> str | None:
             return None
         if spec.options.get("logit_mode"):
             step2 = build_delivery_step_prompt("{core}") if spec.options.get("two_step_delivery") else ""
-            parts = (LLM_SYSTEM_PROMPT, LOGIT_TASK_PROMPT, step2)
+            # the AV default arm hashes exactly as before: (LLM_SYSTEM_PROMPT, LOGIT_TASK_PROMPT, step2)
+            system, task = logit_prompts(bool(spec.use_images), spec.options.get("logit_prompt", "default"))
+            parts = (system, task, step2)
         else:
             parts = (LLM_SYSTEM_PROMPT, LLM_TASK_PROMPT)
     return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -12,9 +14,12 @@ from typing import Any
 import numpy as np
 import pytest
 import soundfile as sf
+from PIL import Image
 
 from research import emotion_bench_run as ebr
 from research.emotion_taxonomy import CORE_EMOTIONS, DELIVERY_TAGS
+
+RATE = 16_000
 
 _REAL_ENABLE = ebr.enable_determinism
 
@@ -404,7 +409,9 @@ def test_registry_specs() -> None:
                 "emotion2vec_base", "gemma4_e2b_audio", "gemma4_e2b_av", "gemma4_e2b_av_text",
                 "voxtral_mini_3b_audio", "voxtral_mini_3b_audio_text", "qwen25_omni_7b_audio", "qwen25_omni_7b_av",
                 "qwen25_omni_7b_av_text", "qwen25_omni_7b_av_logit", "qwen25_omni_7b_av_logit_2step",
-                "qwen25_omni_7b_av_fastgen", "qwen2_audio_dpo", "qwen2_audio_stock", "r1_omni_05b"}
+                "qwen25_omni_7b_av_fastgen", "qwen2_audio_dpo", "qwen2_audio_stock", "r1_omni_05b",
+                "qwen25_omni_7b_audio_logit", "qwen25_omni_7b_audio_logit_sink", "qwen25_omni_7b_av_logit_sink",
+                "qwen25_omni_7b_audio_logit_sink_ctx", "meralion_ser_v1"}
     assert set(ebr.ARM_REGISTRY) == expected
     for spec in ebr.ARM_REGISTRY.values():
         assert spec.adapter in ebr.ADAPTERS and spec.audio_mode in ebr.AUDIO_MODES
@@ -1079,3 +1086,227 @@ def test_gemma_and_voxtral_encode_messages(tmp_path: Path, monkeypatch: pytest.M
     assert v_msgs[0]["content"][0] == {"type": "audio", "path": str(audio)}
     assert ebr.LLM_SYSTEM_PROMPT in v_msgs[0]["content"][1]["text"]
     assert v_kw["tokenize"] is True and v_kw["return_dict"] is True
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Wave 6: audio-only and "sink" digit prompts, MERaLiON-SER
+
+
+WAVE6_LOGIT_ARMS = {
+    "qwen25_omni_7b_audio_logit": (False, "default", "target"),
+    "qwen25_omni_7b_audio_logit_sink": (False, "sink", "target"),
+    "qwen25_omni_7b_av_logit_sink": (True, "sink", "target"),
+    "qwen25_omni_7b_audio_logit_sink_ctx": (False, "sink", "context"),
+}
+
+
+def test_wave6_registry_specs() -> None:
+    for arm, (images, variant, audio_mode) in WAVE6_LOGIT_ARMS.items():
+        spec = ebr.ARM_REGISTRY[arm]
+        assert (spec.model_id, spec.adapter, spec.use_images, spec.audio_mode) == (
+            "Qwen/Qwen2.5-Omni-7B", "QwenOmniAdapter", images, audio_mode)
+        assert spec.modalities == (("audio", "image") if images else ("audio",))
+        assert spec.options["logit_mode"] is True and spec.options.get("logit_prompt", "default") == variant
+        assert ("max_image_side" in spec.options) is images
+    meralion = ebr.ARM_REGISTRY["meralion_ser_v1"]
+    assert (meralion.model_id, meralion.adapter, meralion.modalities) == (
+        "MERaLiON/MERaLiON-SER-v1", "MeralionSerAdapter", ("audio",))
+    assert ebr.ADAPTERS["MeralionSerAdapter"] is ebr.MeralionSerAdapter
+
+
+@pytest.mark.parametrize("prompt", ["LOGIT_TASK_PROMPT", "LOGIT_AUDIO_TASK_PROMPT", "LOGIT_SINK_AUDIO_TASK_PROMPT",
+                                    "LOGIT_SINK_AV_TASK_PROMPT"])
+def test_every_digit_prompt_keeps_the_digit_order(prompt: str) -> None:
+    text = getattr(ebr, prompt)
+    lines = text.splitlines()
+    assert len(lines) == 12 and lines[-1] == "Reply with ONLY one digit 0-9."
+    for digit, label in enumerate(ebr.LOGIT_DIGIT_LABELS):
+        assert lines[digit + 1].startswith(f"{digit}={label} (")
+
+
+def test_audio_prompts_never_mention_faces() -> None:
+    forbidden = {"face", "facial", "image", "visible", "look", "smirk", "smiling"}
+    for text in (ebr.LOGIT_AUDIO_TASK_PROMPT, ebr.LOGIT_SINK_AUDIO_TASK_PROMPT, ebr.LLM_AUDIO_SYSTEM_PROMPT):
+        assert not forbidden & set(re.findall(r"[a-z]+", text.lower()))
+    assert "from vocal tone and prosody ONLY into ONE digit:" in ebr.LOGIT_AUDIO_TASK_PROMPT
+    assert "active speaker's facial expression (ignore listeners' faces)" in ebr.LOGIT_SINK_AV_TASK_PROMPT
+    assert "listener smiling" in ebr.LOGIT_SINK_AV_TASK_PROMPT
+    assert "breathing/sighing" not in ebr.LOGIT_SINK_AUDIO_TASK_PROMPT
+    assert "breathing/sighing" not in ebr.LOGIT_SINK_AV_TASK_PROMPT
+    sink = ebr.LOGIT_SINK_AV_TASK_PROMPT
+    assert "6=surprise (shock, disbelief, confusion, puzzlement, questioning, sarcasm, encouragement" in sink
+    assert "3=anger (clear anger, hostility, sharp irritation, rage \u2014 NOT questioning" in sink
+
+
+def test_logit_prompts_selection_and_unknown_variant() -> None:
+    assert ebr.logit_prompts(True) == (ebr.LLM_SYSTEM_PROMPT, ebr.LOGIT_TASK_PROMPT)
+    assert ebr.logit_prompts(False) == (ebr.LLM_AUDIO_SYSTEM_PROMPT, ebr.LOGIT_AUDIO_TASK_PROMPT)
+    assert ebr.logit_prompts(True, "sink") == (ebr.LLM_SYSTEM_PROMPT, ebr.LOGIT_SINK_AV_TASK_PROMPT)
+    assert ebr.logit_prompts(False, "sink") == (ebr.LLM_AUDIO_SYSTEM_PROMPT, ebr.LOGIT_SINK_AUDIO_TASK_PROMPT)
+    spec = ebr.ArmSpec("bad", "Qwen/Qwen2.5-Omni-7B", "QwenOmniAdapter", options={"logit_mode": True,
+                                                                                  "logit_prompt": "nope"})
+    with pytest.raises(ValueError, match="logit_prompt"):
+        ebr.QwenOmniAdapter(spec, "cpu")._prompt({})
+
+
+@pytest.mark.parametrize(("arm", "task", "system"), [
+    ("qwen25_omni_7b_av_logit", "LOGIT_TASK_PROMPT", "LLM_SYSTEM_PROMPT"),
+    ("qwen25_omni_7b_audio_logit", "LOGIT_AUDIO_TASK_PROMPT", "LLM_AUDIO_SYSTEM_PROMPT"),
+    ("qwen25_omni_7b_audio_logit_sink", "LOGIT_SINK_AUDIO_TASK_PROMPT", "LLM_AUDIO_SYSTEM_PROMPT"),
+    ("qwen25_omni_7b_av_logit_sink", "LOGIT_SINK_AV_TASK_PROMPT", "LLM_SYSTEM_PROMPT"),
+    ("qwen25_omni_7b_audio_logit_sink_ctx", "LOGIT_SINK_AUDIO_TASK_PROMPT", "LLM_AUDIO_SYSTEM_PROMPT"),
+    ("qwen25_omni_7b_av_fastgen", None, "LLM_SYSTEM_PROMPT"),
+    ("qwen25_omni_7b_audio", None, "LLM_SYSTEM_PROMPT"),  # old generation arms keep the old system prompt
+])
+def test_qwen_prompt_and_conversation(tmp_path: Path, arm: str, task: str | None, system: str) -> None:
+    """What reaches the processor: system prompt, task prompt, and images only for the A/V arms."""
+    sf.write(tmp_path / "t.wav", np.zeros(RATE), RATE, subtype="PCM_16")
+    sf.write(tmp_path / "c.wav", np.zeros(2 * RATE), RATE, subtype="PCM_16")
+    frames = {}
+    for key in ebr.FRAME_KEYS:
+        Image.new("RGB", (640, 360)).save(tmp_path / f"{key}.png")
+        frames[key] = str(tmp_path / f"{key}.png")
+    seen: dict[str, Any] = {}
+
+    class Processor:
+        def apply_chat_template(self, conversation: list[dict[str, Any]], **_: Any) -> str:
+            seen["conversation"] = conversation
+            return "text"
+
+        def __call__(self, *, text: str, audio: list[Any], images: Any, **_: Any) -> dict[str, Any]:
+            seen.update(audio=audio, images=images)
+            return {"input_ids": [[1]]}
+
+    adapter = ebr.make_adapter(arm, "cpu")
+    adapter.processor = Processor()
+    adapter._encode({"cue": 1, "target": str(tmp_path / "t.wav"), "context": str(tmp_path / "c.wav"),
+                     "frames": frames})
+    system_part, user = seen["conversation"]
+    assert system_part["content"][0]["text"] == getattr(ebr, system)
+    content = user["content"]
+    images = [item for item in content if item["type"] == "image"]
+    expected_audio = 2 * RATE if adapter.spec.audio_mode == "context" else RATE
+    assert content[0] == {"type": "audio", "audio": str(tmp_path / ("c.wav" if expected_audio > RATE else "t.wav"))}
+    assert len(seen["audio"][0]) == expected_audio
+    prompt = content[-1]["text"]
+    if adapter.spec.use_images:
+        assert len(images) == 3 and len(seen["images"]) == 3
+        assert "images are" in prompt
+    else:
+        assert images == [] and seen["images"] is None
+        said = prompt + system_part["content"][0]["text"]
+        assert task is None or not re.search(r"image|face|facial", said, re.IGNORECASE)
+    if task:
+        assert prompt.endswith(getattr(ebr, task))
+
+
+def test_audio_logit_arm_scores_digits(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter, configs, _ = _fake_qwen("qwen25_omni_7b_audio_logit_sink", monkeypatch, logits10=_digit_logits(d6=6.0))
+    out = adapter.predict({"cue": 1})
+    assert (out["core"], configs) == ("surprise", [])
+    assert ebr.finalize_prediction({"cue": 1}, out)["final"]["tts_mood"] == "neutral"  # the sink is voiced neutral
+
+
+def test_arm_prompt_sha256_of_wave6_arms() -> None:
+    hashes = {arm: ebr.arm_prompt_sha256(ebr.ARM_REGISTRY[arm]) for arm in WAVE6_LOGIT_ARMS}
+    old = ebr.arm_prompt_sha256(ebr.ARM_REGISTRY["qwen25_omni_7b_av_logit"])
+    # the A/V default arm hashes exactly as in Wave 4, so its saved runs stay valid
+    wave4 = f"{ebr.LLM_SYSTEM_PROMPT}\0{ebr.LOGIT_TASK_PROMPT}\0"  # system, task, no step-2 prompt
+    assert old == hashlib.sha256(wave4.encode()).hexdigest()
+    assert old not in hashes.values()
+    assert len({hashes["qwen25_omni_7b_audio_logit"], hashes["qwen25_omni_7b_audio_logit_sink"],
+                hashes["qwen25_omni_7b_av_logit_sink"]}) == 3
+    # same prompts, other audio: the hash is the same, ``spec_options`` / the arm id tell the runs apart
+    assert hashes["qwen25_omni_7b_audio_logit_sink"] == hashes["qwen25_omni_7b_audio_logit_sink_ctx"]
+    assert ebr.arm_prompt_sha256(ebr.ARM_REGISTRY["meralion_ser_v1"]) is None
+
+
+def _meralion_logits(**by_label: float) -> list[float]:
+    return [by_label.get(label.lower(), 0.0) for label in ebr.MERALION_LABELS]
+
+
+def test_meralion_mapping() -> None:
+    out = ebr.map_meralion_output(_meralion_logits(angry=3.0, happy=1.0), [0.2, 0.9, 0.7], {"z_rms": 2.6})
+    assert (out["core"], out["intensity"]) == ("anger", 3)
+    assert set(out["scores"]) == set(CORE_EMOTIONS)
+    assert out["scores"]["amusement"] == out["scores"]["weary"] == 0.0
+    assert sum(out["scores"].values()) == pytest.approx(1.0)
+    assert list(out["native_scores"]) == ["neutral", "happy", "sad", "angry", "fearful", "disgusted", "surprised"]
+    assert out["scores"]["joy"] == out["native_scores"]["happy"]
+    assert out["confidence"] == pytest.approx(np.exp(3) / (np.exp(3) + np.exp(1) + 5))
+    assert (out["valence"], out["arousal"], out["dominance"]) == (0.2, 0.9, 0.7)
+    final = ebr.finalize_prediction({"cue": 3}, out)
+    assert (final["core"], final["alt"], final["final"]["tts_mood"]) == ("anger", None, "angry")
+    assert (final["raw"]["valence"], final["raw"]["native_scores"]["angry"]) == (0.2, out["native_scores"]["angry"])
+
+
+def test_meralion_neutral_ties_and_bad_output() -> None:
+    neutral = ebr.map_meralion_output(_meralion_logits(neutral=2.0), [0.5, 0.5, 0.5])
+    assert (neutral["core"], neutral["intensity"]) == ("neutral", None)
+    tie = ebr.map_meralion_output(_meralion_logits(surprised=4.0, sad=4.0), [0.5, 0.5, 0.5])
+    assert tie["core"] == "sad"  # CORE_EMOTIONS order: sad before surprise
+    assert ebr.map_meralion_output(_meralion_logits(surprised=4.0), [0.5, 0.5, 0.5])["core"] == "surprise"
+    assert ebr.map_meralion_output(_meralion_logits(fearful=4.0), [0.5, 0.5, 0.5],
+                                   {"z_rms": None})["intensity"] in (1, 2, 3)
+    with pytest.raises(ValueError, match="7 finite logits"):
+        ebr.map_meralion_output([0.0] * 6, [0.5, 0.5, 0.5])
+    with pytest.raises(ValueError, match="7 finite logits"):
+        ebr.map_meralion_output([float("nan")] * 7, [0.5, 0.5, 0.5])
+    with pytest.raises(ValueError, match="3 dims"):
+        ebr.map_meralion_output([0.0] * 7, [0.5, 0.5])
+
+
+def test_meralion_adapter_predict(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    sf.write(tmp_path / "t.wav", np.zeros(RATE), RATE, subtype="PCM_16")
+    calls: list[dict[str, Any]] = []
+
+    def processor(audio: np.ndarray, **kwargs: Any) -> dict[str, Any]:
+        calls.append({"n": len(audio), **kwargs})
+        return {"input_features": torch.zeros(1, 80, 3000), "attention_mask": torch.ones(1, 3000, dtype=torch.long),
+                "extra": torch.zeros(1)}
+
+    class Model:
+        def __call__(self, **inputs: Any) -> dict[str, Any]:
+            calls.append({"inputs": sorted(inputs)})
+            return {"logits": torch.tensor([[0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0]], dtype=torch.bfloat16),
+                    "dims": torch.tensor([[0.1, 0.3, 0.2]])}
+
+    adapter = ebr.make_adapter("meralion_ser_v1", "cpu")
+    adapter.processor, adapter.model = processor, Model()
+    out = adapter.predict({"cue": 1, "target": str(tmp_path / "t.wav"), "baseline": {"z_rms": 0.5}})
+    assert calls[0] == {"n": RATE, "sampling_rate": RATE, "return_tensors": "pt", "return_attention_mask": True}
+    assert calls[1] == {"inputs": ["attention_mask", "input_features"]}
+    assert (out["core"], out["intensity"]) == ("sad", 1)
+    assert out["valence"] == pytest.approx(0.1) and out["dominance"] == pytest.approx(0.2)
+    adapter.close()
+    assert adapter.model is None and adapter.processor is None
+
+
+def test_meralion_load_pins_logspace_to_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    original = torch.logspace
+    seen: dict[str, Any] = {}
+
+    class Built:
+        def to(self, device: str) -> Built:
+            seen["device"] = device
+            return self
+
+        def eval(self) -> Built:
+            return self
+
+    def from_pretrained(model_id: str, **kwargs: Any) -> Built:
+        seen.update(model_id=model_id, **kwargs)
+        with torch.device("meta"):
+            seen["logspace_device"] = str(torch.logspace(0, 1, 2).device)
+        return Built()
+
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", lambda model_id: f"processor {model_id}")
+    monkeypatch.setattr(transformers.AutoModelForAudioClassification, "from_pretrained", from_pretrained)
+    adapter = ebr.make_adapter("meralion_ser_v1", "cpu")
+    adapter.load()
+    assert adapter.processor == "processor MERaLiON/MERaLiON-SER-v1"
+    assert (seen["trust_remote_code"], seen["logspace_device"], seen["device"]) == (True, "cpu", "cpu")
+    assert torch.logspace is original

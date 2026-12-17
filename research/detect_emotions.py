@@ -1,8 +1,10 @@
 r"""Standalone two-stage audio + video emotion detector for prepared episode folders (Wave 5, track 5A).
 
-Stage 1 scans every selected cue with ``emotion2vec_plus_base`` and an AudioSet tagger (AST). Cues that look
-emotional, uncertain or acoustically unusual are shortlisted; only those get three keyframes and a pass through
-``Qwen2.5-Omni-7B`` (audio + images, never the transcript). ``fuse_predictions`` merges both stages into one
+Stage 1 scans every selected cue with ``emotion2vec_plus_base`` and an AudioSet tagger (AST, ``--no-ast`` skips
+it). Cues that look emotional, uncertain or acoustically unusual are shortlisted; only those go through
+``Qwen2.5-Omni-7B`` (audio, plus three keyframes in the audio + video modes; never the transcript). Subtitles that
+only describe a sound (``[MEOWS]``, ``(applause)``, ``stt.show_events.is_non_speech``) and cues shorter than
+``--min-duration-s`` never reach stage 2 and stay neutral. ``fuse_predictions`` merges both stages into one
 canonical prediction per cue. The two stages are never in video memory together.
 
 Episode folders are read only: ``subs.en.json``, ``audio.wav``, ``source.json`` and the optional
@@ -15,7 +17,7 @@ are positions in ``audio.wav`` (media time minus ``source.start``), as in the Ph
 Run it in ``emo_det_env`` (funasr, transformers, bitsandbytes; also needs ``praat-parselmouth``)::
 
     ~/subs_voiceover_shared/emo_det_env/bin/python -m research.detect_emotions \
-        --episode <dir> --sample-cues 60 --stage2-mode both --out output/exp_emo_det/wave5/emotions.json
+        --episode <dir> --sample-cues 60 --stage2-mode audio_logit_sink --out output/exp_emo_det/wave5/emotions.json
     ~/subs_voiceover_shared/emo_det_env/bin/python -m research.detect_emotions \
         --cold-verify output/exp_emo_det/wave5/emotions.json
 """
@@ -56,6 +58,7 @@ from research.emotion_taxonomy import (
     DELIVERY_TAGS, GUARD_REASONS, apply_guards, compute_speaker_baselines, detect_base_guards,
     extract_cue_acoustics,
 )
+from stt.show_events import is_non_speech
 from utils.atomic_io import write_text_atomic
 
 # Do not import research.emotion_bench_build here: it sets CUDA_VISIBLE_DEVICES="" at import time.
@@ -70,10 +73,14 @@ log = logging.getLogger(__name__)
 
 SCHEMA = "emotion_detect/1"
 EPISODE_FILES = ("subs.en.json", "audio.wav", "source.json")  # any of these marks a prepared episode folder
-STAGE2_MODES = ("fastgen", "logit", "both")
+STAGE2_MODES = ("fastgen", "logit", "both", "audio_logit", "audio_logit_sink", "av_logit_sink")
 SHOW_TYPES = ("live_action", "anime", "animation")
 STAGE1_ARM = "emotion2vec_base"
-STAGE2_ARMS = {"fastgen": "qwen25_omni_7b_av_fastgen", "logit": "qwen25_omni_7b_av_logit"}
+STAGE2_ARMS = {"fastgen": "qwen25_omni_7b_av_fastgen", "logit": "qwen25_omni_7b_av_logit",
+               "audio_logit": "qwen25_omni_7b_audio_logit", "audio_logit_sink": "qwen25_omni_7b_audio_logit_sink",
+               "av_logit_sink": "qwen25_omni_7b_av_logit_sink"}
+# stage 2 modes that never look at the video: no keyframes are extracted for them
+AUDIO_ONLY_MODES = ("audio_logit", "audio_logit_sink")
 PARALINGUISTIC_EVENTS = ("laugh", "cry", "whisper", "shout", "sigh", "gasp")
 AST_DELIVERY_TAGS = ("whisper", "shout", "voice_break", "laugh", "breath")
 FRAME_SHARES = dict(zip(FRAME_KEYS, (0.25, 0.50, 0.75)))
@@ -203,11 +210,12 @@ def load_episode(directory: str | Path, *, show: str | None = None, show_type: s
             continue
         start_s, end_s = window
         acoustics = extract_cue_acoustics(samples, start_s, end_s)
+        text = _text(cue)
         rows.append({
             **cue, "id": str(number), "cue": number, "episode_dir": str(directory), "episode": str(media),
             "show": show, "show_type": show_type, "source": source, "duration_s": episode["duration_s"],
-            "start_s": start_s, "end_s": end_s, "text": _text(cue), "ru_text": russian.get(number, ""),
-            "acoustics": acoustics,
+            "start_s": start_s, "end_s": end_s, "text": text, "ru_text": russian.get(number, ""),
+            "acoustics": acoustics, "non_speech": bool(cue.get("non_speech")) or is_non_speech(text),
             "base_guards": detect_base_guards(cue, acoustics["snr_db"], acoustics["speech_s"]),
         })
     baselines = compute_speaker_baselines(rows)
@@ -337,10 +345,19 @@ def ast_delivery_tags(events: Mapping[str, float], baseline: Mapping[str, Any] |
 
 def build_stage1_prediction(clip: Mapping[str, Any], output: Mapping[str, Any], events: Mapping[str, float], *,
                             min_confidence: float = 0.0, apply_base_guards: bool = False,
-                            latency_ms: float = 0.0) -> dict[str, Any]:
-    """emotion2vec's emotion with AST's events and delivery tags, as a canonical prediction."""
-    tags = {*(output.get("delivery") or []), *ast_delivery_tags(events, clip.get("baseline"))}
+                            latency_ms: float = 0.0, ast_delivery: bool = False,
+                            non_speech: bool = False) -> dict[str, Any]:
+    """emotion2vec's emotion with AST's events as a canonical prediction.
+
+    ``ast_delivery`` also adds the delivery tags AST hears (off by default since Wave 6: AST only feeds the music
+    guard and the shortlist). ``non_speech`` (the subtitle only describes a sound) sets the music guard.
+    """
+    tags = {*(output.get("delivery") or [])}
+    if ast_delivery:
+        tags |= set(ast_delivery_tags(events, clip.get("baseline")))
     merged = {**output, "events": dict(events), "delivery": [t for t in DELIVERY_TAGS if t in tags]}
+    if non_speech:
+        merged["nonspeech"] = True
     return finalize_prediction(clip, merged, min_confidence=min_confidence, apply_base_guards=apply_base_guards,
                                latency_ms=latency_ms)
 
@@ -370,16 +387,27 @@ def _is_music(prediction: Mapping[str, Any]) -> bool:
     return "music" in (prediction.get("guard") or []) or bool(prediction["raw"].get("nonspeech"))
 
 
+def is_short_cue(start_s: float, end_s: float, min_duration_s: float) -> bool:
+    """Shorter than ``min_duration_s`` (0 disables the check; 1 us tolerance avoids float boundary drift)."""
+    return min_duration_s > 0 and (end_s - start_s) + 1e-6 < min_duration_s
+
+
 def should_shortlist(stage1: Mapping[str, Any], baseline: Mapping[str, Any] | None = None, *,
                      apply_base_guards: bool = False, s1_emo_min: float = 0.40, s1_uncertain_min: float = 0.35,
-                     ast_event_min: float = 0.25, z_threshold: float = 1.8) -> ShortlistDecision:
+                     ast_event_min: float = 0.25, z_threshold: float = 1.8, non_speech: bool = False,
+                     duration_s: float | None = None, min_duration_s: float = 0.0) -> ShortlistDecision:
     """Does this cue deserve the slow audio + video model?
 
-    Music / non-speech always stops here. With ``apply_base_guards`` any other guarded cue does too, except for
+    A subtitle that only describes a sound (``non_speech``), music / non-speech and a cue shorter than
+    ``min_duration_s`` always stop here. With ``apply_base_guards`` any other guarded cue does too, except for
     ``low_confidence``: an unsure first stage is a reason to ask the second one.
     """
+    if non_speech:
+        return ShortlistDecision(False, [], "non_speech_subtitle")
     if _is_music(stage1):
         return ShortlistDecision(False, [], "stage1_music_guard")
+    if duration_s is not None and is_short_cue(0.0, duration_s, min_duration_s):
+        return ShortlistDecision(False, [], "short_cue")
     if apply_base_guards and set(stage1.get("guard") or []) - {"low_confidence"}:
         return ShortlistDecision(False, [], "stage1_guard")
     raw = stage1["raw"]
@@ -492,9 +520,19 @@ def stage2_modes(mode: str) -> tuple[str, ...]:
     return ("fastgen", "logit") if mode == "both" else (mode,)
 
 
+def needs_frames(mode: str) -> bool:
+    """Does any arm of this stage 2 mode look at keyframes?"""
+    return any(m not in AUDIO_ONLY_MODES for m in stage2_modes(mode))
+
+
 def stage2_spec(mode: str, *, max_image_side: int, with_images: bool = True) -> ArmSpec:
-    """The benchmark arm of ``mode`` at this image size; without frames its prompt does not mention images."""
+    """The benchmark arm of ``mode`` at this image size; without frames its prompt does not mention images.
+
+    Audio-only arms never get images, whatever ``with_images`` says.
+    """
     spec = ARM_REGISTRY[STAGE2_ARMS[mode]]
+    if not spec.use_images:
+        return spec
     return dataclasses.replace(spec, use_images=with_images,
                                options={**spec.options, "max_image_side": max_image_side})
 
@@ -514,8 +552,8 @@ def fuse_predictions(stage1: Mapping[str, Any], stage2: Mapping[str, Any] | None
                      anime_s1_conf_min: float = 0.65) -> tuple[dict[str, Any], str]:
     """``(canonical prediction, fusion_reason)`` of one cue.
 
-    Stage 2 decides the emotion; AST's delivery tags are added to it. A music / non-speech verdict of either
-    stage silences the cue. Stage 1 stays in charge when stage 2 gave no readable answer, or (anime only) when
+    Stage 2 decides the emotion; delivery tags of stage 1 (AST's, with ``--ast-delivery``) are added to it.
+    A music / non-speech verdict of either stage silences the cue. Stage 1 stays in charge when stage 2 gave no readable answer, or (anime only) when
     stage 2 hears nothing but emotion2vec is confident of an emotion.
     """
     base, reason = stage2, "stage2"
@@ -639,10 +677,10 @@ class _Stopwatch:
 
 
 def _scan_cue(row: Mapping[str, Any], audio: sf.SoundFile, target: Path, emotion: EmotionAdapter,
-              events: EmotionAdapter) -> tuple[dict[str, Any], ModelOutput, ModelOutput]:
+              events: EmotionAdapter | None) -> tuple[dict[str, Any], ModelOutput, ModelOutput]:
     write_target_wav(audio, row["start_s"], row["end_s"], target)
     clip = model_clip(row, str(target))
-    return clip, emotion.predict(clip), events.predict(clip)
+    return clip, emotion.predict(clip), events.predict(clip) if events is not None else {"events": {}}
 
 
 def _run_stage1(rows: Sequence[dict[str, Any]], tmp: Path, config: Mapping[str, Any], watch: _Stopwatch
@@ -651,11 +689,17 @@ def _run_stage1(rows: Sequence[dict[str, Any]], tmp: Path, config: Mapping[str, 
     device = watch.device
     enable_determinism(config["seed"])
     _reset_peak(device)
-    emotion, events = make_adapter(STAGE1_ARM, device), AstEventScanner(device)
+    emotion = make_adapter(STAGE1_ARM, device)
+    events = AstEventScanner(device) if config["use_ast"] else None
+    loaded = [a for a in (emotion, events) if a is not None]
     targets: list[str] = []
     try:
-        watch.run("stage1_load", lambda: (emotion.load(), events.load()))
-        revisions = {a.spec.model_id: loaded_revision(a) for a in (emotion, events)}
+        def load_all() -> None:
+            for adapter in loaded:
+                adapter.load()
+
+        watch.run("stage1_load", load_all)
+        revisions = {a.spec.model_id: loaded_revision(a) for a in loaded}
         for directory, group in groupby(enumerate(rows), key=lambda item: item[1]["episode_dir"]):
             with sf.SoundFile(Path(directory) / "audio.wav") as audio:
                 for number, row in group:
@@ -663,18 +707,24 @@ def _run_stage1(rows: Sequence[dict[str, Any]], tmp: Path, config: Mapping[str, 
                     (clip, output, tagged), spent = watch.run("stage1_infer", _scan_cue, row, audio, target,
                                                               emotion, events)
                     targets.append(str(target))
+                    if is_short_cue(row["start_s"], row["end_s"], config["min_duration_s"]):
+                        clip = {**clip, "base_guards": [*clip["base_guards"], "too_short"]}
+                    non_speech = bool(config.get("non_speech_filter", True) and row.get("non_speech"))
                     row["stage1"] = build_stage1_prediction(
                         clip, output, tagged["events"], min_confidence=config["min_confidence"],
-                        apply_base_guards=config["apply_base_guards"], latency_ms=spent * 1000)
+                        apply_base_guards=config["apply_base_guards"], latency_ms=spent * 1000,
+                        ast_delivery=config["ast_delivery"], non_speech=non_speech)
                     row["decision"] = should_shortlist(
                         row["stage1"], row["baseline"], apply_base_guards=config["apply_base_guards"],
+                        non_speech=non_speech, duration_s=row["end_s"] - row["start_s"],
+                        min_duration_s=config["min_duration_s"],
                         **{k: config[k] for k in ("s1_emo_min", "s1_uncertain_min", "ast_event_min", "z_threshold")})
                     _progress("stage 1", number + 1, len(rows))
         memory = {"stage1_peak_vram_mb": round(_peak_mb(device), 1),
                   "stage1_peak_reserved_mb": round(_peak_reserved_mb(device), 1)}
     finally:
-        emotion.close()  # both also collect garbage and empty the CUDA cache
-        events.close()
+        for adapter in loaded:  # each also collects garbage and empties the CUDA cache
+            adapter.close()
     return targets, memory, {k: v for k, v in revisions.items() if v}
 
 
@@ -736,6 +786,8 @@ def _cue_record(row: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, 
             anime_s1_conf_min=config["anime_s1_conf_min"])
         reasons[f"hybrid_{mode}"] = decision.fusion_reason or reason
     primary = f"hybrid_{modes[0]}"
+    # the Wave 4 keys are always there; a newer mode adds its own ``stage2_<mode>`` key
+    stage2 = {f"stage2_{mode}": row["stage2"].get(mode) for mode in ("fastgen", "logit", *modes)}
     copied = ("episode_dir", "episode", "show", "show_type", "source", "duration_s", "cue")
     return {
         **{key: row[key] for key in copied}, "speaker": row.get("speaker"),
@@ -743,7 +795,7 @@ def _cue_record(row: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, 
                                      "base_guards")},
         "shortlisted": decision.shortlisted, "shortlist_reasons": decision.reasons, "stage1": row["stage1"],
         "n_frames": row["n_frames"],  # keyframes given to stage 2; null when it did not run
-        "stage2_fastgen": row["stage2"].get("fastgen"), "stage2_logit": row["stage2"].get("logit"),
+        **stage2,
         "variants": variants, "primary_variant": primary, "prediction": variants[primary],
         "fusion_reason": reasons[primary], "fusion_reasons": reasons,
     }
@@ -793,8 +845,11 @@ def detect(requests: Sequence[Mapping[str, Any]], config: Mapping[str, Any], *, 
             memory.update(peaks)
             revisions.update(found)
             if any(row["decision"].shortlisted for row in rows):
-                frames, _ = watch.run("frame_extract", _extract_frames, rows, Path(folder),
-                                      config["max_image_side"], watch)
+                if needs_frames(config["stage2_mode"]):
+                    frames, _ = watch.run("frame_extract", _extract_frames, rows, Path(folder),
+                                          config["max_image_side"], watch)
+                else:  # audio-only stage 2: the video is never opened
+                    frames = {number: {} for number, row in enumerate(rows) if row["decision"].shortlisted}
                 peaks, found = _run_stage2(rows, targets, frames, config, watch)
                 memory.update(peaks)
                 revisions.update(found)
@@ -803,7 +858,8 @@ def detect(requests: Sequence[Mapping[str, Any]], config: Mapping[str, Any], *, 
     for episode in episodes:
         mine = [i for i, row in enumerate(rows) if row["episode_dir"] == episode["episode_dir"]]
         episode["shortlisted_cues"] = sum(rows[i]["decision"].shortlisted for i in mine)
-        episode["cues_with_missing_frames"] = sum(len(frames[i]) < len(FRAME_KEYS) for i in mine if i in frames)
+        episode["cues_with_missing_frames"] = (sum(len(frames[i]) < len(FRAME_KEYS) for i in mine if i in frames)
+                                               if needs_frames(config["stage2_mode"]) else 0)
 
     modes, n_cues = stage2_modes(config["stage2_mode"]), len(rows)
     timing = build_timing(watch, modes, episode_load_s=episode_load_s, n_cues=n_cues, n_shortlisted=len(frames),
@@ -811,7 +867,8 @@ def detect(requests: Sequence[Mapping[str, Any]], config: Mapping[str, Any], *, 
     document = {
         "schema": SCHEMA, "stage2_mode": config["stage2_mode"], "episodes": episodes,
         "config": {**config, "device": device, "models": {
-            "emotion2vec": ARM_REGISTRY[STAGE1_ARM].model_id, "ast": CachedAcousticAdapter.ast_model_id,
+            "emotion2vec": ARM_REGISTRY[STAGE1_ARM].model_id,
+            "ast": CachedAcousticAdapter.ast_model_id if config["use_ast"] else None,
             "stage2": ARM_REGISTRY[STAGE2_ARMS["fastgen"]].model_id},
             "prompt_sha256": {mode: arm_prompt_sha256(ARM_REGISTRY[STAGE2_ARMS[mode]]) for mode in modes}},
         "timing": timing, "memory": memory, "versions": _package_versions(revisions),
@@ -853,8 +910,8 @@ def compare_documents(saved: Mapping[str, Any], fresh: Mapping[str, Any], tolera
                 for cue in doc["cues"] for name, prediction in cue["variants"].items()}
 
     def stage2(doc: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
-        return {f"{cue['episode_dir']}:{cue['cue']}#{key}": cue[key] for cue in doc["cues"]
-                for key in ("stage2_fastgen", "stage2_logit") if cue.get(key) is not None}
+        return {f"{cue['episode_dir']}:{cue['cue']}#{key}": value for cue in doc["cues"]
+                for key, value in cue.items() if key.startswith("stage2_") and value is not None}
 
     def per_cue(doc: Mapping[str, Any], key: str) -> list[Any]:
         return [cue.get(key) for cue in doc["cues"]]
@@ -902,11 +959,16 @@ def _verify_command(saved: Mapping[str, Any], requests: Path, out: Path) -> list
     config = saved["config"]
     command = [sys.executable, "-m", "research.detect_emotions", "--episodes-json", str(requests), "--out", str(out),
                "--stage2-mode", saved["stage2_mode"], "--device", str(saved["memory"]["device"])]
+    # documents from before Wave 6 have no Wave 6 keys: these values reproduce how they were made
+    config = {"min_duration_s": 0.0, "use_ast": True, "ast_delivery": True, "non_speech_filter": False, **config}
     for key in ("seed", "min_confidence", "s1_emo_min", "s1_uncertain_min", "ast_event_min", "z_threshold",
-                "max_image_side", "anime_s1_conf_min"):
+                "max_image_side", "anime_s1_conf_min", "min_duration_s"):
         command += [f"--{key.replace('_', '-')}", str(config[key])]
     command.append("--apply-base-guards" if config["apply_base_guards"] else "--no-apply-base-guards")
     command.append("--anime-audio-fallback" if config["anime_audio_fallback"] else "--no-anime-audio-fallback")
+    command.append("--use-ast" if config["use_ast"] else "--no-ast")
+    command.append("--ast-delivery" if config["ast_delivery"] else "--no-ast-delivery")
+    command.append("--non-speech-filter" if config["non_speech_filter"] else "--no-non-speech-filter")
     return command
 
 
@@ -1003,7 +1065,8 @@ def _share(value: str) -> float:
 
 CONFIG_KEYS = ("stage2_mode", "seed", "min_confidence", "apply_base_guards", "s1_emo_min", "s1_uncertain_min",
                "ast_event_min", "z_threshold", "max_image_side", "anime_audio_fallback", "anime_s1_conf_min",
-               "start_cue", "max_cues", "sample_cues", "exclude_clips")
+               "start_cue", "max_cues", "sample_cues", "exclude_clips", "min_duration_s", "use_ast", "ast_delivery",
+               "non_speech_filter")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1020,10 +1083,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sample-cues", type=_positive, metavar="N",
                         help="N cues per episode, spread over its whole length")
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--stage2-mode", choices=STAGE2_MODES, default="fastgen")
+    parser.add_argument("--stage2-mode", choices=STAGE2_MODES, default="logit",
+                        help="audio_logit / audio_logit_sink never open the video")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--allow-cpu-fallback", action="store_true")
-    parser.add_argument("--min-confidence", type=_share, default=0.0)
+    parser.add_argument("--min-confidence", type=_share, default=0.50)
+    parser.add_argument("--min-duration-s", type=float, default=1.5, metavar="S",
+                        help="shorter cues never reach stage 2 and stay neutral when base guards are on (0 disables)")
+    parser.add_argument("--non-speech-filter", action=argparse.BooleanOptionalAction, default=True,
+                        help="silence pure sound-description subtitles like [MEOWS] (off only for Wave 5 replay)")
+    parser.add_argument("--use-ast", "--ast", dest="use_ast", action=argparse.BooleanOptionalAction, default=True,
+                        help="AudioSet tagger for the music guard and the shortlist; --no-ast never loads it")
+    parser.add_argument("--ast-delivery", action=argparse.BooleanOptionalAction, default=False,
+                        help="also add the delivery tags AST hears (whisper / shout / laugh / voice_break / breath)")
     parser.add_argument("--apply-base-guards", action=argparse.BooleanOptionalAction, default=True,
                         help="silence overlap / noise / too short / caption cues and never shortlist them "
                              "(music / non-speech is always silenced)")
@@ -1032,7 +1104,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ast-event-min", type=_share, default=0.25)
     parser.add_argument("--z-threshold", type=float, default=1.8)
     parser.add_argument("--max-image-side", type=_positive, default=336)
-    parser.add_argument("--anime-audio-fallback", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--anime-audio-fallback", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--anime-s1-conf-min", type=_share, default=0.65)
     parser.add_argument("--cold-verify", metavar="FILE",
                         help="repeat this saved run in a fresh process and compare; writes <out>.cold_verify.json")

@@ -668,8 +668,14 @@ def fakes(monkeypatch: pytest.MonkeyPatch) -> Fakes:
     return state
 
 
-def _run(directory: Path, out: Path, *extra: str) -> dict[str, Any]:
-    assert de.main(["--episode", str(directory), "--out", str(out), "--device", "cpu", *extra]) == 0
+# the Wave 5 settings these pipeline tests were written for (1-second cues); later arguments override them
+WAVE5 = ("--stage2-mode", "fastgen", "--min-duration-s", "0", "--min-confidence", "0", "--ast-delivery",
+         "--anime-audio-fallback")
+
+
+def _run(directory: Path, out: Path, *extra: str, defaults: Sequence[str] = WAVE5) -> dict[str, Any]:
+    argv = ["--episode", str(directory), "--out", str(out), "--device", "cpu", *defaults, *extra]
+    assert de.main(argv) == 0
     return json.loads(out.read_text(encoding="utf-8"))
 
 
@@ -744,7 +750,7 @@ def test_pipeline(tmp_path: Path, fakes: Fakes, mode: str) -> None:
 
 def test_timing_per_mode(tmp_path: Path, fakes: Fakes) -> None:
     ticks = iter(range(10_000))
-    config = {key: getattr(de.build_parser().parse_args([]), key) for key in de.CONFIG_KEYS}
+    config = {key: getattr(de.build_parser().parse_args(list(WAVE5)), key) for key in de.CONFIG_KEYS}
     doc = de.detect([{"episode_dir": str(_make_episode(tmp_path))}], {**config, "stage2_mode": "both"},
                     device="cpu", clock=lambda: float(next(ticks)))  # every measured call lasts one second
     timing = doc["timing"]
@@ -1022,3 +1028,174 @@ def test_cold_verify_without_any_stage2_answer_can_pass(tmp_path: Path, fakes: F
     saved = _run(_make_episode(tmp_path), tmp_path / "o.json", "--max-cues", "3")
     report = de.compare_documents(saved, saved)
     assert report["passed"] and report["n_stage2"] == 0
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Wave 6: defaults, sound-description subtitles, short cues, no AST, audio-only stage 2
+
+
+def _long_cues(directory: Path, end_ms: int = 1600, texts: Mapping[int, str] | None = None,
+               flags: Mapping[int, bool] | None = None) -> Path:
+    """Cues of ``end_ms`` (over the 1.5 s default) and some texts / ``non_speech`` flags replaced."""
+    cues = json.loads((directory / "subs.en.json").read_text(encoding="utf-8"))
+    for cue in cues:
+        cue["end"] = cue["start"] + end_ms
+        cue["duration"] = end_ms
+        if texts and cue["index"] in texts:
+            cue["text"] = [texts[cue["index"]]]
+        if flags and cue["index"] in flags:
+            cue["non_speech"] = flags[cue["index"]]
+    (directory / "subs.en.json").write_text(json.dumps(cues), encoding="utf-8")
+    return directory
+
+
+def test_wave6_defaults() -> None:
+    args = de.build_parser().parse_args([])
+    assert (args.min_confidence, args.min_duration_s, args.anime_audio_fallback, args.use_ast, args.ast_delivery,
+            args.stage2_mode) == (0.50, 1.5, False, True, False, "logit")
+    assert de.build_parser().parse_args(["--no-ast"]).use_ast is False
+    assert de.build_parser().parse_args(["--use-ast"]).use_ast is True
+    assert de.build_parser().parse_args(["--anime-audio-fallback"]).anime_audio_fallback is True
+    assert de.build_parser().parse_args(["--min-duration-s", "0"]).min_duration_s == 0.0
+    for mode in ("audio_logit", "audio_logit_sink", "av_logit_sink"):
+        assert de.build_parser().parse_args(["--stage2-mode", mode]).stage2_mode == mode
+        assert de.stage2_modes(mode) == (mode,)
+    assert {"min_duration_s", "use_ast", "ast_delivery"} <= set(de.CONFIG_KEYS)
+
+
+def test_stage2_arms_and_frames_per_mode() -> None:
+    assert [de.needs_frames(m) for m in de.STAGE2_MODES] == [True, True, True, False, False, True]
+    for mode, arm in (("audio_logit", "qwen25_omni_7b_audio_logit"),
+                      ("audio_logit_sink", "qwen25_omni_7b_audio_logit_sink"),
+                      ("av_logit_sink", "qwen25_omni_7b_av_logit_sink")):
+        assert de.STAGE2_ARMS[mode] == arm
+    audio = de.stage2_spec("audio_logit_sink", max_image_side=224, with_images=True)
+    assert audio is ebr.ARM_REGISTRY["qwen25_omni_7b_audio_logit_sink"] and not audio.use_images
+    adapter = ebr.QwenOmniAdapter(audio, "cpu")
+    assert adapter._prompt({}).endswith(ebr.LOGIT_SINK_AUDIO_TASK_PROMPT)
+    av = de.stage2_spec("av_logit_sink", max_image_side=224)
+    assert av.use_images and av.options["max_image_side"] == 224
+    assert ebr.QwenOmniAdapter(av, "cpu")._prompt({}).endswith(ebr.LOGIT_SINK_AV_TASK_PROMPT)
+    # an A/V sink cue without frames is asked with the audio-only sink prompt, never about faces
+    blind = de.stage2_spec("av_logit_sink", max_image_side=224, with_images=False)
+    assert ebr.QwenOmniAdapter(blind, "cpu")._prompt({}) == ebr.LOGIT_SINK_AUDIO_TASK_PROMPT
+
+
+@pytest.mark.parametrize(("text", "flag", "expected"), [
+    ("[MEOWS]", None, True), ("[INHALES DEEPLY]", None, True), ("[BEEPING]", None, True), ("(applause)", None, True),
+    ("♪ la la ♪", None, True), ("(laughs) That was close", None, False), ("Hello there", None, False),
+    ("Hello there", True, True),
+])
+def test_load_episode_marks_sound_descriptions(tmp_path: Path, text: str, flag: bool | None,
+                                               expected: bool) -> None:
+    directory = _make_episode(tmp_path, n=3)
+    _long_cues(directory, texts={2: text}, flags={2: flag} if flag is not None else None)
+    _, rows = de.load_episode(directory)
+    assert [row["non_speech"] for row in rows] == [False, expected, False]
+
+
+def test_sound_description_and_short_cue_stop_at_stage1() -> None:
+    angry = _prediction("anger", 0.9, events={"laugh": 0.9})
+    assert de.should_shortlist(angry, {"z_rms": 4.0}, non_speech=True) == (False, [], "non_speech_subtitle")
+    assert de.should_shortlist(angry, {"z_rms": 4.0}, duration_s=1.49, min_duration_s=1.5) == (
+        False, [], "short_cue")
+    assert de.should_shortlist(angry, {"z_rms": 4.0}, duration_s=1.5, min_duration_s=1.5).shortlisted
+    assert de.should_shortlist(angry, {"z_rms": 4.0}, duration_s=0.2, min_duration_s=0.0).shortlisted
+    assert de.is_short_cue(0.0, 1.0, 1.5) and not de.is_short_cue(0.0, 1.0, 0.0)
+    assert not de.is_short_cue(62.6, 64.1, 1.5)  # IEEE 754: 64.1 - 62.6 < 1.5 by 1e-15
+
+
+def test_non_speech_stage1_prediction_is_guarded() -> None:
+    clip = {"cue": 7, "baseline": {}, "base_guards": []}
+    output = ebr.map_emotion2vec_scores(["生气/angry", "中立/neutral"], [0.9, 0.1])
+    plain = de.build_stage1_prediction(clip, output, {"speech": 0.9})
+    assert plain["core"] == "anger" and plain["guard"] == []
+    silenced = de.build_stage1_prediction(clip, output, {"speech": 0.9}, non_speech=True)
+    assert (silenced["core"], silenced["guard"], silenced["raw"]["core"]) == ("neutral", ["music"], "anger")
+    assert silenced["final"]["tts_mood"] == "neutral"
+
+
+def test_ast_delivery_tags_only_on_request() -> None:
+    clip = {"cue": 7, "baseline": {}, "base_guards": []}
+    output = ebr.map_emotion2vec_scores(["中立/neutral"], [1.0])
+    events = {"laugh": 0.9, "whisper": 0.9}
+    assert de.build_stage1_prediction(clip, output, events)["raw"]["delivery"] == []
+    assert de.build_stage1_prediction(clip, output, events, ast_delivery=True)["raw"]["delivery"] == [
+        "whisper", "laugh"]
+
+
+def test_default_run_never_shortlists_short_cues(tmp_path: Path, fakes: Fakes) -> None:
+    doc = _run(_make_episode(tmp_path), tmp_path / "o.json", defaults=())  # every cue lasts 1.0 s < 1.5 s
+    assert doc["config"]["min_duration_s"] == 1.5
+    assert not any(cue["shortlisted"] for cue in doc["cues"]) and "load qwen" not in fakes.log
+    assert {cue["fusion_reason"] for cue in doc["cues"]} == {"short_cue"}
+    for cue in doc["cues"]:
+        assert cue["prediction"]["final"]["tts_mood"] == "neutral" and "too_short" in cue["prediction"]["guard"]
+    # without base guards the cue still never reaches stage 2, but keeps the first stage's answer
+    loose = _run(_make_episode(tmp_path, "Other.S01E01"), tmp_path / "p.json", "--no-apply-base-guards",
+                 defaults=())
+    assert {cue["fusion_reason"] for cue in loose["cues"]} == {"short_cue"}
+    assert loose["cues"][3]["prediction"]["core"] == "anger"
+    assert "too_short" not in loose["cues"][3]["prediction"]["guard"]
+
+
+@pytest.mark.parametrize("mode", ["logit", "audio_logit", "audio_logit_sink", "av_logit_sink"])
+def test_default_run_with_long_cues(tmp_path: Path, fakes: Fakes, mode: str) -> None:
+    directory = _long_cues(_make_episode(tmp_path), texts={8: "[INHALES DEEPLY]", 5: "[MEOWS]"})
+    doc = _run(directory, tmp_path / "o.json", "--stage2-mode", mode, defaults=())
+    cues = {cue["cue"]: cue for cue in doc["cues"]}
+    assert [n for n, cue in cues.items() if cue["shortlisted"]] == [4, 12]
+    for number in (5, 8):  # a sound description: never asked, never emotional, whatever stage 1 heard
+        assert (cues[number]["fusion_reason"], cues[number]["prediction"]["guard"]) == (
+            "non_speech_subtitle", ["music"])
+        assert cues[number]["prediction"]["final"]["tts_mood"] == "neutral"
+    assert cues[8]["stage1"]["raw"]["core"] == "anger"
+    assert cues[4]["variants"][f"hybrid_{mode}"]["core"] == "sad"
+    assert cues[4][f"stage2_{mode}"] is not None and cues[4]["primary_variant"] == f"hybrid_{mode}"
+    assert cues[4]["stage2_fastgen"] is None and "stage2_logit" in cues[4]
+    assert doc["config"]["prompt_sha256"] == {mode: ebr.arm_prompt_sha256(ebr.ARM_REGISTRY[de.STAGE2_ARMS[mode]])}
+    audio_only = mode.startswith("audio_")
+    assert any(line.startswith("open ") for line in fakes.log) is not audio_only
+    assert cues[4]["n_frames"] == (0 if audio_only else 3)
+    assert doc["episodes"][0]["cues_with_missing_frames"] == 0
+    assert all(clip["frames"] == {} for clip in fakes.clips) if audio_only else True
+    # no AST delivery tags any more: only stage 2's own
+    assert cues[4]["prediction"]["delivery"] == []
+
+
+def test_no_ast_never_loads_the_tagger(tmp_path: Path, fakes: Fakes) -> None:
+    directory = _long_cues(_make_episode(tmp_path))
+    doc = _run(directory, tmp_path / "o.json", "--no-ast", defaults=())
+    assert "load ast" not in fakes.log and "close ast" not in fakes.log
+    assert doc["config"]["models"]["ast"] is None and doc["config"]["use_ast"] is False
+    assert not any(key.startswith("model:fake/ast") for key in doc["versions"])
+    cues = {cue["cue"]: cue for cue in doc["cues"]}
+    assert cues[4]["stage1"]["raw"]["events"] == {}
+    assert not cues[5]["shortlisted"]  # the laugh only AST could hear is not heard
+
+
+def test_cold_verify_repeats_the_wave6_settings(tmp_path: Path, fakes: Fakes,
+                                                subprocess_in_process: list[tuple[list[str], dict[str, str]]]
+                                                ) -> None:
+    directory = _long_cues(_make_episode(tmp_path), texts={8: "[BEEPING]"})
+    out = tmp_path / "emotions.json"
+    saved = _run(directory, out, "--stage2-mode", "audio_logit_sink", "--no-ast", "--min-duration-s", "1.2",
+                 defaults=())
+    assert de.main(["--cold-verify", str(out)]) == 0
+    (command, _), = subprocess_in_process
+    args = de.build_parser().parse_args(command[3:])
+    assert (args.stage2_mode, args.use_ast, args.min_duration_s, args.ast_delivery) == (
+        "audio_logit_sink", False, 1.2, False)
+    selection = {"sample_cues", "start_cue", "max_cues", "exclude_clips"}
+    assert {k: getattr(args, k) for k in de.CONFIG_KEYS if k not in selection} == {
+        k: saved["config"][k] for k in de.CONFIG_KEYS if k not in selection}
+
+
+def test_cold_verify_command_of_a_wave5_document() -> None:
+    """A document saved before Wave 6 has no Wave 6 keys; its fresh run must use the Wave 5 behaviour."""
+    config = {key: getattr(de.build_parser().parse_args(list(WAVE5)), key) for key in de.CONFIG_KEYS}
+    for key in ("min_duration_s", "use_ast", "ast_delivery", "non_speech_filter"):
+        config.pop(key, None)
+    saved = {"config": config, "stage2_mode": "fastgen", "memory": {"device": "cpu"}}
+    args = de.build_parser().parse_args(de._verify_command(saved, Path("r.json"), Path("o.json"))[3:])
+    assert (args.min_duration_s, args.use_ast, args.ast_delivery, args.non_speech_filter) == (0.0, True, True, False)
