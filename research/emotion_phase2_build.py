@@ -48,7 +48,10 @@ DEFAULT_SEED = 20261217
 BASE = "emotion2vec_base"
 FAST = "hybrid_fastgen"
 LOGIT = "hybrid_logit"
-PREFERENCE = (FAST, LOGIT, BASE)
+AV_SINK = "hybrid_av_logit_sink"
+AUDIO_SINK = "hybrid_audio_logit_sink"
+AUDIO_LOGIT = "hybrid_audio_logit"
+PREFERENCE = (AV_SINK, AUDIO_SINK, FAST, LOGIT, AUDIO_LOGIT, BASE)
 CATEGORIES = ("agreement", "disagreement_only_llm", "disagreement_only_s1", "unique_mode", "fallback_only")
 TITLE = "Проверка утверждений об эмоциях"
 DESCRIPTION = "Посмотрите и послушайте выделенную реплику, затем оцените утверждение."
@@ -65,9 +68,14 @@ VERIFY_LABEL_CONFIG: dict[str, Any] = {
     "intensity_choices": [], "delivery_tags": [],
     "allow_alt": False, "allow_unclear": False, "hide_text_by_default": True,
 }
-MODEL_WORDS = r"emotion2vec|qwen|fastgen|logit|hybrid|sensevoice|gemma|voxtral|stage1|stage2"
-FORBIDDEN = re.compile(MODEL_WORDS + r"|trap|ловушк", re.I)
-HIDDEN_FORBIDDEN = re.compile(r"\b(?:" + MODEL_WORDS + r")\b", re.I)
+AV_VARIANTS = frozenset({AV_SINK, LOGIT, FAST})
+AUDIO_VARIANTS = frozenset({AUDIO_SINK, AUDIO_LOGIT})
+MODEL_WORDS = (
+    r"emotion2vec|qwen|fastgen|av_logit|audio_logit|logit_sink|logit|meralion|"
+    r"hybrid|sensevoice|gemma|voxtral|stage1|stage2"
+)
+FORBIDDEN = re.compile(MODEL_WORDS + r"|sink|trap|ловушк", re.I)
+HIDDEN_FORBIDDEN = re.compile(r"(?<![^\W_])(?:" + MODEL_WORDS + r")(?![^\W_])", re.I)
 
 
 def format_claim_ru(
@@ -101,7 +109,8 @@ def _media_path(row: Mapping[str, Any], media: str | Path | None = None) -> Path
 
 def cue_identity(row: Mapping[str, Any]) -> tuple[str, int]:
     """Phase 1 exclusion deliberately ignores run directories and source offsets."""
-    return str(_media_path(row)), int(row["cue"])
+    number = row["cue"] if "cue" in row else row["index"]
+    return str(_media_path(row)), int(number)
 
 
 def _without_latency(value: Any) -> Any:
@@ -138,8 +147,20 @@ def load_cues(
     excluded_windows: dict[str, list[tuple[float, float]]] = defaultdict(list)
     for path in exclude_clips:
         data = json.loads(path.read_text(encoding="utf-8"))
-        excluded.update(cue_identity(row) for row in data["clips"])
-        for row in data["clips"]:
+        if isinstance(data, list):
+            rows = data
+        elif not isinstance(data, Mapping):
+            raise ValueError(f"Unsupported exclusion document: {path}")
+        elif data.get("schema") == "emotion_detect/1" or "cues" in data:
+            rows = data["cues"]
+        elif data.get("schema") == "blind_key/1" or "items" in data:
+            items = data["items"]
+            values = items.values() if isinstance(items, Mapping) else items
+            rows = [item.get("meta") or item for item in values]
+        else:
+            rows = data["clips"]
+        excluded.update(cue_identity(row) for row in rows)
+        for row in rows:
             if "start_s" in row and "end_s" in row:
                 excluded_windows[str(_media_path(row))].append(_absolute_window(row))
     merged: dict[tuple[str, int], dict[str, Any]] = {}
@@ -192,7 +213,9 @@ def load_cues(
                     if model in previous["fusion_reasons"] and previous["fusion_reasons"][model] != reason:
                         raise ValueError(f"Conflicting {model} fusion reason for cue {identity}")
                     previous["fusion_reasons"][model] = reason
-                for field in ("stage1", "stage2_fastgen", "stage2_logit"):
+                for field in row:
+                    if field != "stage1" and not field.startswith("stage2_"):
+                        continue
                     if row.get(field) is not None:
                         if (previous.get(field) is not None
                                 and _without_latency(previous[field]) != _without_latency(row[field])):
@@ -225,11 +248,13 @@ def prevalidate_cues(cues: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
-def _eligible(row: Mapping[str, Any]) -> bool:
+def _eligible(row: Mapping[str, Any], min_duration_s: float = 0.0) -> bool:
     """Invalid windows and explicit non-speech never enter either selection pool."""
     try:
         times = [float(row[field]) for field in ("start_s", "end_s", "duration_s")]
         if not all(math.isfinite(value) for value in times):
+            return False
+        if min_duration_s > 0 and times[1] - times[0] + 1e-6 < min_duration_s:
             return False
         sample_windows(row)
     except (KeyError, TypeError, ValueError, OverflowError):
@@ -250,15 +275,20 @@ def _eligible(row: Mapping[str, Any]) -> bool:
 
 def claim_candidates(
     cues: Sequence[dict[str, Any]], variants: Sequence[str] | None = None,
+    cores: Sequence[str] | None = None, min_duration_s: float = 0.0,
 ) -> list[dict[str, Any]]:
     """One option per cue/core; voting never includes guarded predictions.
 
     Precedence: agreement (>=2) first; then unique_mode for a singleton hybrid
-    when BOTH hybrids have different emotional cores; then base-only; then
+    when hybrids have different allowed emotional cores; then base-only; then
     hybrid-only (including a neutral/different S1). Thus hybrid-vs-neutral can
     be LLM-only, while a genuine emotional hybrid conflict is unique_mode.
     Categories and agreement use only the requested claim variants.
     """
+    _check_duration(min_duration_s)
+    allowed = set(CORE_EMOTIONS) - {"neutral"} if cores is None else set(cores)
+    if not allowed or allowed - (set(CORE_EMOTIONS) - {"neutral"}):
+        raise ValueError("--cores must contain nonneutral CORE_EMOTIONS only")
     available = sorted({model for row in cues for model in row["variants"]})
     requested = available if variants is None else sorted(set(variants))
     if variants is not None and (
@@ -267,29 +297,36 @@ def claim_candidates(
         raise ValueError(f"Unknown/empty --variants; available={available}, requested={requested}")
     candidates = []
     for row in prevalidate_cues(cues):
-        if not _eligible(row):
+        if not _eligible(row, min_duration_s):
             continue
-        predictions = {model: pred for model, pred in row["variants"].items()
-                       if model in requested and not pred["guard"]}
+        reasons = _fusion_reasons(row)
+        paired_audio = bool(AUDIO_VARIANTS & set(requested))
+        missing_av = paired_audio and row.get("n_frames") == 0
+        predictions = {
+            model: pred for model, pred in row["variants"].items()
+            if model in requested and not pred["guard"]
+            and not (missing_av and model in AV_VARIANTS and reasons.get(model) in ("stage2", "stage2_av"))
+        }
         by_core: dict[str, list[str]] = defaultdict(list)
         for model, prediction in sorted(predictions.items()):
-            if prediction["core"] not in ("neutral", "unknown"):
+            if prediction["core"] in allowed:
                 by_core[prediction["core"]].append(model)
-        hybrid_cores = [predictions[model]["core"] for model in (FAST, LOGIT) if model in predictions]
-        conflict = (len(hybrid_cores) == 2 and len(set(hybrid_cores)) == 2
-                    and all(core not in ("neutral", "unknown") for core in hybrid_cores))
+        hybrid_cores = {
+            pred["core"] for model, pred in predictions.items()
+            if model != BASE and pred["core"] in allowed and reasons.get(model) in ("stage2", "stage2_av")
+        }
+        conflict = len(hybrid_cores) >= 2
         for core, models in sorted(by_core.items()):
             preferred = next(model for model in PREFERENCE if model in models)
             prediction = predictions[preferred]
-            reasons = _fusion_reasons(row)
             sources = {}
             for model in models:
                 reason = reasons.get(model)
                 sources[model] = (
                     "stage1" if model == BASE or reason in (
                         "anime_audio_fallback", "stage2_parse_fallback", "not_shortlisted"
-                    ) else f"stage2_{'fastgen' if model == FAST else 'logit'}"
-                    if reason in ("stage2", "stage2_av") else None
+                    ) else f"stage2_{model.removeprefix('hybrid_')}"
+                    if model.startswith("hybrid_") and reason in ("stage2", "stage2_av") else None
                 )
             independent = sorted({source for source in sources.values() if source is not None})
             stage2 = any(source.startswith("stage2_") for source in independent)
@@ -324,10 +361,15 @@ def _calm_rank(row: Mapping[str, Any]) -> tuple[int, float] | None:
     return (sum(value is None for value in values), sum(value for value in values if value is not None))
 
 
-def trap_candidates(cues: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+def trap_candidates(
+    cues: Sequence[dict[str, Any]], min_duration_s: float = 0.0,
+) -> list[dict[str, Any]]:
     """A filter on claims must never turn an emotional omitted mode into a trap."""
+    _check_duration(min_duration_s)
     available = {model for row in cues for model in row["variants"]}
-    return [row for row in prevalidate_cues(cues) if _eligible(row) and set(row["variants"]) == available
+    return [row for row in prevalidate_cues(cues)
+            if _eligible(row, min_duration_s) and set(row["variants"]) == available
+            and not any(reason == "stage2_parse_fallback" for reason in _fusion_reasons(row).values())
             and all(pred["core"] == "neutral" and not pred["guard"]
                     and not pred.get("delivery") and not (pred.get("raw") or {}).get("delivery")
                     for pred in row["variants"].values())
@@ -365,6 +407,11 @@ def _spaced(row: Mapping[str, Any], selected: Sequence[Mapping[str, Any]], minim
 def _check_spacing(minimum: float) -> None:
     if not math.isfinite(minimum) or minimum < 0:
         raise ValueError("min_spacing_s must be finite and nonnegative")
+
+
+def _check_duration(minimum: float) -> None:
+    if not math.isfinite(minimum) or minimum < 0:
+        raise ValueError("min_duration_s must be finite and nonnegative")
 
 
 def _fair_targets(counts: Mapping[str, int], total: int) -> dict[str, int]:
@@ -490,14 +537,14 @@ def select_claims(
 
 def select_traps(
     cues: Sequence[dict[str, Any]], claims: Sequence[dict[str, Any]], n: int, seed: int,
-    *, allow_fewer: bool = False, min_spacing_s: float = 15.0,
+    *, allow_fewer: bool = False, min_spacing_s: float = 15.0, min_duration_s: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Spread calm controls across shows; borrow plausible claims, never model labels."""
     if n < 0:
         raise ValueError("n_traps must be nonnegative")
     _check_spacing(min_spacing_s)
     used = {cue_identity(row) for row in claims}
-    pool = sorted((row for row in trap_candidates(cues) if cue_identity(row) not in used
+    pool = sorted((row for row in trap_candidates(cues, min_duration_s) if cue_identity(row) not in used
                    and _spaced(row, claims, min_spacing_s)),
                   key=cue_identity)
     if len(pool) < n and not allow_fewer:
@@ -711,9 +758,10 @@ def check_output_path(out: Path, episode_dirs: Sequence[Path], *, overwrite: boo
 
 def pool_summary(
     cues: Sequence[dict[str, Any]], candidates: Sequence[dict[str, Any]], selected: Sequence[dict[str, Any]],
+    *, min_duration_s: float = 0.0,
 ) -> dict[str, Any]:
     return {
-        "total_eligible_cues": sum(_eligible(row) for row in cues),
+        "total_eligible_cues": sum(_eligible(row, min_duration_s) for row in cues),
         "full_pool": selection_summary(candidates),
         "selected": selection_summary(selected),
         "trap_core_allocation": {
@@ -834,11 +882,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--input", type=Path, action="append", default=[])
     parser.add_argument("--exclude-clips", type=Path, action="append", default=[])
     parser.add_argument("--variants", nargs="+", help="Claim variants only; traps always check every mode")
+    parser.add_argument("--cores", action="append", help="Claim cores, repeatable or comma-separated; never neutral")
     parser.add_argument("--out", type=Path, default=Path("output/exp_emo_det/phase2_pack"))
     parser.add_argument("--n-claims", type=int, default=40)
     parser.add_argument("--n-traps", type=int, default=5)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--min-spacing-s", type=float, default=15.0)
+    parser.add_argument("--min-duration-s", type=float, default=0.0)
     parser.add_argument("--port", type=int, default=7881)
     parser.add_argument("--allow-fewer", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -866,16 +916,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         out = check_output_path(args.out, directories, overwrite=args.overwrite)
         cues = prevalidate_cues(cues)
         variants = [name for value in args.variants for name in value.split(",")] if args.variants else None
-        candidates = claim_candidates(cues, variants)
+        cores = [name.strip() for value in args.cores for name in value.split(",")] if args.cores else None
+        candidates = claim_candidates(cues, variants, cores, args.min_duration_s)
         claims = select_claims(candidates, args.n_claims, args.seed,
                                allow_fewer=args.allow_fewer, min_spacing_s=args.min_spacing_s)
         traps = select_traps(cues, claims, args.n_traps, args.seed, allow_fewer=args.allow_fewer,
-                             min_spacing_s=args.min_spacing_s)
+                             min_spacing_s=args.min_spacing_s, min_duration_s=args.min_duration_s)
         rows = [*claims, *traps]
         if not args.dry_run:
             write_pack(rows, out, args.seed, overwrite=args.overwrite,
                        verify_all_audio=args.verify_all_audio, port=args.port, episode_dirs=directories,
-                       selection_pool_summary=pool_summary(cues, candidates, rows))
+                        selection_pool_summary=pool_summary(
+                            cues, candidates, rows, min_duration_s=args.min_duration_s))
         print(json.dumps({"dry_run": args.dry_run, **selection_summary(rows)}, ensure_ascii=False))
         return 0
     except (OSError, ValueError, KeyError, TypeError) as error:

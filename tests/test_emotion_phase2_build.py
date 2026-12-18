@@ -19,6 +19,10 @@ from research.emotion_taxonomy import CORE_EMOTIONS, CORE_LABELS_RU, DELIVERY_LA
 from ui.blind_decode import CLAIM_VERDICTS, decode_pack
 from ui.blind_listen import KEY_NAME, MANIFEST_NAME, discover
 
+LEGACY_VARIANTS = (phase2.FAST, phase2.LOGIT, phase2.BASE)
+FINALISTS = (phase2.AV_SINK, phase2.AUDIO_SINK, phase2.LOGIT)
+TTS_CORES = ("joy", "sad", "anger", "fear")
+
 
 def prediction(core: str, intensity: int | None = 2, delivery: list[str] | None = None) -> dict[str, Any]:
     return {
@@ -119,10 +123,10 @@ def test_merge_modes_and_phase1_hard_exclusion(tmp_path: Path, capsys: pytest.Ca
     ]}), encoding="utf-8")
     result = phase2.load_cues([a, b], [excluded])
     assert [row["cue"] for row in result] == [2, 3]
-    assert all(sorted(row["variants"]) == sorted(phase2.PREFERENCE) for row in result)
+    assert all(sorted(row["variants"]) == sorted(LEGACY_VARIANTS) for row in result)
     assert phase2.main([
         "--input", str(a), "--input", str(b), "--exclude-clips", str(excluded),
-        "--dry-run", "--n-claims", "3", "--n-traps", "0",
+        "--out", str(tmp_path / "shortage-pack"), "--dry-run", "--n-claims", "3", "--n-traps", "0",
         "--min-spacing-s", "0",
     ]) == 1
     assert "available 2" in json.loads(capsys.readouterr().out)["error"]
@@ -218,7 +222,7 @@ def test_balanced_deterministic_selection_and_calm_traps(tmp_path: Path) -> None
     assert categories["agreement"] in (14, 15, 16)
     assert set(categories) == set(phase2.CATEGORIES) - {"fallback_only"}
     models = Counter(model for row in claims for model in row["models"])
-    assert all(15 <= models[model] <= 25 for model in phase2.PREFERENCE), models
+    assert all(15 <= models[model] <= 25 for model in LEGACY_VARIANTS), models
     assert max(Counter(row["show"] for row in claims).values()) <= 20
     assert min(Counter(row["show"] for row in claims).values()) >= 5
     assert max(Counter(row["claimed_core"] for row in claims).values()) <= 14
@@ -731,7 +735,7 @@ def test_copied_stage1_is_not_independent_agreement(tmp_path: Path, reason: str)
     row = cue(tmp_path, 1, ("joy",) * 3)
     row["fusion_reasons"] = {phase2.FAST: reason, phase2.LOGIT: reason}
     full = phase2.claim_candidates([row])[0]
-    assert full["models"] == sorted(phase2.PREFERENCE)
+    assert full["models"] == sorted(LEGACY_VARIANTS)
     assert full["bucket"] == "disagreement_only_s1" and full["independent_sources"] == ["stage1"]
     hybrids = phase2.claim_candidates([row], [phase2.FAST, phase2.LOGIT])[0]
     assert hybrids["bucket"] == "fallback_only" and hybrids["independent_sources"] == ["stage1"]
@@ -767,7 +771,7 @@ def test_private_per_model_claims_and_public_wording(
     key = json.loads((out / KEY_NAME).read_text())
     assert {group["claim"] for group in public["groups"]} == {phase2.format_claim_ru("joy")}
     real = next(entry for entry in key["items"].values() if not entry["is_trap"])
-    assert real["models"] == sorted(phase2.PREFERENCE)
+    assert real["models"] == sorted(LEGACY_VARIANTS)
     assert real["meta"]["model_claims"][phase2.BASE]["intensity"] == 1
     assert real["meta"]["model_claims"][phase2.FAST] == {
         "core": "joy", "intensity": 3, "delivery": ["shout"],
@@ -1192,3 +1196,369 @@ def test_late_rename_rating_rolls_back_before_replacement_installation(
     assert (out / MANIFEST_NAME).read_bytes() == original
     assert json.loads((out / relative).read_text()) == {"late_rating": True}
     assert not list(tmp_path.glob(".*.partial-*")) and not list(tmp_path.glob(".*.previous-*"))
+
+
+def finalist_cue(
+    root: Path, number: int, cores: tuple[str, str, str], *, base: str = "neutral",
+    show: str = "Show A",
+) -> dict[str, Any]:
+    row = cue(root, number, ("neutral",) * 3, show=show)
+    row["variants"] = {
+        phase2.BASE: prediction(base),
+        **{model: prediction(core) for model, core in zip(FINALISTS, cores)},
+    }
+    row["stage1"] = prediction(base)
+    row["fusion_reasons"] = {model: "stage2_av" if model == phase2.AV_SINK else "stage2"
+                             for model in FINALISTS}
+    return row
+
+
+def test_known_variants_preference_and_legacy_default(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert phase2.PREFERENCE == (
+        phase2.AV_SINK, phase2.AUDIO_SINK, phase2.FAST, phase2.LOGIT, phase2.AUDIO_LOGIT, phase2.BASE,
+    )
+    row = cue(tmp_path, 1, ("joy",) * 3)
+    row["variants"] = {model: prediction("joy", i % 3 + 1, ["tense"] if i % 2 else [])
+                       for i, model in enumerate(phase2.PREFERENCE)}
+    row["fusion_reasons"] = {model: "stage2" for model in phase2.PREFERENCE}
+    for preferred in phase2.PREFERENCE:
+        path = dump_input(tmp_path / "all.json", [row])
+        result = phase2.claim_candidates(phase2.load_cues([path]))[0]
+        assert result["claimed_intensity"] == row["variants"][preferred]["intensity"]
+        assert result["claimed_delivery"] == row["variants"][preferred]["delivery"]
+        del row["variants"][preferred]
+    # No --variants still means the available legacy variants, not required new modes.
+    source = dump_input(tmp_path / "legacy.json", [cue(tmp_path, 1, ("joy",) * 3)])
+    assert phase2.main(["--input", str(source), "--out", str(tmp_path / "pack"), "--dry-run",
+                        "--n-claims", "1", "--n-traps", "0"]) == 0
+    assert set(json.loads(capsys.readouterr().out)["by_model"]) == set(LEGACY_VARIANTS)
+
+
+def test_merge_three_finalists_and_arbitrary_stage2_evidence(tmp_path: Path) -> None:
+    paths = []
+    for i, model in enumerate(FINALISTS):
+        row = finalist_cue(tmp_path, 1, ("joy",) * 3, base="joy")
+        row["variants"] = {phase2.BASE: prediction("joy"), model: prediction("joy")}
+        row["variants"][phase2.BASE]["latency_ms"] = i
+        row["stage1"]["latency_ms"] = i * 10
+        row["fusion_reasons"] = {model: "stage2"}
+        row[f"stage2_{model.removeprefix('hybrid_')}"] = prediction("joy")
+        row["stage2_future_evidence"] = {"raw": {"scores": [.2, .8], "latency_ms": i}}
+        paths.append(dump_input(tmp_path / f"{i}.json", [row]))
+    merged = phase2.load_cues(paths)[0]
+    assert set(merged["variants"]) == {phase2.BASE, *FINALISTS}
+    assert set(merged["fusion_reasons"]) == set(FINALISTS)
+    assert merged["stage1"]["core"] == "joy"
+    assert all(merged[f"stage2_{model.removeprefix('hybrid_')}"]["core"] == "joy" for model in FINALISTS)
+    assert merged["stage2_future_evidence"]["raw"]["scores"] == [.2, .8]
+    claims = phase2.claim_candidates([merged])
+    assert len(claims) == 1 and claims[0]["bucket"] == "agreement"
+    assert claims[0]["independent_sources"] == sorted(
+        ["stage1", *(f"stage2_{model.removeprefix('hybrid_')}" for model in FINALISTS)])
+
+
+@pytest.mark.parametrize("field", [
+    *FINALISTS, "stage1", *(f"stage2_{model.removeprefix('hybrid_')}" for model in FINALISTS),
+    "stage2_future_evidence",
+])
+def test_finalist_merge_latency_and_conflicts(tmp_path: Path, field: str) -> None:
+    first = finalist_cue(tmp_path, 1, ("joy",) * 3)
+    for model in FINALISTS:
+        first[f"stage2_{model.removeprefix('hybrid_')}"] = prediction("joy")
+    first["stage2_future_evidence"] = prediction("joy")
+    first_pred = first["variants"][field] if field in FINALISTS else first[field]
+    first_pred["raw"]["latency_ms"] = 1
+    second = copy.deepcopy(first)
+    second_pred = second["variants"][field] if field in FINALISTS else second[field]
+    second_pred["raw"]["latency_ms"] = 99
+    a = dump_input(tmp_path / "a.json", [first])
+    b = dump_input(tmp_path / "b.json", [second])
+    assert len(phase2.load_cues([a, b])) == 1
+    second_pred["raw"]["core"] = "fear"
+    dump_input(b, [second])
+    with pytest.raises(ValueError, match=f"Conflicting {field}"):
+        phase2.load_cues([a, b])
+
+
+@pytest.mark.parametrize("model", phase2.PREFERENCE)
+@pytest.mark.parametrize("reason", [
+    "stage2", "stage2_av", "anime_audio_fallback", "stage2_parse_fallback", "not_shortlisted", "unknown",
+])
+def test_all_variant_source_attribution(tmp_path: Path, model: str, reason: str) -> None:
+    row = cue(tmp_path, 1, ("neutral",) * 3)
+    row["variants"] = {model: prediction("joy")}
+    row["fusion_reasons"] = {model: reason}
+    claim = phase2.claim_candidates([row])[0]
+    source = ("stage1" if model == phase2.BASE or reason.endswith("fallback") or reason == "not_shortlisted"
+              else f"stage2_{model.removeprefix('hybrid_')}" if reason in ("stage2", "stage2_av") else None)
+    assert claim["model_sources"] == {model: source}
+    assert claim["independent_sources"] == ([source] if source else [])
+    assert claim["bucket"] == ("disagreement_only_s1" if model == phase2.BASE else
+                               "disagreement_only_llm" if source and source.startswith("stage2_") else
+                               "fallback_only")
+
+
+@pytest.mark.parametrize("pair", [
+    (phase2.AV_SINK, phase2.AUDIO_SINK), (phase2.AV_SINK, phase2.LOGIT),
+    (phase2.AUDIO_SINK, phase2.LOGIT), (phase2.AUDIO_LOGIT, phase2.LOGIT),
+])
+def test_conflicts_only_count_requested_allowed_unguarded_hybrids(
+    tmp_path: Path, pair: tuple[str, str],
+) -> None:
+    row = cue(tmp_path, 1, ("neutral",) * 3)
+    row["variants"] = {phase2.BASE: prediction("sad"), pair[0]: prediction("joy"), pair[1]: prediction("fear")}
+    row["fusion_reasons"] = {model: "stage2" for model in pair}
+    result = phase2.claim_candidates([row], cores=TTS_CORES)
+    assert {claim["claimed_core"]: claim["bucket"] for claim in result} == {
+        "joy": "unique_mode", "fear": "unique_mode", "sad": "disagreement_only_s1",
+    }
+    for filtered in (
+        phase2.claim_candidates([row], [pair[0]], TTS_CORES),
+        phase2.claim_candidates([row], cores=["joy"]),
+    ):
+        assert len(filtered) == 1 and filtered[0]["bucket"] == "disagreement_only_llm"
+    row["variants"][pair[1]]["guard"] = ["low_confidence"]
+    assert all(claim["bucket"] != "unique_mode" for claim in phase2.claim_candidates([row]))
+
+
+def test_three_finalist_selection_balance_without_rewriting_selector(tmp_path: Path) -> None:
+    rows = []
+    for show in ("Show A", "Show B", "Show C", "Show D", "Show E"):
+        for i, core in enumerate(TTS_CORES):
+            other = TTS_CORES[(i + 1) % len(TTS_CORES)]
+            for cores in (
+                (core, core, core), (core, "neutral", "neutral"), ("neutral", core, "neutral"),
+                ("neutral", "neutral", core), (core, other, "neutral"),
+                (core, "neutral", other), ("neutral", core, other),
+            ):
+                rows.append(finalist_cue(tmp_path, len(rows) + 1, cores, show=show))
+    candidates = phase2.claim_candidates(rows, FINALISTS, TTS_CORES)
+    claims = phase2.select_claims(candidates, 40, phase2.DEFAULT_SEED, min_spacing_s=0)
+    assert claims == phase2.select_claims(list(reversed(candidates)), 40, phase2.DEFAULT_SEED, min_spacing_s=0)
+    categories = Counter(row["bucket"] for row in claims)
+    assert categories == {"agreement": 15, "disagreement_only_llm": 13, "unique_mode": 12}
+    counts = Counter(model for row in claims for model in row["models"])
+    assert all(20 <= counts[model] <= 30 for model in FINALISTS), counts
+    exclusives = Counter(row["models"][0] for row in claims if row["bucket"] == "disagreement_only_llm")
+    assert all(3 <= exclusives[model] <= 6 for model in FINALISTS), exclusives
+    assert max(Counter(row["show"] for row in claims).values()) <= 10
+    assert min(Counter(row["show"] for row in claims).values()) >= 6
+    assert max(Counter(row["claimed_core"] for row in claims).values()) <= 12
+    assert min(Counter(row["claimed_core"] for row in claims).values()) >= 8
+
+
+@pytest.mark.parametrize("core", ["surprise", "weary", "disgust", "amusement"])
+@pytest.mark.parametrize("location", [*FINALISTS, phase2.BASE])
+def test_tts4_excluded_predictions_never_become_traps(tmp_path: Path, core: str, location: str) -> None:
+    row = finalist_cue(tmp_path, 1, ("neutral",) * 3)
+    row["variants"][location] = prediction(core)
+    assert phase2.claim_candidates([row], FINALISTS, TTS_CORES) == []
+    assert phase2.trap_candidates([row]) == []
+    assert phase2.claim_candidates([row])[0]["claimed_core"] == core
+
+
+@pytest.mark.parametrize("location", [*FINALISTS, phase2.BASE])
+@pytest.mark.parametrize("evidence", ["guard", "delivery", "raw_delivery", "unknown", "missing_mode"])
+def test_finalist_traps_check_every_mode(tmp_path: Path, location: str, evidence: str) -> None:
+    good = finalist_cue(tmp_path, 1, ("neutral",) * 3)
+    bad = finalist_cue(tmp_path, 2, ("neutral",) * 3)
+    pred = bad["variants"][location]
+    if evidence == "missing_mode":
+        del bad["variants"][location]
+    elif evidence == "raw_delivery":
+        pred["raw"]["delivery"] = ["whisper"]
+    elif evidence == "unknown":
+        pred["core"] = "unknown"
+    else:
+        pred[evidence] = ["low_confidence" if evidence == "guard" else "whisper"]
+    assert [row["cue"] for row in phase2.trap_candidates([good, bad])] == [1]
+
+
+def test_auxiliary_stage1_core_does_not_change_neutral_variant_traps(tmp_path: Path) -> None:
+    row = finalist_cue(tmp_path, 1, ("neutral",) * 3)
+    for core in (*CORE_EMOTIONS, "unknown"):
+        row["stage1"] = prediction(core)
+        assert phase2.trap_candidates([row]) == [row]
+
+
+@pytest.mark.parametrize("token", [
+    "av_logit", "audio_logit", "logit_sink", "meralion",
+    "hybrid_av_logit_sink", "hybrid_audio_logit_sink", "hybrid_audio_logit",
+    "stage2_av_logit_sink", "stage2_audio_logit_sink", "meralion_prompt",
+])
+def test_new_model_tokens_and_underscore_identifiers_cannot_leak(
+    tmp_path: Path, stub_pack_io: list[tuple[str, Any]], token: str,
+) -> None:
+    out = tmp_path / "pack"
+    claims = phase2.claim_candidates(prepared([finalist_cue(tmp_path, 1, ("joy",) * 3)]))
+    phase2.write_pack(claims, out)
+    public = json.loads((out / MANIFEST_NAME).read_text())
+    key = json.loads((out / KEY_NAME).read_text())
+    phase2.verify_phase2_no_leaks(public, out, key=key)
+    for hidden in (False, True):
+        changed = copy.deepcopy(public)
+        target = changed["groups"][0]["hidden_text"] if hidden else changed["groups"][0]
+        target["orig" if hidden else "text"] = f"I heard {token.upper()} yesterday."
+        with pytest.raises(ValueError, match="leak"):
+            phase2.verify_phase2_no_leaks(changed, key=key)
+    # Ordinary English dialogue containing "sink" must pass hidden_text while public metadata still blocks it.
+    public["groups"][0]["hidden_text"]["orig"] = (
+        "Sink or swim! Everything but the kitchen sink will sink this boat."
+    )
+    phase2.verify_phase2_no_leaks(public, key=key)
+    public["groups"][0]["hidden_text"]["orig"] = (
+        "Qwenish stage12 emotion2vector sinking meralionic hybridization."
+    )
+    phase2.verify_phase2_no_leaks(public, key=key)
+    leaked_public = copy.deepcopy(public)
+    leaked_public["groups"][0]["text"] = "sink"
+    with pytest.raises(ValueError, match="leak"):
+        phase2.verify_phase2_no_leaks(leaked_public, key=key)
+
+
+@pytest.mark.parametrize("cores", [[], ["neutral"], ["joy", "neutral"], ["unknown"], ["bogus"]])
+def test_invalid_core_filter(tmp_path: Path, cores: list[str]) -> None:
+    with pytest.raises(ValueError, match="--cores"):
+        phase2.claim_candidates([cue(tmp_path, 1, ("joy",) * 3)], cores=cores)
+    with pytest.raises(ValueError, match="--cores"):
+        phase2.claim_candidates([], cores=cores)
+
+
+@pytest.mark.parametrize("core", ["joy", "neutral"])
+@pytest.mark.parametrize("duration,accepted", [
+    (1.2, False), (1.5 - 1e-9, True), (1.5 - 2e-6, False), (1.5, True), (2., True),
+])
+def test_min_duration_uses_cue_not_episode_length(
+    tmp_path: Path, core: str, duration: float, accepted: bool,
+) -> None:
+    row = finalist_cue(tmp_path, 1, (core,) * 3, base=core)
+    row.update(duration_s=2600., start_s="2.0", end_s=str(2. + duration))
+    candidates = phase2.trap_candidates if core == "neutral" else phase2.claim_candidates
+    assert len(candidates([row])) == 1
+    assert bool(candidates([row], min_duration_s=1.5)) is accepted
+
+
+@pytest.mark.parametrize("minimum", [-1., float("nan"), float("inf"), float("-inf")])
+def test_min_duration_validation(minimum: float) -> None:
+    for candidates in (phase2.claim_candidates, phase2.trap_candidates):
+        with pytest.raises(ValueError, match="min_duration_s.*finite and nonnegative"):
+            candidates([], min_duration_s=minimum)
+    with pytest.raises(ValueError, match="min_duration_s"):
+        phase2.select_traps([], [], 0, 1, min_duration_s=minimum)
+
+
+@pytest.mark.parametrize("option,value", [
+    ("--cores", "neutral"), ("--cores", "joy,neutral"), ("--cores", "invalid"),
+    ("--cores", "joy,"), ("--min-duration-s", "-1"), ("--min-duration-s", "nan"),
+    ("--min-duration-s", "inf"),
+])
+def test_cli_core_and_duration_validation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], option: str, value: str,
+) -> None:
+    source = dump_input(tmp_path / "input.json", [cue(tmp_path, 1, ("joy",) * 3)])
+    assert phase2.main(["--input", str(source), "--out", str(tmp_path / "pack"), "--dry-run",
+                        f"{option}={value}", "--allow-fewer"]) == 1
+    assert ("--cores" if option == "--cores" else "min_duration_s") in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_filtered_cli_pack_pool_summary_and_no_leaks(
+    tmp_path: Path, stub_pack_io: list[tuple[str, Any]], capsys: pytest.CaptureFixture[str],
+) -> None:
+    rows = [finalist_cue(tmp_path, i, cores) for i, cores in enumerate([
+        ("joy",) * 3, ("sad",) * 3, ("anger",) * 3, ("fear",) * 3, ("surprise",) * 3,
+        ("weary",) * 3, ("joy",) * 3, ("neutral",) * 3, ("neutral",) * 3,
+    ], 1)]
+    for row in rows:
+        row.update(duration_s=2600., end_s=3.5 - 1e-9)
+    for row in (rows[6], rows[8]):
+        row["end_s"] = 3.2
+    source = dump_input(tmp_path / "input.json", rows)
+    out = tmp_path / "pack"
+    args = ["--input", str(source), "--out", str(out), "--variants", ",".join(FINALISTS),
+            "--cores", "joy,sad", "--cores", "anger", "--cores", "fear", "--min-duration-s", "1.5",
+            "--n-claims", "4", "--n-traps", "2", "--allow-fewer", "--min-spacing-s", "0"]
+    assert phase2.main([*args, "--dry-run"]) == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert dry["claims"] == 4 and dry["traps"] == 1
+    assert set(dry["by_core"]) == set(TTS_CORES)
+    assert set(dry["by_model"]) == set(FINALISTS)
+    assert not out.exists() and stub_pack_io == []
+    assert phase2.main(args) == 0
+    summary = json.loads(capsys.readouterr().out)
+    key = json.loads((out / KEY_NAME).read_text())
+    public = json.loads((out / MANIFEST_NAME).read_text())
+    pool = key["selection_pool_summary"]
+    assert pool["total_eligible_cues"] == 7
+    assert pool["full_pool"]["claims"] == 4 and pool["full_pool"]["by_core"] == {core: 1 for core in TTS_CORES}
+    assert pool["selected"] == {field: value for field, value in summary.items() if field != "dry_run"}
+    assert {entry["meta"]["cue"] for entry in key["items"].values()} == {1, 2, 3, 4, 8}
+    assert all(set(entry["meta"]["all_variant_predictions"]) == {phase2.BASE, *FINALISTS}
+               for entry in key["items"].values())
+    assert all(entry["meta"]["claimed_core"] in TTS_CORES for entry in key["items"].values())
+    phase2.verify_phase2_no_leaks(public, out, key=key)
+    assert len(discover(out).packs[0].groups) == 5
+    assert "models" not in json.dumps(public) and phase2.FORBIDDEN.search(json.dumps(public)) is None
+    assert len([event for event in stub_pack_io if event[0] == "render"]) == 5
+
+
+@pytest.mark.parametrize("schema", ["clips", "emotion_detect/1", "blind_key/1"])
+@pytest.mark.parametrize("overlap,excluded", [
+    (.199, False), (.2, False), (.2000000001, True), (.201, True), (1., True),
+])
+def test_all_exclusion_formats_exact_identity_and_absolute_overlap(
+    tmp_path: Path, schema: str, overlap: float, excluded: bool,
+) -> None:
+    row = finalist_cue(tmp_path, 1, ("joy",) * 3)
+    media = Path(row["episode"])
+    media.touch()
+    alias = tmp_path / "alias.mp4"
+    alias.symlink_to(media)
+    previous = {
+        "episode": str(alias), "cue": 999, "source": {"media": str(alias), "start": 20.},
+        "start_s": 3. - overlap, "end_s": 4.,
+    }
+    source = dump_input(tmp_path / "input.json", [row])
+    excluded_path = tmp_path / "excluded.json"
+
+    def exclude() -> list[dict[str, Any]]:
+        payload = ({"clips": [previous]} if schema == "clips" else
+                   {"schema": schema, "cues": [previous]} if schema == "emotion_detect/1" else
+                   {"schema": schema, "items": {"c01": {"meta": previous}}})
+        excluded_path.write_text(json.dumps(payload), encoding="utf-8")
+        return phase2.load_cues([source], [excluded_path])
+
+    assert bool(exclude()) is not excluded
+    previous["source"]["start"] = 100.
+    assert len(exclude()) == 1
+    previous["cue"] = "1"
+    assert exclude() == []
+
+
+def test_missing_frames_do_not_manufacture_av_audio_agreement(tmp_path: Path) -> None:
+    row = finalist_cue(tmp_path, 1, ("anger", "anger", "anger"))
+    row["n_frames"] = 0
+    claims = phase2.claim_candidates([row], FINALISTS, TTS_CORES)
+    assert len(claims) == 1
+    assert claims[0]["models"] == [phase2.AUDIO_SINK]
+    assert claims[0]["bucket"] == "disagreement_only_llm"
+    # Legacy AV-only comparison without paired audio still works.
+    av_only = phase2.claim_candidates([row], [phase2.AV_SINK, phase2.LOGIT], TTS_CORES)
+    assert len(av_only) == 1 and av_only[0]["models"] == [phase2.AV_SINK, phase2.LOGIT]
+
+
+def test_raw_list_exclusion_and_parse_fallback_trap_and_stage1_conflict(tmp_path: Path) -> None:
+    row = finalist_cue(tmp_path, 1, ("joy", "neutral", "neutral"))
+    row["variants"][phase2.LOGIT] = prediction("anger")
+    row["fusion_reasons"][phase2.LOGIT] = "stage2_parse_fallback"
+    claims = phase2.claim_candidates([row], FINALISTS, TTS_CORES)
+    joy_claim = next(c for c in claims if c["claimed_core"] == "joy")
+    assert joy_claim["bucket"] == "disagreement_only_llm"  # not unique_mode from Stage 1 fallback
+
+    trap_row = finalist_cue(tmp_path, 2, ("neutral",) * 3)
+    trap_row["fusion_reasons"][phase2.AV_SINK] = "stage2_parse_fallback"
+    assert phase2.trap_candidates([trap_row]) == []
+
+    source = dump_input(tmp_path / "in.json", [row])
+    raw_list = tmp_path / "raw_excl.json"
+    raw_list.write_text(json.dumps([{"episode": row["episode"], "index": 1}]), encoding="utf-8")
+    assert phase2.load_cues([source], [raw_list]) == []

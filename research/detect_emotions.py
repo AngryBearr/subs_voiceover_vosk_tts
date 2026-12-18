@@ -225,17 +225,60 @@ def load_episode(directory: str | Path, *, show: str | None = None, show_type: s
     return episode, rows
 
 
-def load_exclusions(path: str | Path) -> set[tuple[str, int]]:
-    """``(resolved media path, cue index)`` pairs of a Phase 1 style ``clips.json``."""
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    clips = data["clips"] if isinstance(data, Mapping) else data
+def exclusion_paths(value: str | Path | Sequence[str | Path] | None) -> list[str]:
+    """``--exclude-clips`` as a plain list of strings: one path, several (repeated flag) or none."""
+    if value is None:
+        return []
+    if isinstance(value, (str, Path)):
+        return [str(value)]
+    return [str(item) for item in value]
+
+
+def _exclusion_entries(data: Any, path: Path) -> list[Mapping[str, Any]]:
+    """The clip / cue records of a ``clips.json``, an ``emotion_detect/1`` document or a ``blind_key/1`` key."""
+    if isinstance(data, list):
+        return data
+    if not isinstance(data, Mapping):
+        raise ValueError(f"{path}: not a clips / emotion_detect / blind_key document")
+    if "clips" in data:
+        return data["clips"]
+    if "cues" in data:
+        return data["cues"]
+    if "items" in data:
+        items = data["items"]
+        values = items.values() if isinstance(items, Mapping) else items
+        # a blind key keeps the real episode and cue in each item's ``meta``
+        return [item.get("meta") or item for item in values]
+    raise ValueError(f"{path}: no 'clips', 'cues' or 'items'")
+
+
+def _exclusion_media(entry: Mapping[str, Any]) -> Path | None:
+    """Resolved media of one record; a relative path is looked up next to its episode / source folder."""
+    media = (entry.get("source") or {}).get("media") or entry.get("episode")
+    if media is None:
+        return None
+    path = Path(media).expanduser()
+    if not path.is_absolute():
+        directory = entry.get("episode_dir") or entry.get("source_dir")
+        if directory and (candidate := Path(directory).expanduser() / path).exists():
+            return candidate.resolve()
+    return path.resolve()
+
+
+def load_exclusions(paths: str | Path | Sequence[str | Path] | None) -> set[tuple[str, int]]:
+    """``(resolved media path, cue index)`` pairs to skip, from any number of earlier runs.
+
+    Each file is a Phase 1 style ``clips.json`` (``{"clips": [...]}`` or a raw list), an ``emotion_detect/1``
+    document (``cues``) or a ``blind_key/1`` key (``items`` with ``meta``).
+    """
     excluded = set()
-    for clip in clips:
-        media = clip.get("episode") or (clip.get("source") or {}).get("media")
-        number = clip.get("cue", clip.get("index"))
-        if media is None or number is None:
-            raise ValueError(f"{path}: a clip has no episode / cue")
-        excluded.add((str(Path(media).resolve()), int(number)))
+    for name in exclusion_paths(paths):
+        path = Path(name)
+        for entry in _exclusion_entries(json.loads(path.read_text(encoding="utf-8")), path):
+            media, number = _exclusion_media(entry), entry.get("cue", entry.get("index"))
+            if media is None or number is None:
+                raise ValueError(f"{path}: a clip has no episode / cue")
+            excluded.add((str(media), int(number)))
     return excluded
 
 
@@ -514,10 +557,36 @@ class KeyframeExtractor:
 # stage 2
 
 
+def parse_stage2_mode(mode: str) -> str:
+    """Canonical ``--stage2-mode``: ``both`` or one or more distinct ``STAGE2_ARMS`` names, comma separated.
+
+    All named modes run on one loaded model; whitespace around the commas is dropped.
+    """
+    items = [item.strip() for item in str(mode).split(",")]
+    if any(not item for item in items):
+        raise ValueError(f"Empty item in stage 2 mode {mode!r}")
+    if "both" in items:
+        if len(items) > 1:
+            raise ValueError(f"'both' cannot be combined with other stage 2 modes: {mode!r}")
+        return "both"
+    unknown = [item for item in items if item not in STAGE2_ARMS]
+    if unknown:
+        raise ValueError(f"Unknown stage 2 mode {unknown[0]!r} (known: both, {', '.join(STAGE2_ARMS)})")
+    if len(set(items)) != len(items):
+        raise ValueError(f"Stage 2 mode named twice: {mode!r}")
+    return ",".join(items)
+
+
 def stage2_modes(mode: str) -> tuple[str, ...]:
-    if mode not in STAGE2_MODES:
-        raise ValueError(f"Unknown stage 2 mode {mode!r}")
-    return ("fastgen", "logit") if mode == "both" else (mode,)
+    canonical = parse_stage2_mode(mode)
+    return ("fastgen", "logit") if canonical == "both" else tuple(canonical.split(","))
+
+
+def _stage2_mode_arg(value: str) -> str:
+    try:
+        return parse_stage2_mode(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def needs_frames(mode: str) -> bool:
@@ -616,9 +685,12 @@ def build_timing(watch: _Stopwatch, modes: Sequence[str], *, episode_load_s: flo
         if not n_cues:
             return 0.0
         stage1_s = _per_cue_seconds(watch.samples("stage1_infer"), steady=steady)
-        # the raw estimate keeps the time spent opening the videos, which is in no per-cue sample
-        frames_s = (_per_cue_seconds(watch.samples("frame_extract_cue")) if steady
-                    else watch.get("frame_extract") / max(n_shortlisted, 1))
+        # the raw estimate keeps the time spent opening the videos, which is in no per-cue sample;
+        # audio-only modes never need the video, even when an A/V mode of the same run opened it
+        frames_s = 0.0
+        if any(mode not in AUDIO_ONLY_MODES for mode in chosen):
+            frames_s = (_per_cue_seconds(watch.samples("frame_extract_cue")) if steady
+                        else watch.get("frame_extract") / max(n_shortlisted, 1))
         stage2_s = sum(_per_cue_seconds(watch.samples(f"stage2_{mode}_infer"), steady=steady) for mode in chosen)
         return round(fixed_s + EXTRAPOLATE_CUES * (stage1_s + rate * (frames_s + stage2_s)), 3)
 
@@ -759,10 +831,13 @@ def _run_stage2(rows: Sequence[dict[str, Any]], targets: Sequence[str], frames: 
         revision = loaded_revision(adapter)
         for done, number in enumerate(frames, 1):
             row, shots = rows[number], frames[number]
-            clip = model_clip(row, targets[number], shots)
             for mode in modes:
-                # ``predict`` reads the mode from the spec, so the loaded weights serve both
-                adapter.spec = stage2_spec(mode, max_image_side=config["max_image_side"], with_images=bool(shots))
+                # an audio-only mode never sees the keyframes an A/V mode of the same run asked for
+                mode_shots = shots if mode not in AUDIO_ONLY_MODES else {}
+                clip = model_clip(row, targets[number], mode_shots)
+                # ``predict`` reads the mode from the spec, so the loaded weights serve every mode
+                adapter.spec = stage2_spec(mode, max_image_side=config["max_image_side"],
+                                           with_images=bool(mode_shots))
                 output, spent = watch.run(f"stage2_{mode}_infer", adapter.predict, clip)
                 row["stage2"][mode] = finalize_prediction(
                     clip, output, min_confidence=config["min_confidence"],
@@ -819,7 +894,10 @@ def detect(requests: Sequence[Mapping[str, Any]], config: Mapping[str, Any], *, 
     """
     began = clock()
     watch = _Stopwatch(device, clock)
-    excluded = load_exclusions(config["exclude_clips"]) if config["exclude_clips"] else set()
+    exclude_clips = exclusion_paths(config.get("exclude_clips"))
+    # plain strings and the canonical mode in the saved document
+    config = {**config, "exclude_clips": exclude_clips, "stage2_mode": parse_stage2_mode(config["stage2_mode"])}
+    excluded = load_exclusions(exclude_clips)
     episodes: list[dict[str, Any]] = []
     rows: list[dict[str, Any]] = []
     for request in requests:
@@ -1021,16 +1099,27 @@ def load_requests(episodes: Sequence[str], episodes_json: str | None, *, show: s
     return requests
 
 
-def check_output_path(path: str | Path, episode_dirs: Sequence[str | Path]) -> Path:
-    """Refuse to write under an ``STT_*`` folder or into an episode folder, given or recognised by its files.
+PROTECTED_PACK_FILES = ("blind_pack.json", "key.json", "ratings.json", "results_decoded.json", "results_decoded.md")
+PACK_DIR_MARKERS = ("blind_pack.json", "ratings.json", "results_decoded.json", "results_decoded.md")
+
+
+def check_output_path(path: str | Path, episode_dirs: Sequence[str | Path],
+                      protected_inputs: Sequence[str | Path] = ()) -> Path:
+    """Refuse to write under an ``STT_*`` folder, an episode folder, a blind-pack folder, or an input file.
 
     Any folder above the output that holds one of ``EPISODE_FILES`` counts as an episode folder, whatever its name.
     """
     path = Path(path).expanduser()
     resolved = path.resolve()
     # the path as written too: an STT_* folder may be a link to storage with another name
-    if any(part.startswith("STT_") for where in (resolved, Path(os.path.abspath(path))) for part in where.parent.parts):
+    if any(part.upper().startswith("STT_") for where in (resolved, Path(os.path.abspath(path)))
+           for part in where.parent.parts):
         raise ValueError(f"Refusing to write into a production STT_* folder: {resolved}")
+    if resolved.name in PROTECTED_PACK_FILES:
+        raise ValueError(f"Refusing to overwrite blind-listening file: {resolved}")
+    for inp in protected_inputs:
+        if resolved == Path(inp).expanduser().resolve():
+            raise ValueError(f"Refusing to overwrite input file: {resolved}")
     for directory in episode_dirs:
         episode = Path(directory).expanduser().resolve()
         if resolved.is_relative_to(episode) or episode.is_relative_to(resolved):
@@ -1039,6 +1128,11 @@ def check_output_path(path: str | Path, episode_dirs: Sequence[str | Path]) -> P
         marker = next((name for name in EPISODE_FILES if (folder / name).exists()), None)
         if marker:
             raise ValueError(f"Refusing to write into an episode folder: {resolved} ({folder} has {marker})")
+        pack_marker = next((name for name in PACK_DIR_MARKERS if (folder / name).exists()), None)
+        if pack_marker:
+            raise ValueError(
+                f"Refusing to write into a blind-listening pack folder: {resolved} ({folder} has {pack_marker})"
+            )
     return resolved
 
 
@@ -1077,14 +1171,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", metavar="FILE", help="result JSON (never inside an episode or STT_* folder)")
     parser.add_argument("--show", help="show name (default: from the file name)")
     parser.add_argument("--show-type", choices=("auto", *SHOW_TYPES), default="auto")
-    parser.add_argument("--exclude-clips", metavar="FILE", help="skip cues already in this clips.json")
+    parser.add_argument("--exclude-clips", action="append", default=[], metavar="FILE",
+                        help="skip cues already in this clips.json / emotion_detect/1 / blind_key/1 file; "
+                             "repeatable")
     parser.add_argument("--start-cue", type=int, metavar="N", help="first cue index")
     parser.add_argument("--max-cues", type=_positive, metavar="N", help="at most N cues per episode")
     parser.add_argument("--sample-cues", type=_positive, metavar="N",
                         help="N cues per episode, spread over its whole length")
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--stage2-mode", choices=STAGE2_MODES, default="logit",
-                        help="audio_logit / audio_logit_sink never open the video")
+    parser.add_argument("--stage2-mode", type=_stage2_mode_arg, default="logit", metavar="MODE[,MODE...]",
+                        help=f"one of {', '.join(STAGE2_MODES)}, or several distinct modes with commas "
+                             "(one loaded model); audio_logit / audio_logit_sink never see the video")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--allow-cpu-fallback", action="store_true")
     parser.add_argument("--min-confidence", type=_share, default=0.50)
@@ -1135,7 +1232,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--sample-cues cannot be combined with --start-cue / --max-cues")
     try:
         requests = load_requests(args.episode, args.episodes_json, show=args.show, show_type=args.show_type)
-        out = check_output_path(args.out, [request["episode_dir"] for request in requests])
+        protected = [*args.exclude_clips, *([args.episodes_json] if args.episodes_json else [])]
+        out = check_output_path(args.out, [request["episode_dir"] for request in requests],
+                                protected_inputs=protected)
         check_packages()
         device = resolve_device(args.device, allow_cpu_fallback=args.allow_cpu_fallback)
     except (OSError, RuntimeError, ValueError) as exc:
@@ -1145,8 +1244,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     write_json(out, document, episode_dirs=[request["episode_dir"] for request in requests])
     timing, memory = document["timing"], document["memory"]
     keys = ["n_cues", "n_shortlisted", "shortlist_rate", "total_s", "extrapolated_1200_s"]
-    if args.stage2_mode == "both":
-        keys += [f"extrapolated_1200_s_{mode}" for mode in stage2_modes("both")]
+    modes = stage2_modes(args.stage2_mode)
+    if len(modes) > 1:
+        keys += [f"extrapolated_1200_s_{mode}" for mode in modes]
     print(json.dumps({"out": str(out), **{k: timing[k] for k in keys},
                       **{k: memory[k] for k in ("stage1_peak_vram_mb", "stage2_peak_vram_mb")}}, ensure_ascii=False))
     return 0

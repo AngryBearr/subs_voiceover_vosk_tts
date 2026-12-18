@@ -593,6 +593,7 @@ class Fakes:
     def __init__(self) -> None:
         self.log: list[str] = []
         self.clips: list[dict[str, Any]] = []
+        self.stage2_calls: list[tuple[str, int, dict[str, str], bool]] = []  # (arm, cue, frames, use_images)
         self.shift = 0.0  # added to stage 2 scores to imitate drift
         self.core = "anger"
         self.frames = True
@@ -637,6 +638,8 @@ def fakes(monkeypatch: pytest.MonkeyPatch) -> Fakes:
         def predict(self, clip: Mapping[str, Any]) -> ebr.ModelOutput:
             mode = "logit" if self.spec.options.get("logit_mode") else "fastgen"
             state.log.append(f"{mode} {state.record(clip)}")
+            state.stage2_calls.append((self.spec.arm_id, int(clip["cue"]), dict(clip["frames"]),
+                                       self.spec.use_images))
             assert not self.spec.uses_text and self.spec.use_images is bool(clip["frames"])
             if mode == "fastgen":
                 return ebr.parse_llm_emotion_response(f"core={state.core}|int=2|del=tense|conf={0.8 + state.shift}")
@@ -1199,3 +1202,195 @@ def test_cold_verify_command_of_a_wave5_document() -> None:
     saved = {"config": config, "stage2_mode": "fastgen", "memory": {"device": "cpu"}}
     args = de.build_parser().parse_args(de._verify_command(saved, Path("r.json"), Path("o.json"))[3:])
     assert (args.min_duration_s, args.use_ast, args.ast_delivery, args.non_speech_filter) == (0.0, True, True, False)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Wave 7: several stage 2 modes in one run, repeatable exclusions
+
+MIXED = "av_logit_sink,audio_logit_sink,logit"
+
+
+@pytest.mark.parametrize(("given", "canonical", "modes"), [
+    ("logit", "logit", ("logit",)),
+    ("both", "both", ("fastgen", "logit")),
+    (" both ", "both", ("fastgen", "logit")),
+    (MIXED, MIXED, ("av_logit_sink", "audio_logit_sink", "logit")),
+    (" av_logit_sink , audio_logit_sink,logit ", MIXED, ("av_logit_sink", "audio_logit_sink", "logit")),
+    ("audio_logit,audio_logit_sink", "audio_logit,audio_logit_sink", ("audio_logit", "audio_logit_sink")),
+])
+def test_parse_stage2_mode_accepts(given: str, canonical: str, modes: tuple[str, ...]) -> None:
+    assert de.parse_stage2_mode(given) == canonical
+    assert de.stage2_modes(given) == modes
+    assert de.build_parser().parse_args(["--stage2-mode", given]).stage2_mode == canonical
+
+
+@pytest.mark.parametrize(("given", "words"), [
+    ("", "Empty"), ("logit,", "Empty"), (",logit", "Empty"), ("logit,,fastgen", "Empty"), (" , ", "Empty"),
+    ("loggit", "Unknown"), ("logit,video", "Unknown"), ("logit,logit", "twice"),
+    ("fastgen, logit ,fastgen", "twice"), ("both,logit", "both"), ("logit,both", "both"),
+])
+def test_parse_stage2_mode_rejects(given: str, words: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(ValueError, match=words):
+        de.parse_stage2_mode(given)
+    with pytest.raises(ValueError, match=words):
+        de.stage2_modes(given)
+    with pytest.raises(SystemExit):
+        de.build_parser().parse_args(["--stage2-mode", given])
+    assert words in capsys.readouterr().err
+
+
+def test_needs_frames_of_mixed_modes() -> None:
+    assert de.needs_frames(MIXED) and de.needs_frames("audio_logit_sink,logit")
+    assert not de.needs_frames("audio_logit,audio_logit_sink")
+    assert not de.needs_frames(" audio_logit_sink ")
+
+
+def test_mixed_run_keeps_audio_only_modes_blind(tmp_path: Path, fakes: Fakes,
+                                                capsys: pytest.CaptureFixture[str]) -> None:
+    directory = _long_cues(_make_episode(tmp_path))
+    doc = _run(directory, tmp_path / "o.json", "--stage2-mode", " av_logit_sink, audio_logit_sink ,logit",
+               defaults=())
+    assert doc["stage2_mode"] == doc["config"]["stage2_mode"] == MIXED
+    # one model, one video, every mode on every shortlisted cue
+    assert fakes.log.count("load qwen") == 1 and sum(line.startswith("open ") for line in fakes.log) == 1
+    arms = [de.STAGE2_ARMS[mode] for mode in de.stage2_modes(MIXED)]
+    assert [(arm, cue) for arm, cue, _, _ in fakes.stage2_calls] == [
+        (arm, cue) for cue in (4, 5, 8, 12) for arm in arms]
+    for arm, _, frames, use_images in fakes.stage2_calls:
+        if arm == de.STAGE2_ARMS["audio_logit_sink"]:
+            assert frames == {} and use_images is False
+        else:
+            assert sorted(frames) == sorted(ebr.FRAME_KEYS) and use_images is True
+    cues = {cue["cue"]: cue for cue in doc["cues"]}
+    assert cues[4]["n_frames"] == 3 and doc["episodes"][0]["cues_with_missing_frames"] == 0
+    assert list(cues[4]["variants"]) == ["emotion2vec_base", *(f"hybrid_{m}" for m in de.stage2_modes(MIXED))]
+    assert cues[4]["primary_variant"] == "hybrid_av_logit_sink"
+    for mode in de.stage2_modes(MIXED):
+        assert cues[4][f"stage2_{mode}"] is not None and cues[1][f"stage2_{mode}"] is None
+    assert cues[4]["stage2_fastgen"] is None
+    assert set(doc["config"]["prompt_sha256"]) == set(de.stage2_modes(MIXED))
+    summary = json.loads(capsys.readouterr().out)
+    assert {k for k in summary if k.startswith("extrapolated")} == {
+        "extrapolated_1200_s", *(f"extrapolated_1200_s_{m}" for m in de.stage2_modes(MIXED))}
+    timing = doc["timing"]
+    assert {k for k in timing if k.startswith("extrapolated_1200_s_")} == {
+        f"extrapolated_1200_s_{m}" for m in de.stage2_modes(MIXED)}
+
+
+def test_mixed_timing_charges_no_frames_to_audio_only_modes() -> None:
+    watch = _watch(stage1_load=[10.0], stage2_load=[50.0], stage1_infer=[0.05] * 20,
+                   frame_extract=[2.0], frame_extract_cue=[0.1] * 5, stage2_av_logit_sink_infer=[0.6] * 5,
+                   stage2_audio_logit_sink_infer=[0.3] * 5, stage2_logit_infer=[0.4] * 5)
+    modes = de.stage2_modes(MIXED)
+    timing = de.build_timing(watch, modes, episode_load_s=6.0, total_cues=600, n_cues=20, n_shortlisted=5)
+    fixed = 10 + 50 + 6 * 1200 / 600
+    assert timing["extrapolated_1200_s"] == pytest.approx(fixed + 1200 * 0.05 + 300 * (0.1 + 0.6 + 0.3 + 0.4))
+    assert timing["extrapolated_1200_s_av_logit_sink"] == pytest.approx(fixed + 60 + 300 * (0.1 + 0.6))
+    assert timing["extrapolated_1200_s_logit"] == pytest.approx(fixed + 60 + 300 * (0.1 + 0.4))
+    assert timing["extrapolated_1200_s_audio_logit_sink"] == pytest.approx(fixed + 60 + 300 * 0.3)
+    # the raw estimate charges the whole extraction (2 s over 5 cues) the same way
+    assert timing["raw_extrapolated_1200_s_audio_logit_sink"] == pytest.approx(fixed + 60 * (1.0 + 1.5))
+    assert timing["raw_extrapolated_1200_s_logit"] == pytest.approx(fixed + 60 * (1.0 + 2.0 + 2.0))
+    assert timing["raw_extrapolated_1200_s"] == pytest.approx(fixed + 60 * (1.0 + 2.0 + 3.0 + 1.5 + 2.0))
+    # an all audio-only run charges no frames either
+    alone = de.build_timing(watch, ("audio_logit_sink",), episode_load_s=6.0, total_cues=600, n_cues=20,
+                            n_shortlisted=5)
+    assert alone["extrapolated_1200_s"] == alone["extrapolated_1200_s_audio_logit_sink"] == pytest.approx(
+        fixed + 60 + 300 * 0.3)
+
+
+def test_cold_verify_of_a_mixed_run(tmp_path: Path, fakes: Fakes,
+                                    subprocess_in_process: list[tuple[list[str], dict[str, str]]]) -> None:
+    directory = _long_cues(_make_episode(tmp_path))
+    out = tmp_path / "emotions.json"
+    saved = _run(directory, out, "--stage2-mode", MIXED, "--seed", "4", defaults=())
+    assert de.compare_documents(saved, saved)["passed"]
+    assert de.main(["--cold-verify", str(out)]) == 0
+    report = json.loads((tmp_path / "emotions.cold_verify.json").read_text(encoding="utf-8"))
+    assert report["passed"] and (report["n_cues"], report["n_variants"], report["n_stage2"]) == (12, 48, 12)
+    (command, _), = subprocess_in_process
+    assert de.build_parser().parse_args(command[3:]).stage2_mode == MIXED
+
+    fakes.shift = 0.001
+    assert de.main(["--cold-verify", str(out), "--out", str(tmp_path / "drift.json")]) == 1
+    drift = json.loads((tmp_path / "drift.cold_verify.json").read_text(encoding="utf-8"))
+    assert not drift["passed"] and not drift["stage2_match"]
+    assert {gid.split("#")[1] for gid in drift["mismatched_gids"]} == {
+        f"hybrid_{m}" for m in de.stage2_modes(MIXED)}
+    assert {gid.split("#")[1] for gid in drift["stage2_mismatched_gids"]} == {
+        f"stage2_{m}" for m in de.stage2_modes(MIXED)}
+
+    fresh = copy.deepcopy(saved)
+    fresh["cues"][3]["stage2_audio_logit_sink"] = None  # one mode lost on one cue
+    assert not de.compare_documents(saved, fresh)["stage2_match"]
+    fresh = copy.deepcopy(saved)
+    del fresh["cues"][3]["variants"]["hybrid_audio_logit_sink"]
+    assert not de.compare_documents(saved, fresh)["variants_match"]
+
+
+def _exclusion_files(tmp_path: Path, media: Path) -> tuple[Path, Path, Path]:
+    """Cue 2 in a clips.json, cue 3 in an emotion_detect/1 document, cues 5 and 6 in a blind_key/1 key."""
+    clips, detected, key = tmp_path / "clips.json", tmp_path / "detected.json", tmp_path / "key.json"
+    clips.write_text(json.dumps({"clips": [{"cue": 2, "episode": str(media)}]}), encoding="utf-8")
+    detected.write_text(json.dumps({"schema": "emotion_detect/1", "cues": [
+        {"cue": 3, "episode_dir": "/elsewhere", "source": {"media": str(media)}}]}), encoding="utf-8")
+    key.write_text(json.dumps({"schema": "blind_key/1", "items": {
+        # a path relative to the folder the item names
+        "c01": {"meta": {"cue": 5, "episode": media.name, "source_dir": str(media.parent)}},
+        "c02": {"cue": 6, "episode": str(media)},  # no meta: the item itself
+        "c03": {"meta": {"cue": 7, "episode": "/another/show.mkv"}}}}), encoding="utf-8")
+    return clips, detected, key
+
+
+def test_exclusions_read_every_schema(tmp_path: Path) -> None:
+    episode, rows = de.load_episode(_make_episode(tmp_path))
+    media = Path(episode["media"])
+    media.write_bytes(b"")  # a relative path is only taken next to its folder when the file is there
+    clips, detected, key = _exclusion_files(tmp_path, media)
+    assert de.load_exclusions(str(clips)) == de.load_exclusions(clips) == de.load_exclusions([clips]) == {
+        (str(media), 2)}
+    assert de.load_exclusions(detected) == {(str(media), 3)}
+    assert de.load_exclusions(key) == {(str(media), 5), (str(media), 6), ("/another/show.mkv", 7)}
+    assert de.load_exclusions(None) == de.load_exclusions([]) == set()
+    excluded = de.load_exclusions([clips, str(detected), key])
+    assert [r["cue"] for r in de.select_cues(rows, excluded=excluded)] == [1, 4, *range(7, N_CUES + 1)]
+    (tmp_path / "bad.json").write_text(json.dumps({"items": {"c01": {"meta": {"cue": 1}}}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="no episode / cue"):
+        de.load_exclusions(tmp_path / "bad.json")
+    (tmp_path / "odd.json").write_text(json.dumps({"schema": "other"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="no 'clips'"):
+        de.load_exclusions(tmp_path / "odd.json")
+
+
+def test_repeatable_exclude_clips_end_to_end(tmp_path: Path, fakes: Fakes) -> None:
+    directory = _make_episode(tmp_path)
+    media = tmp_path / f"{directory.name}.mkv"
+    media.write_bytes(b"")
+    clips, detected, key = _exclusion_files(tmp_path, media)
+    assert de.build_parser().parse_args([]).exclude_clips == []
+    doc = _run(directory, tmp_path / "out" / "o.json", "--exclude-clips", str(clips), "--exclude-clips",
+               str(detected), "--exclude-clips", str(key))
+    assert [cue["cue"] for cue in doc["cues"]] == [1, 4, *range(7, N_CUES + 1)]
+    assert doc["config"]["exclude_clips"] == [str(clips), str(detected), str(key)]
+    # a caller of ``detect`` may still give one path (str or Path) or None
+    config = {k: getattr(de.build_parser().parse_args(list(WAVE5)), k) for k in de.CONFIG_KEYS}
+    for value, cues, saved in ((str(clips), 11, [str(clips)]), (detected, 11, [str(detected)]), (None, 12, [])):
+        doc = de.detect([{"episode_dir": str(directory)}], {**config, "exclude_clips": value}, device="cpu")
+        assert len(doc["cues"]) == cues and doc["config"]["exclude_clips"] == saved
+        json.dumps(doc["config"])  # nothing but plain JSON values
+
+
+def test_check_output_path_refuses_blind_pack_and_protected_inputs(tmp_path: Path) -> None:
+    pack = tmp_path / "phase2_pack"
+    pack.mkdir()
+    (pack / "ratings.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="blind-listening"):
+        de.check_output_path(pack / "emotions.json", [])
+    with pytest.raises(ValueError, match="blind-listening"):
+        de.check_output_path(tmp_path / "ratings.json", [])
+    excl = tmp_path / "excluded.json"
+    excl.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="input file"):
+        de.check_output_path(excl, [], protected_inputs=[excl])
+    with pytest.raises(ValueError, match="STT_"):
+        de.check_output_path(tmp_path / "stt_season_20" / "out.json", [])
