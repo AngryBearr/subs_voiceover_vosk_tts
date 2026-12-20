@@ -642,6 +642,17 @@ def test_wave10_review_guards_overlap_fallback_identity_and_run_protection(tmp_p
     with pytest.raises(ValueError, match="overlapping gids"):
         w8.evaluate(manifest, d1, extra_runs_dirs=[d2], wave6_runs_dir=None)
 
+    # 1b. Non-overlapping shards with matching settings merge cleanly across --runs-dir.
+    s1, s2 = tmp_path / "s1", tmp_path / "s2"
+    r_a = run("qwen2_audio_dpo_vp4", {"p1_c01": prediction("anger")})
+    r_a["settings"] = {"prompt_sha256": "h1", "apply_base_guards": True, "min_confidence": 0.5, "seed": 42}
+    r_b = run("qwen2_audio_dpo_vp4", {"p3_c01": prediction("sad")})
+    r_b["settings"] = {"prompt_sha256": "h1", "apply_base_guards": True, "min_confidence": 0.5, "seed": 42}
+    write_json(s1 / "vp4.json", r_a)
+    write_json(s2 / "vp4.json", r_b)
+    merged = w8.evaluate(manifest, s1, extra_runs_dirs=[s2], wave6_runs_dir=None)
+    assert len(merged["arms"]["qwen2_audio_dpo_vp4"]["sources"]) == 2
+
     # 2. Wave 6 fallback with mismatched apply_base_guards does NOT block when primary covers p1/p2.
     w6_dir, w8_dir = tmp_path / "w6", tmp_path / "w8"
     w6_run = run(w8.AUDIO_ARM, {"p1_c01": prediction("anger")})
