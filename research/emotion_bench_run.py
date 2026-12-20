@@ -33,6 +33,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import hashlib
 import json
@@ -787,6 +788,79 @@ def parse_logit_emotion_distribution(logits10: Sequence[float], baseline: Mappin
             "nonspeech": False}
 
 
+# Wave 10A: VoxParadox-style multiple-choice prompts for IHP-Lab/Qwen2-Audio_PCLM_DPO.
+# Source of VP_STEM: IHP-Lab/VoxParadox (`voxparadox.json`, all 200 `emotion_recognition` items share the exact
+# question "How does the speaker feel in the recording?"). Upstream `_strip_mcq_options` cuts at "(A)" so the BERT
+# PCLM gate sees only that training stem. DPO trains the model to emit "(A): text." where "(A" .. "(J" are each a
+# single token (ids 4346..16368), so no artificial "(" prefill is used: we read "(A" .. "(J" directly at position 0.
+VP_SYSTEM_PROMPT = "You are a helpful assistant."
+VP_STEM = "How does the speaker feel in the recording?"
+VP_PREFILL = ""
+# vp4: the in-distribution 4-way VoxParadox emotion item; tokens "(A".."(D" -> canonical cores
+VP4_OPTIONS: tuple[tuple[str, str, str], ...] = (
+    ("A", "neutral", "neutral"), ("B", "joy", "happiness"), ("C", "sad", "sadness"), ("D", "anger", "anger"))
+# vp_sink: the same stem with all ten sink classes; keyed by LOGIT_DIGIT_LABELS (letter order follows the text)
+VP_SINK_OPTIONS: dict[str, tuple[str, str]] = {
+    "nonspeech": ("A", "non-speech, music, or noise only (no human voice)"),
+    "neutral": ("B", "neutral, calm, matter-of-fact, serious reporting, or ordinary conversation"),
+    "sad": ("C", "sadness, grief, crying, or heartbreak"),
+    "anger": ("D", "anger, fury, irritation, or sharp frustration"),
+    "fear": ("E", "fear, panic, terror, or acute anxiety"),
+    "joy": ("F", "joy, excitement, triumph, or warm happiness"),
+    "surprise": ("G", "surprise, shock, confusion, questioning, or sarcasm"),
+    "disgust": ("H", "disgust or revulsion"),
+    "weary": ("I", "weariness, exhaustion, or resignation"),
+    "amusement": ("J", "amusement, light laughter, or playful teasing"),
+}
+
+
+def _mcq_text(options: Sequence[tuple[str, str]]) -> str:
+    return VP_STEM + "".join(f" ({letter}): {text}." for letter, text in sorted(options))
+
+
+VP4_USER_PROMPT = _mcq_text([(letter, text) for letter, _, text in VP4_OPTIONS])
+VP_SINK_USER_PROMPT = _mcq_text(list(VP_SINK_OPTIONS.values()))
+# answer tokens in the order the parser expects: vp4 = "(A".."(D", vp_sink = LOGIT_DIGIT_LABELS order (I/J swapped
+# against the alphabet, because the text lists weariness before amusement while the digits put amusement first)
+VP_MCQ_LETTERS: dict[str, tuple[str, ...]] = {
+    "vp4": tuple(f"({letter}" for letter, _, _ in VP4_OPTIONS),
+    "vp_sink": tuple(f"({VP_SINK_OPTIONS[label][0]}" for label in LOGIT_DIGIT_LABELS),
+}
+VP_MCQ_USER_PROMPTS: dict[str, str] = {"vp4": VP4_USER_PROMPT, "vp_sink": VP_SINK_USER_PROMPT}
+
+
+def _vp_mcq_prompts(mode: str) -> tuple[str, str, str, tuple[str, ...]]:
+    """``(system prompt, user prompt, assistant prefill, answer letters in parser order)`` of a ``vp_mcq`` mode."""
+    if mode not in VP_MCQ_USER_PROMPTS:
+        raise ValueError(f"Unknown vp_mcq {mode!r}; known: {', '.join(VP_MCQ_USER_PROMPTS)}")
+    return VP_SYSTEM_PROMPT, VP_MCQ_USER_PROMPTS[mode], VP_PREFILL, VP_MCQ_LETTERS[mode]
+
+
+def parse_vp4_logit_distribution(logits4: Sequence[float], baseline: Mapping[str, Any] | None = None) -> ModelOutput:
+    """Map the next-token logits of the letters ``A..D`` (vp4) to a prediction.
+
+    Softmax over the four letters; A=neutral, B=joy, C=sad, D=anger, every other core scores 0. Ties go to the
+    earlier letter. Intensity and ``alt`` follow ``parse_logit_emotion_distribution``; vp4 has no non-speech option.
+    """
+    logits = np.asarray([float(x) for x in logits4], dtype=np.float64)
+    if logits.shape != (len(VP4_OPTIONS),) or not np.all(np.isfinite(logits)):
+        return {"core": "unknown", "intensity": None, "delivery": [], "confidence": 0.0,
+                "raw_output": f"bad_logits={list(logits4)!r}", "parse_failed": True, "nonspeech": False}
+    probs = _softmax(logits)
+    order = sorted(range(len(VP4_OPTIONS)), key=lambda i: (-float(probs[i]), i))
+    best, runner = order[0], order[1]
+    core = VP4_OPTIONS[best][1]
+    confidence = float(probs[best])
+    alt = VP4_OPTIONS[runner][1] if float(probs[runner]) >= ALT_MIN_SCORE else None
+    scores = {c: 0.0 for c in CORE_EMOTIONS}
+    scores.update({label: float(p) for (_, label, _), p in zip(VP4_OPTIONS, probs)})
+    intensity = None if core == "neutral" else intensity_from_baseline(baseline, confidence)
+    return {"core": core, "alt": alt, "intensity": intensity, "delivery": [], "confidence": confidence,
+            "scores": scores, "events": {},
+            "raw_output": f"letter={VP4_OPTIONS[best][0]}|p={confidence:.4f}", "parse_failed": False,
+            "nonspeech": False}
+
+
 def build_delivery_step_prompt(core: str) -> str:
     """Step-2 prompt: only strength and delivery tags for the emotion chosen in step 1."""
     return (
@@ -1291,6 +1365,18 @@ class ChatLLMAdapter(EmotionAdapter):
     def _input_device(self) -> str:
         return str(getattr(self.model, "device", self.device))
 
+    def _option(self, name: str, default: Any = None) -> Any:
+        return (self.spec.options or {}).get(name, default)
+
+    def _tokenizer(self) -> Any:
+        return getattr(self.processor, "tokenizer", self.processor)
+
+    def _single_token_id(self, text: str) -> int:
+        ids = list(self._tokenizer().encode(text, add_special_tokens=False))
+        if len(ids) != 1:
+            raise RuntimeError(f"{self.spec.arm_id}: {text!r} is not a single token ({ids})")
+        return int(ids[0])
+
     # modules kept in full precision under 4-bit NF4: the audio / vision encoders carry the prosody cues
     bnb_skip_modules: tuple[str, ...] = ()
 
@@ -1405,9 +1491,6 @@ class QwenOmniAdapter(ChatLLMAdapter):
 
     # --- options ---------------------------------------------------------------------------------------------
 
-    def _option(self, name: str, default: Any = None) -> Any:
-        return (self.spec.options or {}).get(name, default)
-
     def _frames(self, clip: Mapping[str, Any]) -> list[Any]:
         if not self.spec.use_images:
             return []
@@ -1445,15 +1528,6 @@ class QwenOmniAdapter(ChatLLMAdapter):
             raise ValueError(f"{self.spec.arm_id}: text_only_probe needs logit_mode, audio_mode='none' and no images")
 
     # --- tokens ----------------------------------------------------------------------------------------------
-
-    def _tokenizer(self) -> Any:
-        return getattr(self.processor, "tokenizer", self.processor)
-
-    def _single_token_id(self, text: str) -> int:
-        ids = list(self._tokenizer().encode(text, add_special_tokens=False))
-        if len(ids) != 1:
-            raise RuntimeError(f"{self.spec.arm_id}: {text!r} is not a single token ({ids})")
-        return int(ids[0])
 
     def _stop_token_ids(self) -> list[int]:
         """``<|im_end|>``, ``"\\n"``, plus any single-token merged newlines (``"\\n\\n"``, ``" \\n"``)."""
@@ -1560,7 +1634,8 @@ PCLM_PREFIXES = ("pclm.", "sound_mid_mm_projectors.")
 PCLM_HINT = ("IHP-Lab/Qwen2-Audio_PCLM_DPO needs the upstream PCLM modelling code: stock "
              "Qwen2AudioForConditionalGeneration silently drops its pclm.* / sound_mid_mm_projectors.* weights. "
              "Set PCLM_REPO=<repo path> and PCLM_MODEL_CLASS=<module>:<Class> (a from_pretrained model class that "
-             "owns those modules)")
+             "owns those modules), e.g. PCLM_REPO=models/voxparadox "
+             "PCLM_MODEL_CLASS=qwen2audio.modeling_qwen2audio:Qwen2AudioForConditionalGeneration")
 
 
 def has_pclm_weights(parameter_names: Sequence[str]) -> bool:
@@ -1586,14 +1661,119 @@ def _load_pclm_class() -> Any:
         raise RuntimeError(f"qwen2_audio_dpo refused: cannot import {target} from {repo}; {PCLM_HINT}") from exc
 
 
+PCLM_BNB_SKIP_MODULES = ("audio_tower", "multi_modal_projector", "pclm", "sound_mid_mm_projectors")
+
+
+def _pclm_compat_class(pclm_class: Any) -> Any:
+    """A subclass of the upstream PCLM model class that loads under transformers 5.x.
+
+    * ``Qwen2AudioConfig`` has no ``pad_token_id`` in 5.x, while the upstream ``__init__`` reads it;
+    * 5.x calls ``tie_weights(missing_keys=..., recompute_mapping=...)``, the upstream override takes no arguments.
+    """
+
+    class PCLMCompat(pclm_class):  # type: ignore[misc, valid-type]
+        def __init__(self, config: Any, *args: Any, **kwargs: Any) -> None:
+            if not hasattr(config, "pad_token_id"):
+                config.pad_token_id = None
+            super().__init__(config, *args, **kwargs)
+
+        def tie_weights(self, *args: Any, **kwargs: Any) -> Any:
+            return self.language_model.tie_weights(*args, **kwargs)
+
+    PCLMCompat.__name__ = PCLMCompat.__qualname__ = getattr(pclm_class, "__name__", "PCLMCompat")
+    return PCLMCompat
+
+
+class _LoaderProxy:
+    """Stands in for ``AutoModel`` / ``AutoTokenizer`` in a module: own ``from_pretrained``, the rest delegated."""
+
+    def __init__(self, target: Any, from_pretrained: Callable[..., Any]) -> None:
+        self._target = target
+        self.from_pretrained = from_pretrained
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target, name)
+
+
+def _default_device_is_meta() -> bool:
+    import torch
+
+    getter = getattr(torch, "get_default_device", None)
+    return getter is not None and torch.device(getter()).type == "meta"
+
+
+@contextlib.contextmanager
+def pclm_bert_loader_patch(pclm_class: Any) -> Any:
+    """Inside the block, the PCLM module's nested BERT loads work under transformers 5.x; restored on exit.
+
+    ``Qwen2AudioPCLM.__init__`` calls ``AutoModel.from_pretrained("prajjwal1/bert-small")``, which 5.x rejects:
+    that ``config.json`` has no ``model_type``, and the outer ``from_pretrained`` runs ``__init__`` on the meta
+    device, where a nested ``from_pretrained`` is refused. On meta an empty ``BertModel`` is built instead (the
+    checkpoint holds every ``pclm.text_encoder.*`` weight), otherwise ``BertModel.from_pretrained``. The fast
+    tokenizer conversion also fails there, so a ``ValueError`` falls back to the slow ``BertTokenizer``.
+    """
+    from transformers import BertConfig, BertModel, BertTokenizer
+
+    module = sys.modules.get(getattr(pclm_class, "__module__", ""))
+    saved = {name: getattr(module, name) for name in ("AutoModel", "AutoTokenizer")
+             if module is not None and hasattr(module, name)}
+
+    def model_from_pretrained(name: Any, *args: Any, **kwargs: Any) -> Any:
+        if "bert" in str(name).lower():
+            if _default_device_is_meta():
+                return BertModel(BertConfig.from_pretrained(name))
+            return BertModel.from_pretrained(name, *args, **kwargs)
+        return saved["AutoModel"].from_pretrained(name, *args, **kwargs)
+
+    def tokenizer_from_pretrained(name: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return saved["AutoTokenizer"].from_pretrained(name, *args, **kwargs)
+        except ValueError:
+            if "bert" not in str(name).lower():
+                raise
+            return BertTokenizer.from_pretrained(name, *args, **kwargs)
+
+    try:
+        if "AutoModel" in saved:
+            setattr(module, "AutoModel", _LoaderProxy(saved["AutoModel"], model_from_pretrained))
+        if "AutoTokenizer" in saved:
+            setattr(module, "AutoTokenizer", _LoaderProxy(saved["AutoTokenizer"], tokenizer_from_pretrained))
+        yield
+    finally:
+        for name, value in saved.items():
+            setattr(module, name, value)
+
+
+def pclm_meta_parameters(model: Any) -> list[str]:
+    """Names of PCLM parameters still on the meta device (never filled from the checkpoint)."""
+    return [name for name, param in model.named_parameters()
+            if has_pclm_weights([name]) and getattr(getattr(param, "device", None), "type", None) == "meta"]
+
+
 class Qwen2AudioAdapter(ChatLLMAdapter):
     """Qwen2-Audio-7B-Instruct (stock) or the IHP-Lab PCLM DPO fine-tune (PCLM code only), 4-bit NF4.
 
-    The audio tower and projector stay unquantised. An arm with ``options["pclm"]`` never falls back to the stock
-    class: it needs the PCLM model class and checks the loaded model really owns the PCLM modules.
+    The audio tower and projector stay unquantised (for PCLM arms also ``pclm`` and ``sound_mid_mm_projectors``).
+    An arm with ``options["pclm"]`` never falls back to the stock class: it needs the PCLM model class, loads it
+    through the transformers 5.x shims (``_pclm_compat_class``, ``pclm_bert_loader_patch``), and checks the loaded
+    model really owns the PCLM modules and none of them stayed on the meta device.
+
+    ``spec.options`` (all optional; without them the arm generates one line as before):
+
+    * ``logit_mode`` + ``logit_prompt``: the Qwen-Omni digit prompts (``0..9``) in one forward pass;
+    * ``logit_mode`` + ``vp_mcq``: ``"vp4"`` (letters ``A..D``, ``parse_vp4_logit_distribution``) or ``"vp_sink"``
+      (letters ``A..J`` in ``LOGIT_DIGIT_LABELS`` order, ``parse_logit_emotion_distribution``), the VoxParadox
+      system prompt and an assistant turn prefilled with ``"("``.
+
+    Every logit pass of a model with a PCLM gate also records the gate weights as ``events["pclm_gate_<i>"]``.
     """
 
     bnb_skip_modules = ("audio_tower", "multi_modal_projector")
+
+    def __init__(self, spec: ArmSpec, device: str = "cuda") -> None:
+        super().__init__(spec, device)
+        if (spec.options or {}).get("pclm"):
+            self.bnb_skip_modules = PCLM_BNB_SKIP_MODULES
 
     def load(self) -> None:
         pclm_class = _load_pclm_class() if self.spec.options.get("pclm") else None
@@ -1604,20 +1784,130 @@ class Qwen2AudioAdapter(ChatLLMAdapter):
         kwargs: dict[str, Any] = {"torch_dtype": torch.bfloat16, "device_map": self._device_map()}
         if self.device.startswith("cuda"):
             kwargs["quantization_config"] = self._bnb_4bit()
-        model_class = pclm_class or Qwen2AudioForConditionalGeneration
-        self.model = model_class.from_pretrained(self.spec.model_id, **kwargs).eval()
-        if pclm_class is not None and not has_pclm_weights([name for name, _ in self.model.named_parameters()]):
-            self.model = None
-            raise RuntimeError(f"qwen2_audio_dpo refused: the loaded model has no PCLM modules; {PCLM_HINT}")
+        if pclm_class is None:
+            self.model = Qwen2AudioForConditionalGeneration.from_pretrained(self.spec.model_id, **kwargs).eval()
+        else:
+            compat_cls = _pclm_compat_class(pclm_class)
+            with pclm_bert_loader_patch(pclm_class):
+                try:
+                    loaded = compat_cls.from_pretrained(self.spec.model_id, output_loading_info=True, **kwargs)
+                except TypeError:
+                    loaded = compat_cls.from_pretrained(self.spec.model_id, **kwargs)
+            model, loading_info = loaded if isinstance(loaded, tuple) and len(loaded) == 2 else (loaded, None)
+            if not has_pclm_weights([name for name, _ in model.named_parameters()]):
+                raise RuntimeError(f"qwen2_audio_dpo refused: the loaded model has no PCLM modules; {PCLM_HINT}")
+            if isinstance(loading_info, Mapping):
+                # Ignore non-persistent BERT buffers (position_ids / token_type_ids) re-created by transformers 5.x.
+                missing_pclm = [
+                    k for k in (loading_info.get("missing_keys") or [])
+                    if has_pclm_weights([k]) and not k.endswith((".position_ids", ".token_type_ids"))
+                ]
+                mismatched_pclm = [
+                    item[0] if isinstance(item, (list, tuple)) else str(item)
+                    for item in (loading_info.get("mismatched_keys") or [])
+                    if has_pclm_weights([item[0] if isinstance(item, (list, tuple)) else str(item)])
+                ]
+                if missing_pclm or mismatched_pclm:
+                    raise RuntimeError(
+                        f"qwen2_audio_dpo refused: checkpoint did not load all PCLM weights "
+                        f"(missing={missing_pclm[:3]}, mismatched={mismatched_pclm[:3]})"
+                    )
+            on_meta = pclm_meta_parameters(model)
+            if on_meta:
+                raise RuntimeError(f"qwen2_audio_dpo refused: PCLM parameters left on the meta device "
+                                   f"({len(on_meta)}, e.g. {on_meta[:3]}); the checkpoint did not fill them")
+            self.model = model.eval()
+        if hasattr(self.model, "set_llm_tokenizer"):
+            self.model.set_llm_tokenizer(self.processor.tokenizer)
+        if hasattr(self.model, "validate_pclm_weights"):
+            self.model.validate_pclm_weights()
+
+    # --- prompts ---------------------------------------------------------------------------------------------
+
+    def _check_logit_spec(self) -> None:
+        if self.spec.uses_text or self.spec.use_images:
+            raise ValueError(f"{self.spec.arm_id}: Qwen2-Audio logit_mode is audio-only (no text, no images)")
+
+    def _system_prompt(self) -> str:
+        if not self._option("logit_mode"):
+            return LLM_SYSTEM_PROMPT
+        if self._option("vp_mcq"):
+            return _vp_mcq_prompts(str(self._option("vp_mcq")))[0]
+        return logit_prompts(False, self._option("logit_prompt", "default"))[0]
+
+    def _prompt(self, clip: Mapping[str, Any]) -> str:
+        if not self._option("logit_mode"):
+            return super()._prompt(clip)
+        self._check_logit_spec()
+        if self._option("vp_mcq"):
+            return _vp_mcq_prompts(str(self._option("vp_mcq")))[1]
+        return logit_prompts(False, self._option("logit_prompt", "default"))[1]
+
+    def _prefill(self) -> str:
+        if self._option("logit_mode") and self._option("vp_mcq"):
+            return _vp_mcq_prompts(str(self._option("vp_mcq")))[2]
+        return ""
+
+    def _answer_tokens(self) -> tuple[str, ...]:
+        """The single-token answers read in logit mode, in parser order (letters or digits ``0..9``)."""
+        if self._option("vp_mcq"):
+            return _vp_mcq_prompts(str(self._option("vp_mcq")))[3]
+        return tuple(str(d) for d in range(len(LOGIT_DIGIT_LABELS)))
+
+    # --- encoding / prediction -------------------------------------------------------------------------------
 
     def _encode(self, clip: Mapping[str, Any]) -> dict[str, Any]:
         path = clip_audio_path(clip, self.spec.audio_mode)
-        conversation = [{"role": "system", "content": LLM_SYSTEM_PROMPT},
+        conversation = [{"role": "system", "content": self._system_prompt()},
                         {"role": "user", "content": [{"type": "audio", "audio_url": path},
                                                      {"type": "text", "text": self._prompt(clip)}]}]
         text = self.processor.apply_chat_template(conversation, add_generation_prompt=True, tokenize=False)
+        text += self._prefill()
         return dict(self.processor(text=text, audio=[load_wav(path)], sampling_rate=SAMPLE_RATE,
                                    return_tensors="pt", padding=True))
+
+    def _pclm_gates(self, inputs: Mapping[str, Any]) -> dict[str, float]:
+        """``pclm_gate_<i>`` of the first sample when the model has a PCLM gate (call under inference mode)."""
+        pclm = getattr(self.model, "pclm", None)
+        audio_token_id = getattr(getattr(self.model, "config", None), "audio_token_id", None)
+        if pclm is None or not hasattr(pclm, "get_gates") or audio_token_id is None:
+            return {}
+        try:
+            gates = pclm.get_gates(inputs["input_ids"], audio_token_id, self.processor.tokenizer)
+            row = gates[0] if getattr(gates, "ndim", 0) >= 2 else gates
+            raw_values = row.float().cpu().tolist()
+            if not isinstance(raw_values, list) or not raw_values:
+                raise ValueError(f"unexpected gate shape/value: {raw_values!r}")
+            values = [float(v) for v in raw_values]
+            if not all(math.isfinite(v) for v in values):
+                raise ValueError(f"non-finite PCLM gates: {values!r}")
+            return {f"pclm_gate_{i}": v for i, v in enumerate(values)}
+        except Exception as exc:  # telemetry only: never fail the clip on it
+            log.warning("%s: PCLM gate telemetry failed: %s", self.spec.arm_id, exc)
+            return {}
+
+    def _predict_logits(self, clip: Mapping[str, Any]) -> ModelOutput:
+        import torch
+
+        token_ids = [self._single_token_id(token) for token in self._answer_tokens()]
+        inputs = move_inputs(self._encode(clip), self._input_device(), getattr(self.model, "dtype", None))
+        with torch.inference_mode():
+            out = self.model(**inputs, use_cache=False)
+            gates = self._pclm_gates(inputs)
+        logits = out.logits[0, -1, token_ids].float().cpu().tolist()
+        del out, inputs
+        if self._option("vp_mcq") == "vp4":
+            pred = parse_vp4_logit_distribution(logits, clip.get("baseline"))
+        else:
+            pred = parse_logit_emotion_distribution(logits, clip.get("baseline"))
+        if gates:
+            pred["events"] = {**(pred.get("events") or {}), **gates}
+        return pred
+
+    def predict(self, clip: Mapping[str, Any]) -> ModelOutput:
+        if self._option("logit_mode"):
+            return self._predict_logits(clip)
+        return super().predict(clip)
 
 
 R1_OMNI_PROMPT = ("As an emotional recognition expert; throughout the video, which emotion conveyed by the "
@@ -1754,6 +2044,7 @@ ADAPTERS: dict[str, type[EmotionAdapter]] = {cls.__name__: cls for cls in (
 _GEMMA = "google/gemma-4-E2B-it"
 _VOXTRAL = "mistralai/Voxtral-Mini-3B-2507"
 _QWEN_OMNI = "Qwen/Qwen2.5-Omni-7B"
+_QWEN2_AUDIO_DPO = "IHP-Lab/Qwen2-Audio_PCLM_DPO"
 ARM_REGISTRY: dict[str, ArmSpec] = {spec.arm_id: spec for spec in (
     ArmSpec("cached_acoustic", "audeering/wav2vec2-large-robust-12-ft-emotion-msp-dim", "CachedAcousticAdapter"),
     ArmSpec("sensevoice_target", "FunAudioLLM/SenseVoiceSmall", "SenseVoiceAdapter"),
@@ -1811,6 +2102,13 @@ ARM_REGISTRY: dict[str, ArmSpec] = {spec.arm_id: spec for spec in (
     ArmSpec("meralion_ser_v1", "MERaLiON/MERaLiON-SER-v1", "MeralionSerAdapter"),
     ArmSpec("qwen2_audio_dpo", "IHP-Lab/Qwen2-Audio_PCLM_DPO", "Qwen2AudioAdapter", options={"pclm": True}),
     ArmSpec("qwen2_audio_stock", "Qwen/Qwen2-Audio-7B-Instruct", "Qwen2AudioAdapter"),
+    # Wave 10A: the PCLM DPO fine-tune scored in one forward pass: the Qwen-Omni sink digits, and VoxParadox MCQs
+    ArmSpec("qwen2_audio_dpo_logit_sink", _QWEN2_AUDIO_DPO, "Qwen2AudioAdapter", audio_mode="target",
+            use_images=False, options={"pclm": True, "logit_mode": True, "logit_prompt": "sink"}),
+    ArmSpec("qwen2_audio_dpo_vp4", _QWEN2_AUDIO_DPO, "Qwen2AudioAdapter", audio_mode="target",
+            use_images=False, options={"pclm": True, "logit_mode": True, "vp_mcq": "vp4"}),
+    ArmSpec("qwen2_audio_dpo_vp_sink", _QWEN2_AUDIO_DPO, "Qwen2AudioAdapter", audio_mode="target",
+            use_images=False, options={"pclm": True, "logit_mode": True, "vp_mcq": "vp_sink"}),
     ArmSpec("r1_omni_05b", "StarJiaxing/R1-Omni-0.5B", "R1OmniAdapter", modalities=("audio", "video"),
             audio_mode="context", env="r1_omni"),
 )}
@@ -2051,7 +2349,12 @@ def arm_prompt_sha256(spec: ArmSpec) -> str | None:
         cls = ADAPTERS.get(spec.adapter)
         if cls is None or not issubclass(cls, ChatLLMAdapter):
             return None
-        if spec.options.get("logit_mode"):
+        if spec.options.get("logit_mode") and spec.options.get("vp_mcq"):
+            # Wave 10A: VoxParadox MCQ arms hash their own system / user prompt, the prefill and the mode
+            mode = str(spec.options["vp_mcq"])
+            system, user, prefill, letters = _vp_mcq_prompts(mode)
+            parts = (system, user, "prefill=" + prefill, "vp_mcq=" + mode, "letters=" + ",".join(letters))
+        elif spec.options.get("logit_mode"):
             step2 = build_delivery_step_prompt("{core}") if spec.options.get("two_step_delivery") else ""
             # the AV default arm hashes exactly as before: (LLM_SYSTEM_PROMPT, LOGIT_TASK_PROMPT, step2)
             system, task = logit_prompts(bool(spec.use_images), spec.options.get("logit_prompt", "default"))

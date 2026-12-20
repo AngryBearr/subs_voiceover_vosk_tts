@@ -411,7 +411,8 @@ def test_registry_specs() -> None:
                 "qwen25_omni_7b_av_text", "qwen25_omni_7b_av_logit", "qwen25_omni_7b_av_logit_2step",
                 "qwen25_omni_7b_av_fastgen", "qwen2_audio_dpo", "qwen2_audio_stock", "r1_omni_05b",
                 "qwen25_omni_7b_audio_logit", "qwen25_omni_7b_audio_logit_sink", "qwen25_omni_7b_av_logit_sink",
-                "qwen25_omni_7b_audio_logit_sink_ctx", "meralion_ser_v1", *WAVE8_ARMS, *WAVE9_ARMS}
+                "qwen25_omni_7b_audio_logit_sink_ctx", "meralion_ser_v1", *WAVE8_ARMS, *WAVE9_ARMS,
+                *WAVE10A_ARMS}
     assert set(ebr.ARM_REGISTRY) == expected
     for spec in ebr.ARM_REGISTRY.values():
         assert spec.adapter in ebr.ADAPTERS and spec.audio_mode in ebr.AUDIO_MODES
@@ -1338,7 +1339,7 @@ PRE_WAVE8_HASHES: dict[str, str | None] = {
 
 
 def test_pre_wave8_arm_hashes_unchanged() -> None:
-    assert set(PRE_WAVE8_HASHES) | set(WAVE8_ARMS) | set(WAVE9_ARMS) == set(ebr.ARM_REGISTRY)
+    assert set(PRE_WAVE8_HASHES) | set(WAVE8_ARMS) | set(WAVE9_ARMS) | set(WAVE10A_ARMS) == set(ebr.ARM_REGISTRY)
     for arm, expected in PRE_WAVE8_HASHES.items():
         assert ebr.arm_prompt_sha256(ebr.ARM_REGISTRY[arm]) == expected, arm
 
@@ -1614,7 +1615,8 @@ def _rms(x: np.ndarray) -> float:
 
 
 def test_pre_wave9_hashes_unchanged() -> None:
-    assert set(PRE_WAVE8_HASHES) | set(PRE_WAVE9_WAVE8_HASHES) | set(WAVE9_ARMS) == set(ebr.ARM_REGISTRY)
+    assert set(PRE_WAVE8_HASHES) | set(PRE_WAVE9_WAVE8_HASHES) | set(WAVE9_ARMS) | set(WAVE10A_ARMS) == set(
+        ebr.ARM_REGISTRY)
     for arm, expected in {**PRE_WAVE8_HASHES, **PRE_WAVE9_WAVE8_HASHES}.items():
         assert ebr.arm_prompt_sha256(ebr.ARM_REGISTRY[arm]) == expected, arm
 
@@ -1797,3 +1799,524 @@ def test_qwen_encode_rejects_unknown_transform(tmp_path: Path) -> None:
                        options={"logit_mode": True, "logit_prompt": "sink_mumble", "audio_transform": "lp9000"})
     with pytest.raises(ValueError, match="audio_transform"):
         _encode_audio(tmp_path, spec, _chirp(0.2))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Wave 10A: IHP-Lab/Qwen2-Audio_PCLM_DPO in one forward pass (sink digits, VoxParadox MCQs) + transformers 5.x shims
+
+WAVE10A_ARMS = ("qwen2_audio_dpo_logit_sink", "qwen2_audio_dpo_vp4", "qwen2_audio_dpo_vp_sink")
+
+# arm_prompt_sha256 of every one of the 32 arms before Wave 10A (checked against the committed Wave 9 module)
+PRE_WAVE10A_HASHES: dict[str, str | None] = {
+    **PRE_WAVE8_HASHES, **PRE_WAVE9_WAVE8_HASHES,
+    "qwen25_omni_7b_audio_mumble_lp500": "3b482e569b44f8eec55d411280d042a59bc95d3a6105219968f935b2b8c296ea",
+    "qwen25_omni_7b_audio_mumble_rev80": "66c6de744ded4f80363b6e90b438721a793d8bfd959815bafea96e2f717454fa",
+    "qwen25_omni_7b_audio_mumble_rev120": "fef61f28391a36f7264b836f944095464fa9b3d3ce9abcaaf79781b714734cd7",
+}
+WAVE10A_HASHES = {
+    "qwen2_audio_dpo_logit_sink": "ea2057df0a6a9547205885b19a247ce2db8e891c15e27dca851536055482cec7",
+    "qwen2_audio_dpo_vp4": "d63a5d1e661a68d1259ad7dfe9ab009767ad41838a105a1f5424c3ddda4856c8",
+    "qwen2_audio_dpo_vp_sink": "6008567e64aa14158782a1ec07859cd91808dedb5bbc6947fad10d9a6138566b",
+}
+VP4_TEXT = ("How does the speaker feel in the recording? (A): neutral. (B): happiness. (C): sadness. "
+            "(D): anger.")
+VP_SINK_TEXT = (
+    "How does the speaker feel in the recording? (A): non-speech, music, or noise only (no human voice). "
+    "(B): neutral, calm, matter-of-fact, serious reporting, or ordinary conversation. (C): sadness, grief, "
+    "crying, or heartbreak. (D): anger, fury, irritation, or sharp frustration. (E): fear, panic, terror, or "
+    "acute anxiety. (F): joy, excitement, triumph, or warm happiness. (G): surprise, shock, confusion, "
+    "questioning, or sarcasm. (H): disgust or revulsion. (I): weariness, exhaustion, or resignation. "
+    "(J): amusement, light laughter, or playful teasing.")
+
+
+def test_pre_wave10a_hashes_unchanged() -> None:
+    assert len(PRE_WAVE10A_HASHES) == 32
+    assert set(PRE_WAVE10A_HASHES) | set(WAVE10A_ARMS) == set(ebr.ARM_REGISTRY)
+    for arm, expected in PRE_WAVE10A_HASHES.items():
+        assert ebr.arm_prompt_sha256(ebr.ARM_REGISTRY[arm]) == expected, arm
+    assert PRE_WAVE10A_HASHES["qwen2_audio_dpo"] == _GEN  # the old generation arm is untouched
+
+
+def test_wave10a_registry_specs() -> None:
+    for arm in WAVE10A_ARMS:
+        spec = ebr.ARM_REGISTRY[arm]
+        assert spec.model_id == "IHP-Lab/Qwen2-Audio_PCLM_DPO" and spec.adapter == "Qwen2AudioAdapter"
+        assert spec.audio_mode == "target" and not spec.use_images and not spec.uses_text
+        assert spec.options["pclm"] is True and spec.options["logit_mode"] is True
+    assert ebr.ARM_REGISTRY["qwen2_audio_dpo_logit_sink"].options == {"pclm": True, "logit_mode": True,
+                                                                     "logit_prompt": "sink"}
+    assert ebr.ARM_REGISTRY["qwen2_audio_dpo_vp4"].options == {"pclm": True, "logit_mode": True, "vp_mcq": "vp4"}
+    assert ebr.ARM_REGISTRY["qwen2_audio_dpo_vp_sink"].options == {"pclm": True, "logit_mode": True,
+                                                                  "vp_mcq": "vp_sink"}
+
+
+def test_wave10a_hashes_distinct_and_frozen() -> None:
+    hashes = {arm: ebr.arm_prompt_sha256(ebr.ARM_REGISTRY[arm]) for arm in WAVE10A_ARMS}
+    assert hashes == WAVE10A_HASHES
+    assert all(isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h) for h in hashes.values())
+    assert len(set(hashes.values())) == 3
+    # the sink arm reads exactly the Qwen-Omni audio sink prompt: apples-to-apples with that arm
+    assert hashes["qwen2_audio_dpo_logit_sink"] == PRE_WAVE10A_HASHES["qwen25_omni_7b_audio_logit_sink"]
+    older = {h for arm, h in PRE_WAVE10A_HASHES.items() if arm != "qwen25_omni_7b_audio_logit_sink"
+             and arm != "qwen25_omni_7b_audio_logit_sink_ctx"}
+    assert hashes["qwen2_audio_dpo_vp4"] not in older and hashes["qwen2_audio_dpo_vp_sink"] not in older
+    vp4 = "\0".join((ebr.VP_SYSTEM_PROMPT, VP4_TEXT, "prefill=", "vp_mcq=vp4", "letters=(A,(B,(C,(D"))
+    assert hashes["qwen2_audio_dpo_vp4"] == hashlib.sha256(vp4.encode()).hexdigest()
+    # every hashed piece matters: another prefill or mode gives another hash
+    spec = ebr.ARM_REGISTRY["qwen2_audio_dpo_vp4"]
+    swapped = ebr.ArmSpec("x", spec.model_id, spec.adapter, options={**spec.options, "vp_mcq": "vp_sink"})
+    assert ebr.arm_prompt_sha256(swapped) == hashes["qwen2_audio_dpo_vp_sink"]
+
+
+def test_vp_mcq_prompts_text_and_letters() -> None:
+    assert ebr._vp_mcq_prompts("vp4") == ("You are a helpful assistant.", VP4_TEXT, "", ("(A", "(B", "(C", "(D"))
+    system, user, prefill, letters = ebr._vp_mcq_prompts("vp_sink")
+    assert (system, user, prefill) == ("You are a helpful assistant.", VP_SINK_TEXT, "")
+    # parser order = LOGIT_DIGIT_LABELS: nonspeech, neutral, sad, anger, fear, joy, surprise, disgust, amusement, weary
+    assert letters == ("(A", "(B", "(C", "(D", "(E", "(F", "(G", "(H", "(J", "(I")
+    assert ebr.LOGIT_DIGIT_LABELS[8] == "amusement" and ebr.LOGIT_DIGIT_LABELS[9] == "weary"
+    assert "(J): amusement" in user and "(I): weariness" in user
+    # upstream _strip_mcq_options cuts at "(A)": the PCLM gate sees the exact training stem
+    for text in (VP4_TEXT, VP_SINK_TEXT):
+        assert text.partition("(A)")[0].rstrip() == "How does the speaker feel in the recording?"
+    with pytest.raises(ValueError, match="vp_mcq"):
+        ebr._vp_mcq_prompts("vp9")
+
+
+def test_parse_vp4_argmax_scores_and_intensity() -> None:
+    out = ebr.parse_vp4_logit_distribution([0.0, 0.0, 0.0, 4.0], {"z_rms": 3.0})
+    assert out["core"] == "anger" and out["intensity"] == 3 and not out["parse_failed"] and not out["nonspeech"]
+    assert set(out["scores"]) == set(CORE_EMOTIONS)
+    assert sum(out["scores"].values()) == pytest.approx(1.0)
+    assert all(out["scores"][c] == 0.0 for c in CORE_EMOTIONS if c not in ("neutral", "joy", "sad", "anger"))
+    assert out["confidence"] == pytest.approx(math.exp(4) / (math.exp(4) + 3))
+    joy = ebr.parse_vp4_logit_distribution([0.0, 2.0, 1.5, -5.0])
+    assert joy["core"] == "joy" and joy["alt"] == "sad"
+    assert joy["intensity"] == ebr.intensity_from_baseline(None, joy["confidence"])
+    neutral = ebr.parse_vp4_logit_distribution([3.0, 0.0, 0.0, 0.0], {"z_rms": 3.0})
+    assert neutral["core"] == "neutral" and neutral["intensity"] is None
+    tie = ebr.parse_vp4_logit_distribution([0.0, 1.0, 1.0, 0.0])
+    assert tie["core"] == "joy"  # ties go to the earlier letter
+    assert ebr.parse_vp4_logit_distribution([1.0, 1.0, 1.0, 1.0])["core"] == "neutral"
+
+
+@pytest.mark.parametrize("logits", [[0.0, float("nan"), 0.0, 0.0], [0.0, 0.0, float("inf"), 0.0],
+                                    [0.0, 0.0, 0.0], [0.0] * 10])
+def test_parse_vp4_bad_logits(logits: list[float]) -> None:
+    out = ebr.parse_vp4_logit_distribution(logits)
+    assert out["parse_failed"] and out["core"] == "unknown" and out["confidence"] == 0.0
+
+
+def _letter_logits(mode: str, **by_letter: float) -> list[float]:
+    """Logits in parser order of ``mode``, 0.0 except the given letters (A..J or (A..(J)."""
+    tokens = ebr._vp_mcq_prompts(mode)[3]
+    return [float(by_letter.get(tok.lstrip("("), by_letter.get(tok, 0.0))) for tok in tokens]
+
+
+def test_vp_sink_letters_through_digit_parser() -> None:
+    nonspeech = ebr.parse_logit_emotion_distribution(_letter_logits("vp_sink", A=5.0))
+    assert nonspeech["nonspeech"] and nonspeech["core"] == "neutral"
+    amused = ebr.parse_logit_emotion_distribution(_letter_logits("vp_sink", J=5.0), {"z_f0": 1.5})
+    assert amused["core"] == "amusement" and amused["intensity"] == 2
+    weary = ebr.parse_logit_emotion_distribution(_letter_logits("vp_sink", I=5.0))
+    assert weary["core"] == "weary"
+    assert ebr.parse_logit_emotion_distribution(_letter_logits("vp_sink", D=5.0))["core"] == "anger"
+    assert ebr.parse_logit_emotion_distribution(_letter_logits("vp_sink", G=5.0))["core"] == "surprise"
+    bad = _letter_logits("vp_sink", B=1.0)
+    bad[3] = float("nan")
+    assert ebr.parse_logit_emotion_distribution(bad)["parse_failed"]
+
+
+class _Qwen2AudioProcessor:
+    """Records the conversation, the rendered text and the audio given to a Qwen2-Audio processor."""
+
+    TEMPLATE = "<|im_start|>assistant\n"
+
+    def __init__(self) -> None:
+        self.tokenizer = _LetterTokenizer()
+        self.seen: dict[str, Any] = {}
+
+    def apply_chat_template(self, conversation: list[dict[str, Any]], *, add_generation_prompt: bool,
+                            tokenize: bool) -> str:
+        assert add_generation_prompt is True and tokenize is False
+        self.seen["conversation"] = conversation
+        return "CHAT" + self.TEMPLATE
+
+    def __call__(self, *, text: str, audio: list[Any], sampling_rate: int, **_: Any) -> dict[str, Any]:
+        self.seen.update(text=text, audio=audio, sampling_rate=sampling_rate)
+        return {"input_ids": [[1]]}
+
+
+class _LetterTokenizer(_FakeTokenizer):
+    VOCAB = {**_FakeTokenizer.VOCAB, **{f"({chr(ord('A') + i)}": 40 + i for i in range(10)}}
+
+
+@pytest.mark.parametrize("arm,system,user,prefill", [
+    ("qwen2_audio_dpo_logit_sink", ebr.LLM_AUDIO_SYSTEM_PROMPT, ebr.LOGIT_SINK_AUDIO_TASK_PROMPT, ""),
+    ("qwen2_audio_dpo_vp4", "You are a helpful assistant.", VP4_TEXT, ""),
+    ("qwen2_audio_dpo_vp_sink", "You are a helpful assistant.", VP_SINK_TEXT, ""),
+    ("qwen2_audio_dpo", ebr.LLM_SYSTEM_PROMPT, None, ""),
+])
+def test_qwen2_audio_encode(tmp_path: Path, arm: str, system: str, user: str | None, prefill: str) -> None:
+    wav = _sine(220.0, 0.5)
+    sf.write(tmp_path / "t.wav", wav, RATE, subtype="FLOAT")
+    adapter = ebr.make_adapter(arm, "cpu")
+    adapter.processor = processor = _Qwen2AudioProcessor()
+    adapter._encode({"cue": 1, "target": str(tmp_path / "t.wav"), "context": "unused.wav"})
+    seen = processor.seen
+    sys_turn, user_turn = seen["conversation"]
+    assert sys_turn == {"role": "system", "content": system}
+    assert user_turn["content"][0] == {"type": "audio", "audio_url": str(tmp_path / "t.wav")}
+    text = user_turn["content"][1]["text"]
+    if user is None:
+        assert "core=<label>" in text  # the old generation arm keeps its prompt
+    else:
+        assert text == user
+    if arm in ("qwen2_audio_dpo_vp4", "qwen2_audio_dpo_vp_sink"):
+        assert text.startswith("How does the speaker feel in the recording? (A): ")
+    assert seen["text"] == "CHAT" + _Qwen2AudioProcessor.TEMPLATE + prefill
+    assert seen["sampling_rate"] == ebr.SAMPLE_RATE and len(seen["audio"]) == 1
+    assert np.array_equal(seen["audio"][0], ebr.load_wav(tmp_path / "t.wav"))
+
+
+def test_qwen2_audio_logit_mode_rejects_text_or_images() -> None:
+    spec = ebr.ArmSpec("x", "IHP-Lab/Qwen2-Audio_PCLM_DPO", "Qwen2AudioAdapter", modalities=("audio", "text"),
+                       uses_text=True, options={"pclm": True, "logit_mode": True, "vp_mcq": "vp4"})
+    with pytest.raises(ValueError, match="audio-only"):
+        ebr.Qwen2AudioAdapter(spec, "cpu")._prompt({"cue": 1})
+
+
+class _FakePclm:
+    def __init__(self, gates: list[float]) -> None:
+        self.gates = gates
+        self.calls: list[tuple[Any, ...]] = []
+
+    def get_gates(self, input_ids: Any, audio_token_id: int, tokenizer: Any) -> Any:
+        import torch
+
+        self.calls.append((input_ids.tolist(), audio_token_id, tokenizer, torch.is_inference_mode_enabled()))
+        return torch.tensor([self.gates])
+
+
+def _fake_qwen2(arm: str, monkeypatch: pytest.MonkeyPatch, logit_by_id: dict[int, float],
+                pclm: _FakePclm | None = None) -> ebr.Qwen2AudioAdapter:
+    torch = pytest.importorskip("torch")
+
+    class Model:
+        dtype = None
+        device = "cpu"
+        config = type("Cfg", (), {"audio_token_id": 151646})()
+
+        def __init__(self) -> None:
+            self.forward_kwargs: list[dict[str, Any]] = []
+            if pclm is not None:
+                self.pclm = pclm
+
+        def generate(self, *_: Any, **__: Any) -> Any:
+            raise AssertionError("logit mode must not call generate()")
+
+        def __call__(self, input_ids: Any, **kwargs: Any) -> Any:
+            self.forward_kwargs.append(dict(kwargs))
+            logits = torch.full((1, input_ids.shape[1], 200), -50.0)
+            for token_id, value in logit_by_id.items():
+                logits[0, -1, token_id] = value
+            return type("Out", (), {"logits": logits})()
+
+    adapter = ebr.make_adapter(arm, "cpu")
+    assert isinstance(adapter, ebr.Qwen2AudioAdapter)
+    adapter.model, adapter.processor = Model(), _Qwen2AudioProcessor()
+    monkeypatch.setattr(adapter, "_encode", lambda clip: {"input_ids": torch.tensor([[1, 2, 3]])})
+    return adapter
+
+
+def test_qwen2_audio_vp4_one_forward_reads_letters(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A..D are ids 40..43; a huge digit / other-letter logit must be ignored
+    adapter = _fake_qwen2("qwen2_audio_dpo_vp4", monkeypatch,
+                          {40: 0.0, 41: 0.0, 42: 3.0, 43: 1.0, 15: 99.0, 44: 99.0})
+    out = adapter.predict({"cue": 1, "baseline": {"z_rms": 0.5}})
+    assert out["core"] == "sad" and out["intensity"] == 1 and out["alt"] is None
+    expected = ebr.parse_vp4_logit_distribution([0.0, 0.0, 3.0, 1.0], {"z_rms": 0.5})
+    assert out["scores"] == pytest.approx(expected["scores"])
+    assert adapter.model.forward_kwargs == [{"use_cache": False}]
+    assert not any(k.startswith("pclm_gate_") for k in out.get("events") or {})
+
+
+def test_qwen2_audio_vp_sink_reads_letters_in_digit_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    # J (id 49) is amusement, digit slot 8; I (id 48) is weary, digit slot 9
+    adapter = _fake_qwen2("qwen2_audio_dpo_vp_sink", monkeypatch, {**{40 + i: 0.0 for i in range(10)}, 49: 5.0})
+    out = adapter.predict({"cue": 1})
+    assert out["core"] == "amusement" and adapter.model.forward_kwargs == [{"use_cache": False}]
+    adapter = _fake_qwen2("qwen2_audio_dpo_vp_sink", monkeypatch, {**{40 + i: 0.0 for i in range(10)}, 40: 5.0})
+    assert adapter.predict({"cue": 1})["nonspeech"] is True
+
+
+def test_qwen2_audio_logit_sink_reads_digits_and_records_gates(monkeypatch: pytest.MonkeyPatch) -> None:
+    pclm = _FakePclm([0.1, 0.2, 0.3, 0.25, 0.15])
+    digits = {15 + d: 0.0 for d in range(10)}
+    adapter = _fake_qwen2("qwen2_audio_dpo_logit_sink", monkeypatch, {**digits, 18: 6.0, 40: 99.0}, pclm)
+    out = adapter.predict({"cue": 1})
+    assert out["core"] == "anger" and adapter.model.forward_kwargs == [{"use_cache": False}]
+    (call,) = pclm.calls
+    assert call[0] == [[1, 2, 3]] and call[1] == 151646 and call[2] is adapter.processor.tokenizer and call[3]
+    gates = {k: v for k, v in out["events"].items() if k.startswith("pclm_gate_")}
+    assert gates == pytest.approx({f"pclm_gate_{i}": g for i, g in enumerate(pclm.gates)})
+    assert out["events"]["speech"] > 0.9  # the digit parser's own events stay
+    final = ebr.finalize_prediction({"cue": 1}, out)
+    assert final["raw"]["events"]["pclm_gate_2"] == pytest.approx(0.3)
+
+
+def test_qwen2_audio_gate_failure_is_only_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch = pytest.importorskip("torch")
+
+    class Broken(_FakePclm):
+        def get_gates(self, *_: Any) -> Any:
+            raise RuntimeError("boom")
+
+    class NanGates(_FakePclm):
+        def get_gates(self, *_: Any) -> Any:
+            return torch.tensor([[0.5, float("nan")]])
+
+    class OneDGates(_FakePclm):
+        def get_gates(self, *_: Any) -> Any:
+            return torch.tensor([0.25, 0.75])
+
+    adapter = _fake_qwen2("qwen2_audio_dpo_vp4", monkeypatch, {40: 2.0, 41: 0.0, 42: 0.0, 43: 0.0}, Broken([]))
+    out = adapter.predict({"cue": 1})
+    assert out["core"] == "neutral" and not any(k.startswith("pclm_gate_") for k in out["events"])
+
+    adapter_nan = _fake_qwen2("qwen2_audio_dpo_vp4", monkeypatch, {40: 2.0, 41: 0.0, 42: 0.0, 43: 0.0}, NanGates([]))
+    out_nan = adapter_nan.predict({"cue": 1})
+    assert out_nan["core"] == "neutral" and not any(k.startswith("pclm_gate_") for k in out_nan["events"])
+
+    adapter_1d = _fake_qwen2("qwen2_audio_dpo_vp4", monkeypatch, {40: 2.0, 41: 0.0, 42: 0.0, 43: 0.0}, OneDGates([]))
+    out_1d = adapter_1d.predict({"cue": 1})
+    assert out_1d["events"]["pclm_gate_0"] == pytest.approx(0.25)
+    assert out_1d["events"]["pclm_gate_1"] == pytest.approx(0.75)
+
+
+def test_qwen2_audio_generation_arm_still_generates(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch = pytest.importorskip("torch")
+    adapter = ebr.make_adapter("qwen2_audio_dpo", "cpu")
+
+    class Cfg:
+        do_sample, temperature, top_p, top_k, num_beams, max_new_tokens = False, None, None, None, 1, 8
+
+    class Model:
+        generation_config = Cfg()
+        dtype = None
+        device = "cpu"
+
+        def generate(self, input_ids: Any, **_: Any) -> Any:
+            return torch.cat([input_ids, torch.tensor([[7]])], dim=1)
+
+        def __call__(self, *_: Any, **__: Any) -> Any:
+            raise AssertionError("the generation arm has no logit pass")
+
+    adapter.model, adapter.processor = Model(), _FakeProcessor(["core=joy|int=2|del=none|conf=0.7"])
+    monkeypatch.setattr(adapter, "_encode", lambda clip: {"input_ids": torch.tensor([[1, 2]])})
+    assert adapter.predict({"cue": 1})["core"] == "joy"
+
+
+# --- load(): transformers 5.x compat shims -------------------------------------------------------------------
+
+
+def _install_fake_pclm(monkeypatch: pytest.MonkeyPatch, *, meta_param: bool = False) -> dict[str, Any]:
+    """A fake upstream module + PCLM model class that hits all three transformers 5.x issues during load."""
+    import sys
+    import types
+
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    seen: dict[str, Any] = {"bert_models": [], "bert_tokenizers": [], "auto_calls": [], "tie": []}
+    module = types.ModuleType("fake_voxparadox_modeling")
+
+    class AutoModel:
+        @staticmethod
+        def from_pretrained(name: str, *_: Any, **__: Any) -> Any:
+            seen["auto_calls"].append(("model", name))
+            raise ValueError("config.json has no model_type")
+
+        @staticmethod
+        def from_config(config: Any) -> str:
+            seen["auto_calls"].append(("from_config", config))
+            return "audio_tower"
+
+    class AutoTokenizer:
+        @staticmethod
+        def from_pretrained(name: str, *_: Any, **__: Any) -> Any:
+            seen["auto_calls"].append(("tokenizer", name))
+            if "bert" in name:
+                raise ValueError("fast tokenizer conversion failed")
+            return "llm_tokenizer"
+
+    class FakeBertConfig:
+        @staticmethod
+        def from_pretrained(name: str) -> str:
+            return f"config:{name}"
+
+    class FakeBertModel:
+        def __init__(self, config: Any) -> None:
+            seen["bert_models"].append(("init", config, torch.get_default_device().type))
+
+        @staticmethod
+        def from_pretrained(name: str, *_: Any, **__: Any) -> str:
+            seen["bert_models"].append(("from_pretrained", name))
+            return "bert"
+
+    class FakeBertTokenizer:
+        @staticmethod
+        def from_pretrained(name: str, *_: Any, **__: Any) -> str:
+            seen["bert_tokenizers"].append(name)
+            return "bert_tokenizer"
+
+    class LanguageModel:
+        def tie_weights(self, *args: Any, **kwargs: Any) -> None:
+            seen["tie"].append((args, kwargs))
+
+    class Param:
+        def __init__(self, device: str) -> None:
+            self.device = torch.device(device)
+
+    class UpstreamModel:  # mimics modeling_qwen2audio.Qwen2AudioForConditionalGeneration
+        def __init__(self, config: Any) -> None:
+            self.pad_token_id = config.pad_token_id if config.pad_token_id is not None else -1
+            self.config = config
+            self.audio_tower = module.AutoModel.from_config("audio_cfg")
+            self.text_encoder = module.AutoModel.from_pretrained("prajjwal1/bert-small")
+            self.bert_tokenizer = module.AutoTokenizer.from_pretrained("prajjwal1/bert-small")
+            self.language_model = LanguageModel()
+            self.calls: list[Any] = []
+
+        def tie_weights(self) -> None:  # the upstream 0-argument override
+            raise AssertionError("transformers 5.x passes arguments here")
+
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kwargs: Any) -> Any:
+            seen["from_pretrained"] = (cls, model_id, kwargs)
+            config = types.SimpleNamespace(audio_token_id=151646)  # no pad_token_id, like 5.x Qwen2AudioConfig
+            with torch.device("meta"):
+                model = cls(config)
+            model.tie_weights(missing_keys=set(), recompute_mapping=False)
+            return model
+
+        def named_parameters(self) -> list[tuple[str, Any]]:
+            return [("language_model.layers.0.w", Param("cpu")), ("pclm.gate_mlp.0.weight", Param("cpu")),
+                    ("pclm.text_encoder.embeddings.weight", Param("meta" if meta_param else "cpu")),
+                    ("sound_mid_mm_projectors.5.linear.weight", Param("cpu"))]
+
+        def eval(self) -> Any:
+            return self
+
+        def set_llm_tokenizer(self, tokenizer: Any) -> None:
+            self.calls.append(("set_llm_tokenizer", tokenizer))
+
+        def validate_pclm_weights(self) -> None:
+            self.calls.append(("validate_pclm_weights",))
+
+    UpstreamModel.__module__ = module.__name__
+    module.AutoModel, module.AutoTokenizer, module.UpstreamModel = AutoModel, AutoTokenizer, UpstreamModel
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(ebr, "_load_pclm_class", lambda: UpstreamModel)
+    monkeypatch.setattr(transformers, "BertConfig", FakeBertConfig)
+    monkeypatch.setattr(transformers, "BertModel", FakeBertModel)
+    monkeypatch.setattr(transformers, "BertTokenizer", FakeBertTokenizer)
+    processor = types.SimpleNamespace(tokenizer="qwen_tokenizer")
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", lambda *_a, **_k: processor)
+    seen.update(module=module, AutoModel=AutoModel, AutoTokenizer=AutoTokenizer, upstream=UpstreamModel)
+    return seen
+
+
+def test_qwen2_audio_pclm_load_compat(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _install_fake_pclm(monkeypatch)
+    adapter = ebr.make_adapter("qwen2_audio_dpo_vp4", "cpu")
+    adapter.load()
+    model = adapter.model
+    cls, model_id, kwargs = seen["from_pretrained"]
+    assert issubclass(cls, seen["upstream"]) and cls is not seen["upstream"] and model_id == adapter.spec.model_id
+    assert "quantization_config" not in kwargs  # cpu: no 4-bit
+    assert model.config.pad_token_id is None and model.pad_token_id == -1  # 1. pad_token_id default
+    assert seen["tie"] == [((), {"missing_keys": set(), "recompute_mapping": False})]  # 2. tie_weights(*a, **kw)
+    # 3. nested BERT loads: empty BertModel on meta, slow tokenizer fallback, from_config passes through
+    assert seen["bert_models"] == [("init", "config:prajjwal1/bert-small", "meta")]
+    assert seen["bert_tokenizers"] == ["prajjwal1/bert-small"]
+    assert model.audio_tower == "audio_tower" and model.text_encoder is not None
+    assert ("model", "prajjwal1/bert-small") not in seen["auto_calls"]
+    assert model.calls == [("set_llm_tokenizer", "qwen_tokenizer"), ("validate_pclm_weights",)]
+    # the patch is scoped to from_pretrained: the module gets its own loaders back
+    assert seen["module"].AutoModel is seen["AutoModel"] and seen["module"].AutoTokenizer is seen["AutoTokenizer"]
+
+
+def test_pclm_bert_patch_off_meta_and_non_bert(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _install_fake_pclm(monkeypatch)
+    module = seen["module"]
+    with ebr.pclm_bert_loader_patch(seen["upstream"]):
+        assert module.AutoModel.from_pretrained("prajjwal1/bert-small") == "bert"
+        with pytest.raises(ValueError, match="model_type"):
+            module.AutoModel.from_pretrained("some/other-model")
+        assert module.AutoTokenizer.from_pretrained("Qwen/Qwen2-Audio") == "llm_tokenizer"
+        assert module.AutoModel.from_config("x") == "audio_tower"
+    assert seen["bert_models"] == [("from_pretrained", "prajjwal1/bert-small")]
+    assert module.AutoModel is seen["AutoModel"]
+    with pytest.raises(RuntimeError, match="inside"):
+        with ebr.pclm_bert_loader_patch(seen["upstream"]):
+            raise RuntimeError("inside")
+    assert module.AutoModel is seen["AutoModel"] and module.AutoTokenizer is seen["AutoTokenizer"]
+
+
+def test_qwen2_audio_pclm_load_refuses_meta_params(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_pclm(monkeypatch, meta_param=True)
+    adapter = ebr.make_adapter("qwen2_audio_dpo_logit_sink", "cpu")
+    with pytest.raises(RuntimeError, match="meta device"):
+        adapter.load()
+    assert adapter.model is None
+
+
+def test_qwen2_audio_pclm_load_refuses_missing_pclm_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _install_fake_pclm(monkeypatch)
+    orig = seen["upstream"].from_pretrained
+
+    @classmethod  # type: ignore[misc]
+    def missing_weight(cls: Any, model_id: str, **kwargs: Any) -> Any:
+        model = orig.__func__(cls, model_id, **kwargs)
+        return model, {"missing_keys": ["pclm.gate_mlp.0.weight"], "mismatched_keys": []}
+
+    monkeypatch.setattr(seen["upstream"], "from_pretrained", missing_weight)
+    with pytest.raises(RuntimeError, match="PCLM weights"):
+        ebr.make_adapter("qwen2_audio_dpo_vp4", "cpu").load()
+
+    @classmethod  # type: ignore[misc]
+    def only_buffers(cls: Any, model_id: str, **kwargs: Any) -> Any:
+        model = orig.__func__(cls, model_id, **kwargs)
+        return model, {"missing_keys": ["pclm.text_encoder.embeddings.position_ids"], "mismatched_keys": []}
+
+    monkeypatch.setattr(seen["upstream"], "from_pretrained", only_buffers)
+    adapter = ebr.make_adapter("qwen2_audio_dpo_vp4", "cpu")
+    adapter.load()
+    assert adapter.model is not None
+
+
+def test_qwen2_audio_pclm_bnb_skip_modules(monkeypatch: pytest.MonkeyPatch) -> None:
+    for arm in ("qwen2_audio_dpo", *WAVE10A_ARMS):
+        assert ebr.make_adapter(arm, "cuda").bnb_skip_modules == (
+            "audio_tower", "multi_modal_projector", "pclm", "sound_mid_mm_projectors")
+    assert ebr.make_adapter("qwen2_audio_stock", "cuda").bnb_skip_modules == ("audio_tower", "multi_modal_projector")
+    transformers = pytest.importorskip("transformers")
+    got: dict[str, Any] = {}
+
+    class FakeBnb:
+        def __init__(self, **kwargs: Any) -> None:
+            got.update(kwargs)
+
+    monkeypatch.setattr(transformers, "BitsAndBytesConfig", FakeBnb)
+    monkeypatch.setitem(__import__("sys").modules, "bitsandbytes", object())
+    ebr.make_adapter("qwen2_audio_dpo_vp4", "cuda")._bnb_4bit()
+    assert got["llm_int8_skip_modules"] == ["audio_tower", "multi_modal_projector", "pclm",
+                                           "sound_mid_mm_projectors"]
+
+
+@pytest.mark.parametrize("arm", WAVE10A_ARMS)
+def test_wave10a_arms_fail_closed_without_pclm(monkeypatch: pytest.MonkeyPatch, arm: str) -> None:
+    monkeypatch.delenv("PCLM_REPO", raising=False)
+    monkeypatch.delenv("PCLM_MODEL_CLASS", raising=False)
+    with pytest.raises(RuntimeError, match="PCLM_REPO"):
+        ebr.make_adapter(arm, "cuda").load()

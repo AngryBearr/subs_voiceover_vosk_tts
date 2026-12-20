@@ -39,6 +39,33 @@ def clip(gid: str, claim: str = "sad", verdict: str | None = "confirmed", **extr
     }
 
 
+def make_pack(root: Path, episode: Path, name: str, count: int, rated: bool) -> Path:
+    pack = root / name
+    keys, groups, ratings = {}, [], []
+    for number in range(1, count + 1):
+        gid = f"c{number:02d}"
+        meta = {
+            "cue": number, "show": "Death Note" if number % 3 == 0 else "Survivor",
+            "show_type": "anime" if number % 3 == 0 else "live_action",
+            "episode": f"{name}.mkv", "episode_dir": str(episode), "duration_s": 5000,
+            "start_s": 1., "end_s": 3., "text": "No!", "ru_text": "Нет!",
+            "claimed_core": "sad", "acoustics": {"snr_db": 20},
+            "stage1": prediction("anger", scores={"anger": .3}),
+        }
+        keys[gid] = {"meta": meta, "is_trap": number <= 5, "models": ["old_arm"]}
+        groups.append({"id": gid, "hidden_text": {"ru": "Нет!"}})
+        ratings.append({"group": gid, "complete": True, "core": "confirmed", "note": "Не gold"})
+        for file in ("clip_target.wav", "clip_context.wav", "clip.mp4",
+                     "frame_start.jpg", "frame_mid.jpg", "frame_end.jpg"):
+            path = pack / "media" / gid / file
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+    write_json(pack / "key.json", {"items": keys})
+    write_json(pack / "blind_pack.json", {"groups": groups})
+    if rated:
+        write_json(pack / "results_decoded.json", {"groups": ratings})
+    return pack
+
 @pytest.fixture
 def packs(tmp_path: Path) -> Row:
     root = tmp_path / "experiment"
@@ -60,7 +87,7 @@ def packs(tmp_path: Path) -> Row:
                 (media / name).touch()
             row = {
                 **clip(f"{phase}_{gid}", "anger", "wrong_emotion"),
-                "cue": number, "episode": "show.mkv", "start_s": 1, "end_s": 3,
+                "cue": number, "episode": f"{phase}.mkv", "start_s": 1, "end_s": 3,
                 "duration_s": 9999, "text": ["Hello"], "target": str(media / "clip_target.wav"),
                 "context": str(media / "clip_context.wav"), "clip_video": str(media / "clip.mp4"),
                 "frames": {k: str(media / f"frame_{k}.jpg") for k in ("start", "mid", "end")},
@@ -82,35 +109,8 @@ def packs(tmp_path: Path) -> Row:
     write_json(root / "phase1_pack/clips.json", {"clips": original})
     write_json(root / "phase2_pack/key.json", {"items": p2_keys})
 
-    def make_pack(name: str, count: int, rated: bool) -> Path:
-        pack = root / name
-        keys, groups, ratings = {}, [], []
-        for number in range(1, count + 1):
-            gid = f"c{number:02d}"
-            meta = {
-                "cue": number, "show": "Death Note" if number % 3 == 0 else "Survivor",
-                "show_type": "anime" if number % 3 == 0 else "live_action",
-                "episode": f"{name}.mkv", "episode_dir": str(episode), "duration_s": 5000,
-                "start_s": 1., "end_s": 3., "text": "No!", "ru_text": "Нет!",
-                "claimed_core": "sad", "acoustics": {"snr_db": 20},
-                "stage1": prediction("anger", scores={"anger": .3}),
-            }
-            keys[gid] = {"meta": meta, "is_trap": number <= 5, "models": ["old_arm"]}
-            groups.append({"id": gid, "hidden_text": {"ru": "Нет!"}})
-            ratings.append({"group": gid, "complete": True, "core": "confirmed", "note": "Не gold"})
-            for file in ("clip_target.wav", "clip_context.wav", "clip.mp4",
-                         "frame_start.jpg", "frame_mid.jpg", "frame_end.jpg"):
-                path = pack / "media" / gid / file
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.touch()
-        write_json(pack / "key.json", {"items": keys})
-        write_json(pack / "blind_pack.json", {"groups": groups})
-        if rated:
-            write_json(pack / "results_decoded.json", {"groups": ratings})
-        return pack
-
-    p3 = make_pack("phase3_pack", 45, True)
-    p3b = make_pack("phase3b_tail_pack", 37, False)
+    p3 = make_pack(root, episode, "phase3_pack", 45, True)
+    p3b = make_pack(root, episode, "phase3b_tail_pack", 37, False)
     return {"wave6_manifest": wave6, "phase3_pack": p3, "phase3b_pack": p3b}
 
 
@@ -503,3 +503,166 @@ def test_cli_temp_outputs_only(packs: Row, tmp_path: Path) -> None:
     assert report["av_sadness_recovery"]["status"] == "unavailable"
     assert report["lexical_bias"]["status"] == "unavailable"
     assert out_md.read_text().startswith("# Wave 8")
+
+
+@pytest.fixture
+def phase4_pack(packs: Row, tmp_path: Path) -> Path:
+    return make_pack(packs["phase3_pack"].parent, tmp_path / "episode", "phase4_pack", 58, False)
+
+
+@pytest.fixture
+def phase4_build_args(packs: Row, phase4_pack: Path) -> list[str]:
+    return [
+        "--build-manifest", "--wave6-manifest", str(packs["wave6_manifest"]),
+        "--phase3-pack", str(packs["phase3_pack"]), "--phase3b-pack", str(packs["phase3b_pack"]),
+        "--phase4-pack", str(phase4_pack),
+    ]
+
+
+def test_phase4_manifest_uses_existing_media(
+    phase4_build_args: list[str], phase4_pack: Path, tmp_path: Path,
+) -> None:
+    manifest = tmp_path / "clips_225.json"
+    assert w8.main([*phase4_build_args, "--out", str(manifest)]) == 0
+    clips = load_clips(manifest)
+    assert len(clips) == 225
+    phase4 = [c for c in clips if c["eval_role"].startswith("phase4_")]
+    assert Counter(c["eval_role"] for c in phase4) == {"phase4_claim": 53, "phase4_trap": 5}
+    assert [c["gid"] for c in phase4] == [f"p4_c{i:02d}" for i in range(1, 59)]
+    for c in phase4:
+        assert Path(c["target"]).parent == phase4_pack / "media" / c["gid"].removeprefix("p4_")
+
+
+@pytest.mark.parametrize("phase", ["phase1", "phase2", "phase3", "phase3b"])
+def test_phase4_rejects_duplicate_source_cues(
+    packs: Row, phase4_pack: Path, phase: str, tmp_path: Path,
+) -> None:
+    if phase in ("phase1", "phase2"):
+        earlier = json.loads(packs["wave6_manifest"].read_text())["clips"]
+        source = next(c for c in earlier if c["eval_role"].startswith(phase))
+    else:
+        earlier = json.loads((packs[f"{phase}_pack"] / "key.json").read_text())["items"]
+        source = earlier["c01"]["meta"]
+    alias = tmp_path / "alias.mkv"
+    alias.symlink_to(Path(source["episode"]).resolve())
+    key = phase4_pack / "key.json"
+    data = json.loads(key.read_text())
+    data["items"]["c01"]["meta"].update(episode=str(alias), cue=source["cue"])
+    write_json(key, data)
+
+    with pytest.raises(ValueError, match="phase4_c01: duplicate source cue"):
+        w8.build_manifest(**packs, phase4_pack=phase4_pack)
+
+
+def test_phase4_saved_runs_report_separate_claims_and_sparse_vp4(tmp_path: Path) -> None:
+    rows = [
+        clip("p1_c01", "anger", eval_role="phase1_gold", gold_core="anger"),
+        clip("p2_c01"), clip("p3_c01"), clip("p3b_c01"),
+        clip("p4_c01", "sad", is_trap=True, eval_role="phase4_trap"),
+        clip("p4_c02", "fear", show="Death Note", show_type="anime",
+             is_trap=True, eval_role="phase4_trap"),
+        clip("p4_c03", "joy", "false_alarm"),
+    ]
+    manifest = tmp_path / "manifest.json"
+    write_json(manifest, {"schema": "emotion_wave8_manifest/1", "clips": rows})
+    wave8, wave10 = tmp_path / "wave8", tmp_path / "wave10"
+    write_json(wave8 / "audio.json", run(w8.AUDIO_ARM, {
+        row["gid"]: prediction("sad") for row in rows[:4]
+    }))
+    vp4 = "qwen2_audio_dpo_vp4"
+    scores = {"sad": .8, "neutral": .1, "anger": .05, "joy": .05, "fear": 0., "surprise": 0.}
+    write_json(wave10 / "vp4.json", run(vp4, {
+        row["gid"]: prediction("sad", scores=scores) for row in rows
+    }))
+    out_json, out_md = tmp_path / "report.json", tmp_path / "report.md"
+    assert w8.main([
+        "--eval", "--manifest", str(manifest), "--runs-dir", str(wave8), "--runs-dir", str(wave10),
+        "--no-wave6-runs", "--out-json", str(out_json), "--out-md", str(out_md),
+    ]) == 0
+
+    report = json.loads(out_json.read_text())
+    assert report["phase4_trap_ratings"] == {"n": 2, "rated_n": 2, "confirmed_n": 2}
+    baseline = report["arms"][w8.AUDIO_ARM]["phases"]
+    assert baseline["phase4"]["coverage"] == {
+        "required": 3, "predicted": 0, "missing_gids": ["p4_c01", "p4_c02", "p4_c03"],
+    }
+    phases = report["arms"][vp4]["phases"]
+    assert list(phases) == ["phase1", "phase2", "phase3", "phase3b", "phase4"]
+    assert [p["n"] for p in phases.values()] == [1, 1, 1, 1, 3]
+    phase4 = phases["phase4"]
+    assert phase4["confirmed_hits"] == 1
+    assert phase4["new_unverified_emotion"] == 2
+    assert phase4["traps"]["still_emitting"] == phase4["traps"]["n"] == 2
+    assert phase4["slices"]["en_non_anime"]["n"] == 2
+    assert phase4["slices"]["death_note_ja"]["new_unverified_emotion"] == 1
+    assert phase4["per_emotion"]["fear"]["confirmed_hits"] == 0
+    assert set(phase4["per_emotion"]) == {"anger", "sad", "fear", "joy"}
+
+    md = out_md.read_text()
+    assert md.index("## phase3:") < md.index("## phase3b:") < md.index("## phase4:")
+    section = md.split("## phase4:", 1)[1].split("\n## ", 1)[0]
+    assert f"| {w8.AUDIO_ARM}/overall | 0 (0) | 0/3 |" in section
+    assert f"| {vp4}/overall | 3 (3) | 3/3 |" in section
+    assert f"| {vp4}/en_non_anime |" in section
+    assert f"| {vp4}/death_note_ja |" in section
+    assert "traps TTS/n" in section
+    assert "2 из 2 оценённых ловушек Phase 4" in section
+
+
+def test_phase4_cli_protects_pack_inputs(
+    phase4_build_args: list[str], phase4_pack: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    media_input = phase4_pack / "media/c01/clip_target.wav"
+    before = media_input.read_bytes()
+    with pytest.raises(SystemExit, match="2"):
+        w8.main([*phase4_build_args, "--out", str(media_input)])
+    assert "blind-listening pack folder" in capsys.readouterr().err
+    with pytest.raises(SystemExit, match="2"):
+        w8.main([
+            "--eval", "--manifest", str(tmp_path / "unused.json"), "--phase4-pack", str(phase4_pack),
+            "--out-json", str(tmp_path / "report.json"), "--out-md", str(media_input),
+        ])
+    assert "blind-listening pack folder" in capsys.readouterr().err
+    assert media_input.read_bytes() == before
+
+
+def test_wave10_review_guards_overlap_fallback_identity_and_run_protection(tmp_path: Path) -> None:
+    rows = [
+        clip("p1_c01", "anger", eval_role="phase1_gold", gold_core="anger"),
+        clip("p3_c01", "sad", "confirmed"),
+        clip("p4_c01", "joy", "confirmed", eval_role="phase4_claim"),
+    ]
+    manifest = tmp_path / "clips_225.json"
+    write_json(manifest, {"schema": "emotion_wave8_manifest/1", "clips": rows})
+
+    # 1. Overlapping gids for the same arm across two explicit --runs-dir raises ValueError.
+    d1, d2 = tmp_path / "r1", tmp_path / "r2"
+    write_json(d1 / "vp4.json", run("qwen2_audio_dpo_vp4", {"p3_c01": prediction("sad")}))
+    write_json(d2 / "vp4.json", run("qwen2_audio_dpo_vp4", {"p3_c01": prediction("joy")}))
+    with pytest.raises(ValueError, match="overlapping gids"):
+        w8.evaluate(manifest, d1, extra_runs_dirs=[d2], wave6_runs_dir=None)
+
+    # 2. Wave 6 fallback with mismatched apply_base_guards does NOT block when primary covers p1/p2.
+    w6_dir, w8_dir = tmp_path / "w6", tmp_path / "w8"
+    w6_run = run(w8.AUDIO_ARM, {"p1_c01": prediction("anger")})
+    w6_run["settings"] = {"apply_base_guards": False, "prompt_sha256": "abc"}
+    w8_run = run(w8.AUDIO_ARM, {"p1_c01": prediction("anger"), "p3_c01": prediction("sad")})
+    w8_run["settings"] = {"apply_base_guards": True, "prompt_sha256": "abc"}
+    write_json(w6_dir / "audio.json", w6_run)
+    write_json(w8_dir / "audio.json", w8_run)
+    rep = w8.evaluate(manifest, w8_dir, wave6_runs_dir=w6_dir)
+    assert len(rep["arms"][w8.AUDIO_ARM]["sources"]) == 1  # wave6 skipped cleanly
+
+    # 3. Missing source clips manifest on clips_sha256 mismatch is rejected.
+    bad_dir = tmp_path / "bad"
+    bad_run = run("qwen2_audio_dpo_vp4", {"p3_c01": prediction("sad")})
+    bad_run["settings"] = {"clips_sha256": "0" * 64, "clips": str(tmp_path / "missing.json")}
+    write_json(bad_dir / "vp4.json", bad_run)
+    with pytest.raises(ValueError, match="source clips manifest not found"):
+        w8.evaluate(manifest, bad_dir, wave6_runs_dir=None)
+
+    # 4. --out-json cannot overwrite a read run file.
+    run_file = w8_dir / "audio.json"
+    with pytest.raises(SystemExit, match="2"):
+        w8.main(["--eval", "--manifest", str(manifest), "--runs-dir", str(w8_dir),
+                 "--no-wave6-runs", "--out-json", str(run_file), "--out-md", str(tmp_path / "out.md")])

@@ -26,6 +26,8 @@ VERDICTS = ("confirmed", "wrong_emotion", "false_alarm", "unclear")
 AUDIO_ARM = "qwen25_omni_7b_audio_logit_sink"
 AV_ARMS = ("qwen25_omni_7b_av_logit", "qwen25_omni_7b_av_logit_sink")
 TEXT_ARM = "qwen25_omni_7b_text_only_sink"
+LEGACY_PHASES = ("phase1", "phase2", "phase3", "phase3b")
+BLIND_PACK_PREFIXES = {"phase3": "p3", "phase3b": "p3b", "phase4": "p4"}
 POLICY = (
     "Phase 1 gold, Phase 2 audit, Phase 3 blind and optional Phase 3B remain separate; "
     "no pooled accuracy. A confirmed hit requires the exact rated claim. Repeating a rejected "
@@ -43,6 +45,14 @@ POLICY = (
 
 def _phase(clip: Mapping[str, Any]) -> str:
     return str(clip["eval_role"]).split("_", 1)[0]
+
+
+def _phases(clips: Sequence[Row]) -> tuple[str, ...]:
+    return (*LEGACY_PHASES, "phase4") if any(_phase(c) == "phase4" for c in clips) else LEGACY_PHASES
+
+
+def _source_cue(row: Mapping[str, Any]) -> tuple[str, int]:
+    return str(Path(row["episode"]).expanduser().resolve()), int(row["cue"])
 
 
 def _ratings(pack: Path) -> dict[str, Row]:
@@ -110,6 +120,7 @@ def build_manifest(
     wave6_manifest: str | Path = ROOT / "wave6/clips_85.json",
     phase3_pack: str | Path = ROOT / "phase3_pack",
     *, phase3b_pack: str | Path | None = None,
+    phase4_pack: Path | None = None,
     phase1_clips: str | Path | None = None,
     phase2_pack: str | Path | None = None,
     check_files: bool = True,
@@ -132,8 +143,16 @@ def build_manifest(
     cache: dict[str, Any] = {}
     for clip in clips:
         _enrich(clip, metadata.get(clip["gid"], {}), cache)
-    seen_blind_sources: set[tuple[str, int]] = set()
-    for phase, pack_arg in (("phase3", phase3_pack), ("phase3b", phase3b_pack)):
+    # Enforce cross-phase source-cue uniqueness across all included phases (including Phase 1 vs Phase 2).
+    seen_sources: dict[tuple[str, int], str] = {}
+    if phase4_pack is not None:
+        for clip in clips:
+            src_id = _source_cue(clip)
+            if src_id in seen_sources:
+                raise ValueError(f"{clip['gid']}: duplicate source cue with {seen_sources[src_id]}: {src_id}")
+            seen_sources[src_id] = clip["gid"]
+    packs = (("phase3", phase3_pack), ("phase3b", phase3b_pack), ("phase4", phase4_pack))
+    for phase, pack_arg in packs:
         if pack_arg is None:
             continue
         pack = Path(pack_arg)
@@ -145,18 +164,20 @@ def build_manifest(
         for gid, group in groups.items():
             key, rating = keys[gid], ratings.get(gid, {})
             meta = key["meta"]
-            src_id = (str(Path(meta["episode"]).expanduser().resolve()), int(meta["cue"]))
-            if src_id in seen_blind_sources:
-                raise ValueError(f"{phase}_{gid}: duplicate source cue across blind phases: {src_id}")
-            seen_blind_sources.add(src_id)
+            src_id = _source_cue(meta)
+            if src_id in seen_sources:
+                raise ValueError(
+                    f"{phase}_{gid}: duplicate source cue across blind phases "
+                    f"(conflicts with {seen_sources[src_id]}): {src_id}"
+                )
+            seen_sources[src_id] = f"{phase}_{gid}"
             claim = meta["claimed_core"]
             if claim not in CORE_EMOTIONS:
                 raise ValueError(f"{phase}_{gid}: invalid claimed_core")
             verdict = rating.get("core") if rating.get("complete") else None
             if verdict is not None and verdict not in VERDICTS:
                 raise ValueError(f"{phase}_{gid}: invalid verdict")
-            prefix = "p3" if phase == "phase3" else "p3b"
-            clip = w6._clip(meta, pack, gid, prefix)
+            clip = w6._clip(meta, pack, gid, BLIND_PACK_PREFIXES[phase])
             trap = bool(key.get("is_trap", False))
             clip.update(
                 eval_role=f"{phase}_{'trap' if trap else 'claim'}",
@@ -252,7 +273,7 @@ def score_phases(clips: Sequence[Row], predictions: Mapping[str, Row],
     legacy = [c for c in available if _phase(c) in ("phase1", "phase2")]
     scores = w6.score_decisions(legacy, predictions, decisions)
     result: Row = {"phase1": scores["phase1"]}
-    for phase in ("phase1", "phase2", "phase3", "phase3b"):
+    for phase in _phases(clips):
         required = [c for c in clips if _phase(c) == phase]
         covered = [c for c in available if _phase(c) == phase]
         if phase != "phase1":
@@ -261,7 +282,7 @@ def score_phases(clips: Sequence[Row], predictions: Mapping[str, Row],
             "required": len(required), "predicted": len(covered),
             "missing_gids": [c["gid"] for c in required if c["gid"] not in decisions],
         }
-        if phase in ("phase3", "phase3b"):
+        if phase in BLIND_PACK_PREFIXES:
             result[phase]["slices"] = {
                 "en_non_anime": claim_metrics(
                     [c for c in covered if c.get("show_type") != "anime" and c["show"] != "Death Note"],
@@ -418,7 +439,7 @@ def lexical_comparison(clips: Sequence[Row], audio: Mapping[str, Row],
         }
 
     phases = {}
-    for phase in ("phase1", "phase2", "phase3", "phase3b"):
+    for phase in _phases(clips):
         rows = [c for c in shared if _phase(c) == phase]
         phases[phase] = {
             "overall": agreement(rows),
@@ -448,32 +469,78 @@ def _provenance(run: Mapping[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _shard_provenance(run: Mapping[str, Any]) -> tuple[Any, ...]:
+    settings = run.get("settings") or {}
+    return (
+        *_provenance(run),
+        settings.get("min_confidence"),
+        settings.get("seed"),
+        json.dumps(settings.get("spec_options") or {}, sort_keys=True),
+    )
+
+
+def _norm_path(value: Any) -> str | None:
+    return str(Path(value).expanduser().resolve()) if value else None
+
+
 def _verify_run_clips(run: Mapping[str, Any], clips_by_gid: Mapping[str, Row],
                       manifest_sha: str | None, selected_gids: set[str], path: Path) -> None:
     settings = run.get("settings") or {}
+    run_gids = settings.get("gids")
+    if isinstance(run_gids, list):
+        unknown = selected_gids - set(run_gids)
+        if unknown:
+            raise ValueError(f"{path}: selected gids not in settings.gids ({sorted(unknown)[:3]})")
     run_sha = settings.get("clips_sha256")
     if run_sha is not None and manifest_sha is not None and run_sha == manifest_sha:
         return
     src_clips_path = settings.get("clips")
-    if src_clips_path and Path(src_clips_path).is_file():
-        src_doc = w6._read(src_clips_path)
-        src_by_gid = w6._index(src_doc.get("clips") or [], "gid")
-        for gid in selected_gids:
-            if gid in src_by_gid and gid in clips_by_gid:
-                a, b = src_by_gid[gid], clips_by_gid[gid]
-                if (a.get("cue") != b.get("cue") or a.get("episode") != b.get("episode")
-                        or (a.get("start_s") is not None and b.get("start_s") is not None
-                            and abs(float(a["start_s"]) - float(b["start_s"])) > 1e-3)):
-                    raise ValueError(f"{path}: clip identity mismatch for {gid}")
-    elif run_sha is not None and manifest_sha is not None and not src_clips_path:
-        raise ValueError(f"{path}: clips_sha256 mismatch with manifest ({run_sha} != {manifest_sha})")
+    if not src_clips_path:
+        if run_sha is not None and manifest_sha is not None:
+            raise ValueError(f"{path}: clips_sha256 mismatch with manifest ({run_sha} != {manifest_sha})")
+        return
+    if not Path(src_clips_path).is_file():
+        raise ValueError(f"{path}: source clips manifest not found for identity check: {src_clips_path}")
+    src_doc = w6._read(src_clips_path)
+    src_by_gid = w6._index(src_doc.get("clips") or [], "gid")
+    for gid in sorted(selected_gids):
+        if gid not in src_by_gid:
+            raise ValueError(f"{path}: reused gid {gid} missing from source manifest {src_clips_path}")
+        if gid in clips_by_gid:
+            a, b = src_by_gid[gid], clips_by_gid[gid]
+            if (a.get("cue") != b.get("cue")
+                    or _norm_path(a.get("episode")) != _norm_path(b.get("episode"))
+                    or (a.get("start_s") is not None and b.get("start_s") is not None
+                        and abs(float(a["start_s"]) - float(b["start_s"])) > 1e-3)
+                    or (a.get("end_s") is not None and b.get("end_s") is not None
+                        and abs(float(a["end_s"]) - float(b["end_s"])) > 1e-3)
+                    or (a.get("target") and b.get("target")
+                        and _norm_path(a.get("target")) != _norm_path(b.get("target")))
+                    or (a.get("context") and b.get("context")
+                        and _norm_path(a.get("context")) != _norm_path(b.get("context")))):
+                raise ValueError(f"{path}: clip identity mismatch for {gid}")
 
 
 def _load_runs(runs_dir: str | Path, fallback_dir: str | Path | None,
-               clips_by_gid: Mapping[str, Row], *, manifest_sha: str | None = None) -> dict[str, Row]:
+               clips_by_gid: Mapping[str, Row], *, manifest_sha: str | None = None,
+               extra_runs_dirs: Sequence[str | Path] = ()) -> dict[str, Row]:
     gids = set(clips_by_gid)
     runs: dict[str, Row] = {}
-    for directory, fallback in ((fallback_dir, True), (runs_dir, False)):
+    primary_dirs = (runs_dir, *extra_runs_dirs)
+    # Pre-scan primary directories so fallback runs never block on or clobber gids already covered by primary.
+    primary_gids: dict[str, set[str]] = {}
+    for directory in primary_dirs:
+        for path in sorted(Path(directory).glob("*.json")):
+            if path.name.endswith(".cold_verify.json"):
+                continue
+            run = w6._read(path)
+            if not isinstance(run, dict) or run.get("schema") != "emotion_bench_run/1":
+                continue
+            preds = run.get("predictions")
+            if isinstance(preds, dict):
+                primary_gids.setdefault(run["arm_id"], set()).update(gid for gid in preds if gid in gids)
+    directories = [(fallback_dir, True), *((d, False) for d in primary_dirs)]
+    for directory, fallback in directories:
         if directory is None:
             continue
         seen: set[str] = set()
@@ -490,17 +557,35 @@ def _load_runs(runs_dir: str | Path, fallback_dir: str | Path | None,
             predictions = run.get("predictions")
             if not isinstance(predictions, dict):
                 raise ValueError(f"{path}: predictions must be keyed by gid")
-            allowed = {gid for gid in gids if not fallback or gid.startswith(("p1_", "p2_"))}
+            if fallback:
+                covered = primary_gids.get(arm, set())
+                allowed = {gid for gid in gids if gid.startswith(("p1_", "p2_")) and gid not in covered}
+            else:
+                allowed = gids
             selected = {gid: p for gid, p in predictions.items() if gid in allowed}
             if not selected:
                 continue
             _verify_run_clips(run, clips_by_gid, manifest_sha, set(selected), path)
             previous = runs.get(arm, {})
-            if previous and _provenance(previous) != _provenance(run):
-                raise ValueError(
-                    f"{path}: provenance mismatch when merging arm {arm} "
-                    f"({_provenance(previous)} != {_provenance(run)})"
-                )
+            if previous:
+                prev_primary = any(not s["fallback"] for s in previous.get("sources", []))
+                if not fallback and prev_primary:
+                    overlap = sorted(set(selected) & set(previous.get("predictions", {})))
+                    if overlap:
+                        raise ValueError(
+                            f"{path}: overlapping gids for arm {arm} across --runs-dir "
+                            f"({len(overlap)} gids, e.g. {overlap[:3]})"
+                        )
+                    if _shard_provenance(previous) != _shard_provenance(run):
+                        raise ValueError(
+                            f"{path}: settings mismatch when merging shards of arm {arm} "
+                            f"({_shard_provenance(previous)} != {_shard_provenance(run)})"
+                        )
+                elif _provenance(previous) != _provenance(run):
+                    raise ValueError(
+                        f"{path}: provenance mismatch when merging arm {arm} "
+                        f"({_provenance(previous)} != {_provenance(run)})"
+                    )
             raw_min = (run.get("settings") or {}).get("min_confidence")
             source_min = _probability(raw_min, "source min_confidence") if raw_min is not None else None
             runs[arm] = {
@@ -514,7 +599,8 @@ def _load_runs(runs_dir: str | Path, fallback_dir: str | Path | None,
                 }],
             }
     if not runs:
-        raise ValueError(f"No saved benchmark predictions in {runs_dir} or {fallback_dir}")
+        locations = " or ".join(str(d) for d, _ in directories[1:] + directories[:1])
+        raise ValueError(f"No saved benchmark predictions in {locations}")
     return runs
 
 
@@ -539,7 +625,8 @@ def _performance(run: Mapping[str, Any]) -> Row:
 
 def evaluate(manifest: str | Path = DEFAULT_MANIFEST,
              runs_dir: str | Path = ROOT / "wave8/runs",
-             *, wave6_runs_dir: str | Path | None = ROOT / "wave6/runs") -> Row:
+             *, wave6_runs_dir: str | Path | None = ROOT / "wave6/runs",
+             extra_runs_dirs: Sequence[str | Path] = ()) -> Row:
     """Evaluate saved partial or complete arms with explicit per-phase coverage."""
     document = w6._read(manifest)
     if document.get("schema") != "emotion_wave8_manifest/1":
@@ -550,13 +637,22 @@ def evaluate(manifest: str | Path = DEFAULT_MANIFEST,
         raise ValueError("Manifest must contain nonempty, unique clips")
     from research.emotion_bench_run import file_sha256
 
-    runs = _load_runs(runs_dir, wave6_runs_dir, clips_by_gid, manifest_sha=file_sha256(manifest))
+    runs = _load_runs(runs_dir, wave6_runs_dir, clips_by_gid, manifest_sha=file_sha256(manifest),
+                      extra_runs_dirs=extra_runs_dirs)
     report: Row = {
         "schema": "emotion_wave8_eval/1", "policy": POLICY,
         "manifest": str(Path(manifest).resolve()), "n_clips": len(clips),
         "role_counts": dict(Counter(c["eval_role"] for c in clips)),
         "arms": {}, "av_sadness_recovery": {}, "lexical_bias": {},
     }
+    if "phase4" in _phases(clips):
+        traps = [c for c in clips if _phase(c) == "phase4" and c.get("is_trap")]
+        report["policy"] = POLICY.replace("and optional Phase 3B remain", "and optional Phases 3B and 4 remain")
+        report["phase4_trap_ratings"] = {
+            "n": len(traps),
+            "rated_n": sum(c.get("verdict") is not None for c in traps),
+            "confirmed_n": sum(c.get("verdict") == "confirmed" for c in traps),
+        }
     for arm, run in runs.items():
         predictions = run["predictions"]
         decisions = {c["gid"]: saved_decision(predictions[c["gid"]], c)
@@ -569,7 +665,7 @@ def evaluate(manifest: str | Path = DEFAULT_MANIFEST,
             for c in clips if c["gid"] in decisions
         }
         telemetry = {}
-        for phase in ("phase1", "phase2", "phase3", "phase3b"):
+        for phase in _phases(clips):
             rows = [c for c in clips if _phase(c) == phase and c["gid"] in decisions]
             telemetry[phase] = {
                 "n": len(rows), "known_n": sum(c.get("second_speaker_s") is not None for c in rows),
@@ -640,9 +736,14 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         lines.append(f"| {name} | {p['n']} | {cv['predicted']}/{cv['required']} | "
                      f"{fmt(p['tts_precision'])} | {fmt(p['tts_recall'])} | {fmt(p['neutral_far'])} | "
                      f"{fmt(p['five_class']['soft_macro_f1'])} / {fmt(p['nine_class']['soft_macro_f1'])} |")
-    for phase in ("phase2", "phase3", "phase3b"):
-        lines += ["", f"## {phase}: аудит утверждений (не multiclass gold)", "",
-                  "| Arm / срез | n (rated) | Покрытие | confirmed match/n | rejected match/n | "
+    trap_ratings = report.get("phase4_trap_ratings")
+    phases_in_report = (*LEGACY_PHASES, "phase4") if trap_ratings is not None else LEGACY_PHASES
+    for phase in phases_in_report[1:]:
+        lines += ["", f"## {phase}: аудит утверждений (не multiclass gold)", ""]
+        if phase == "phase4" and trap_ratings["confirmed_n"] >= 2:
+            lines += [f"Слушатели подтвердили заявленную эмоцию в {trap_ratings['confirmed_n']} "
+                      f"из {trap_ratings['rated_n']} оценённых ловушек Phase 4.", ""]
+        lines += ["| Arm / срез | n (rated) | Покрытие | confirmed match/n | rejected match/n | "
                   "Новая непроверенная | TTS hits / total emitted (confirmed share lower bound) | "
                   "FA∪non-speech TTS/n | wrong avoided/n | traps TTS/n |",
                   "|---|---|---|---|---|---:|---:|---|---|---|"]
@@ -705,42 +806,58 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--phase2-pack", type=Path)
     parser.add_argument("--phase3-pack", type=Path, default=ROOT / "phase3_pack")
     parser.add_argument("--phase3b-pack", type=Path)
+    parser.add_argument("--phase4-pack", type=Path)
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--out", type=Path, help="Manifest destination")
-    parser.add_argument("--runs-dir", type=Path, default=ROOT / "wave8/runs")
+    parser.add_argument("--runs-dir", type=Path, action="append",
+                        help="Saved run directory. Repeat to add runs (default: wave8/runs).")
     parser.add_argument("--wave6-runs-dir", type=Path, default=ROOT / "wave6/runs")
     parser.add_argument("--no-wave6-runs", action="store_true")
-    parser.add_argument("--out-md", type=Path, default=ROOT / "wave8/wave8_report.md")
-    parser.add_argument("--out-json", type=Path, default=ROOT / "wave8/wave8_report.json")
+    parser.add_argument("--out-md", type=Path)
+    parser.add_argument("--out-json", type=Path)
     parser.add_argument("--check-files", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
     try:
         if args.build_manifest:
             document = build_manifest(
-                args.wave6_manifest, args.phase3_pack, phase3b_pack=args.phase3b_pack,
+                args.wave6_manifest, args.phase3_pack, phase3b_pack=args.phase3b_pack, phase4_pack=args.phase4_pack,
                 phase1_clips=args.phase1_clips, phase2_pack=args.phase2_pack, check_files=args.check_files,
             )
             out = args.out or ROOT / f"wave8/clips_{len(document['clips'])}.json"
             protected = [p for p in (args.wave6_manifest, args.phase1_clips, args.phase2_pack,
-                                     args.phase3_pack, args.phase3b_pack) if p is not None]
+                                     args.phase3_pack, args.phase3b_pack, args.phase4_pack) if p is not None]
             check_output_path(out, [], protected_inputs=protected)
             w6._write_json(out, document)
             print(f"{out}: {len(document['clips'])} clips")
         else:
-            manifest = args.manifest or (
-                ROOT / "wave8/clips_167.json" if args.phase3b_pack else DEFAULT_MANIFEST
-            )
-            if args.out_json.expanduser().resolve() == args.out_md.expanduser().resolve():
+            if args.phase4_pack is not None and args.manifest is None:
+                raise ValueError("--eval with --phase4-pack requires an explicit --manifest path")
+            default_size = 130 + (37 if args.phase3b_pack else 0)
+            manifest = args.manifest or DEFAULT_MANIFEST.with_name(f"clips_{default_size}.json")
+            default_stem = (ROOT / "wave8/wave8_report"
+                            if args.phase4_pack is None and manifest.name in ("clips_130.json", "clips_167.json")
+                            else manifest.with_name(f"{manifest.stem}_report"))
+            out_json = args.out_json or default_stem.with_suffix(".json")
+            out_md = args.out_md or default_stem.with_suffix(".md")
+            if out_json.expanduser().resolve() == out_md.expanduser().resolve():
                 raise ValueError("--out-json and --out-md must be different paths")
-            protected = [p for p in (manifest, args.wave6_manifest, args.phase3_pack, args.phase3b_pack)
+            runs_dirs = args.runs_dir or [ROOT / "wave8/runs"]
+            wave6_dir = None if args.no_wave6_runs else args.wave6_runs_dir
+            run_files = [
+                p for d in (*runs_dirs, *([wave6_dir] if wave6_dir is not None else []))
+                if Path(d).is_dir() for p in Path(d).glob("*.json")
+            ]
+            protected = [p for p in (manifest, args.wave6_manifest, args.phase3_pack, args.phase3b_pack,
+                                     args.phase4_pack, *run_files)
                          if p is not None]
-            check_output_path(args.out_json, [], protected_inputs=protected)
-            check_output_path(args.out_md, [], protected_inputs=protected)
-            report = evaluate(manifest, args.runs_dir,
-                              wave6_runs_dir=None if args.no_wave6_runs else args.wave6_runs_dir)
-            w6._write_json(args.out_json, report)
-            write_text_atomic(args.out_md, render_markdown(report))
-            print(f"{args.out_json}\n{args.out_md}")
+            check_output_path(out_json, [], protected_inputs=protected)
+            check_output_path(out_md, [], protected_inputs=protected)
+            runs_dir, *extra_runs_dirs = runs_dirs
+            report = evaluate(manifest, runs_dir, extra_runs_dirs=extra_runs_dirs,
+                              wave6_runs_dir=wave6_dir)
+            w6._write_json(out_json, report)
+            write_text_atomic(out_md, render_markdown(report))
+            print(f"{out_json}\n{out_md}")
     except (OSError, ValueError, KeyError, TypeError, ImportError) as exc:
         parser.error(str(exc))
     return 0
