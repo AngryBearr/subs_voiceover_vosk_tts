@@ -224,6 +224,87 @@ def load_wav(path: str | Path) -> np.ndarray:
     return np.ascontiguousarray(audio, dtype=np.float32)
 
 
+# Wave 9 "mumbled speech" transforms: deterministic CPU DSP that hides the words but keeps the prosody
+AUDIO_TRANSFORMS = ("lp500", "rev80", "rev120")
+AUDIO_TRANSFORM_VERSION = "v2"
+_TRANSFORM_PEAK = 0.95
+_LP500_MAX_GAIN = 4.0
+_REVERSAL_FRAME_SEC = {"rev80": 0.080, "rev120": 0.120}
+
+
+def _rms(x: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(np.square(x, dtype=np.float64)))) if x.size else 0.0
+
+
+def _finish_transform(src: np.ndarray, out: np.ndarray, *, max_gain: float | None = None) -> np.ndarray:
+    """RMS-match ``out`` to ``src`` (capped by ``max_gain`` when given), clip to +-0.95, finite float32."""
+    out = np.nan_to_num(np.asarray(out, dtype=np.float64)[: src.size], nan=0.0, posinf=0.0, neginf=0.0)
+    src_rms, out_rms = _rms(src), _rms(out)
+    if src_rms > 1e-8 and out_rms > 1e-8:
+        gain = src_rms / out_rms
+        if max_gain is not None:
+            gain = min(gain, max_gain)
+        out = out * gain
+    return np.clip(out, -_TRANSFORM_PEAK, _TRANSFORM_PEAK).astype(np.float32)
+
+
+def _lowpass_500(x: np.ndarray, sr: int) -> np.ndarray:
+    """6th-order zero-phase Butterworth low-pass at 500 Hz ("talking through a wall")."""
+    from scipy import signal
+
+    if x.size < 2:
+        return x.copy()
+    sos = signal.butter(6, 500.0, btype="low", fs=sr, output="sos")
+    # scipy's default padlen; shorter clips get the longest pad they allow instead of an error
+    default_pad = 3 * (2 * len(sos) + 1 - min(int((sos[:, 2] == 0).sum()), int((sos[:, 5] == 0).sum())))
+    return signal.sosfiltfilt(sos, x, padlen=min(default_pad, x.size - 1))
+
+
+def _local_reversal(x: np.ndarray, sr: int, frame_sec: float) -> np.ndarray:
+    """Saberi & Perrott (1999) locally time-reversed speech: Hann frames, 50 % overlap-add, each frame reversed."""
+    win = int(round(sr * frame_sec))
+    win += win % 2
+    hop = win // 2
+    n = x.size
+    if n <= win:
+        return x[::-1].copy()
+    starts = [0]
+    while starts[-1] + win < n:
+        starts.append(starts[-1] + hop)
+    window = np.hanning(win + 1)[:-1]  # periodic Hann: 50 % overlap sums to 1 in the interior
+    out = np.zeros(n, dtype=np.float64)
+    norm = np.zeros(n, dtype=np.float64)
+    for pos in starts:
+        seg = x[pos:min(pos + win, n)]
+        k = seg.size
+        out[pos:pos + k] += seg[::-1] * window[:k]
+        norm[pos:pos + k] += window[:k]
+    return out / np.maximum(norm, 1e-8)
+
+
+def apply_audio_transform(wav: np.ndarray, transform: str | None, sr: int = SAMPLE_RATE) -> np.ndarray:
+    """Deterministic "mumble" transform of a mono clip: words become unintelligible, prosody stays.
+
+    ``None`` / ``""``: unchanged (float32). ``"lp500"``: 500 Hz low-pass (pitch contour, rhythm, energy).
+    ``"rev80"`` / ``"rev120"``: 80 / 120 ms local time reversal (full-band timbre, rhythm, pitch).
+    Transformed clips are RMS-matched to the input (lp500 gain capped at 4x so stop-band noise stays quiet)
+    and clipped to +-0.95; same length, finite float32.
+    """
+    src = np.asarray(wav, dtype=np.float32)
+    if not transform:
+        return src
+    if transform not in AUDIO_TRANSFORMS:
+        raise ValueError(f"Unknown audio_transform {transform!r}; known: {', '.join(AUDIO_TRANSFORMS)}")
+    if src.ndim != 1:
+        raise ValueError(f"audio_transform needs mono audio, got shape {src.shape}")
+    if src.size == 0:
+        return src.copy()
+    x = np.nan_to_num(src.astype(np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    if transform == "lp500":
+        return _finish_transform(x, _lowpass_500(x, int(sr)), max_gain=_LP500_MAX_GAIN)
+    return _finish_transform(x, _local_reversal(x, int(sr), _REVERSAL_FRAME_SEC[transform]))
+
+
 FRAME_KEYS = ("start", "mid", "end")
 
 
@@ -510,6 +591,20 @@ _LOGIT_SINK_V2_COMMON = (
 )
 LOGIT_SINK_V2_AUDIO_TASK_PROMPT = LOGIT_SINK_AUDIO_TASK_PROMPT.replace(_LOGIT_SINK_COMMON, _LOGIT_SINK_V2_COMMON)
 LOGIT_SINK_V2_AV_TASK_PROMPT = LOGIT_SINK_AV_TASK_PROMPT.replace(_LOGIT_SINK_COMMON, _LOGIT_SINK_V2_COMMON)
+# "sink_mumble" prompt (Wave 9): the sink digits for audio whose words were hidden on purpose by
+# ``apply_audio_transform``; digit 0 must not swallow a muffled / scrambled human voice.
+_LOGIT_SINK_MUMBLE_COMMON = _LOGIT_SINK_COMMON.replace(
+    "0=nonspeech (no speaking voice: only music, instruments, animal sounds, silence or noise)\n",
+    "0=nonspeech (no human voice at all: only music, instruments, animal sounds, silence or noise \u2014 a muffled "
+    "or scrambled human voice is NOT nonspeech)\n")
+LOGIT_SINK_MUMBLE_AUDIO_TASK_PROMPT = (
+    "The speech in this clip has been intentionally muffled or scrambled so the words cannot be understood; the "
+    "pitch, rhythm, energy, and vocal tone of the voice are intact. Do not try to make out the words.\n"
+    "Classify the speaker's dominant emotion from vocal tone and prosody ONLY into ONE digit:\n"
+    + _LOGIT_SINK_MUMBLE_COMMON
+    + "8=amusement (laughing, giggling, joking, playful)\n"
+    + _LOGIT_SINK_TAIL
+)
 LOGIT_PROMPTS: dict[tuple[bool, str], str] = {
     (True, "default"): LOGIT_TASK_PROMPT,
     (False, "default"): LOGIT_AUDIO_TASK_PROMPT,
@@ -517,6 +612,7 @@ LOGIT_PROMPTS: dict[tuple[bool, str], str] = {
     (False, "sink"): LOGIT_SINK_AUDIO_TASK_PROMPT,
     (True, "sink_v2"): LOGIT_SINK_V2_AV_TASK_PROMPT,
     (False, "sink_v2"): LOGIT_SINK_V2_AUDIO_TASK_PROMPT,
+    (False, "sink_mumble"): LOGIT_SINK_MUMBLE_AUDIO_TASK_PROMPT,
 }
 
 # text-only lexical bias probe (Wave 8): the same ten digits judged from the words of the line alone, no audio
@@ -632,7 +728,8 @@ def logit_prompts(use_images: bool, variant: str = "default") -> tuple[str, str]
     """``(system prompt, digit task prompt)`` of a ``logit_mode`` arm; audio-only never mentions faces."""
     key = (bool(use_images), str(variant))
     if key not in LOGIT_PROMPTS:
-        raise ValueError(f"Unknown logit_prompt {variant!r}; known: default, sink, sink_v2")
+        raise ValueError(f"Unknown logit_prompt {variant!r}; known: default, sink, sink_v2, sink_mumble "
+                         "(audio-only)")
     return (LLM_SYSTEM_PROMPT if use_images else LLM_AUDIO_SYSTEM_PROMPT), LOGIT_PROMPTS[key]
 
 
@@ -1277,6 +1374,8 @@ class QwenOmniAdapter(ChatLLMAdapter):
       turned into neutral below ``anger_gate_threshold``;
     * ``text_only_probe`` (with ``logit_mode``, ``audio_mode="none"``): no audio and no images, only the target
       line (``LOGIT_SINK_TEXT_ONLY_PROMPT``), to measure how much the words alone push each emotion;
+    * ``audio_transform``: ``"lp500"``, ``"rev80"`` or ``"rev120"`` (``apply_audio_transform``) hides the words
+      of the loaded clip before encoding; pair it with ``logit_prompt="sink_mumble"``;
     * ``two_step_delivery`` (with ``logit_mode``): for an emotional, speaking clip, a second short greedy line
       ``int=<1-3>|del=<tags>`` given the chosen core; a malformed line keeps the baseline intensity.
     """
@@ -1397,7 +1496,11 @@ class QwenOmniAdapter(ChatLLMAdapter):
         conversation = [{"role": "system", "content": [{"type": "text", "text": self._system_prompt()}]},
                         {"role": "user", "content": content}]
         text = self.processor.apply_chat_template(conversation, add_generation_prompt=True, tokenize=False)
-        return dict(self.processor(text=text, audio=[load_wav(path)], images=images or None,
+        wav = load_wav(path)
+        transform = self._option("audio_transform")
+        if transform:
+            wav = apply_audio_transform(wav, str(transform))
+        return dict(self.processor(text=text, audio=[wav], images=images or None,
                                    return_tensors="pt", padding=True))
 
     def _generate_text(self, clip: Mapping[str, Any], config: Any, prompt: str | None = None) -> str:
@@ -1697,6 +1800,14 @@ ARM_REGISTRY: dict[str, ArmSpec] = {spec.arm_id: spec for spec in (
     ArmSpec("qwen25_omni_7b_text_only_sink", _QWEN_OMNI, "QwenOmniAdapter", modalities=("text",),
             audio_mode="none", use_images=False, uses_text=True,
             options={"logit_mode": True, "logit_prompt": "sink", "text_only_probe": True}),
+    # Wave 9: "mumbled speech" - the words are hidden by deterministic DSP, the prosody is kept
+    ArmSpec("qwen25_omni_7b_audio_mumble_lp500", _QWEN_OMNI, "QwenOmniAdapter", audio_mode="target",
+            use_images=False, options={"logit_mode": True, "logit_prompt": "sink_mumble", "audio_transform": "lp500"}),
+    ArmSpec("qwen25_omni_7b_audio_mumble_rev80", _QWEN_OMNI, "QwenOmniAdapter", audio_mode="target",
+            use_images=False, options={"logit_mode": True, "logit_prompt": "sink_mumble", "audio_transform": "rev80"}),
+    ArmSpec("qwen25_omni_7b_audio_mumble_rev120", _QWEN_OMNI, "QwenOmniAdapter", audio_mode="target",
+            use_images=False, options={"logit_mode": True, "logit_prompt": "sink_mumble",
+                                       "audio_transform": "rev120"}),
     ArmSpec("meralion_ser_v1", "MERaLiON/MERaLiON-SER-v1", "MeralionSerAdapter"),
     ArmSpec("qwen2_audio_dpo", "IHP-Lab/Qwen2-Audio_PCLM_DPO", "Qwen2AudioAdapter", options={"pclm": True}),
     ArmSpec("qwen2_audio_stock", "Qwen/Qwen2-Audio-7B-Instruct", "Qwen2AudioAdapter"),
@@ -1953,6 +2064,8 @@ def arm_prompt_sha256(spec: ArmSpec) -> str | None:
             if spec.options.get("anger_gate"):
                 parts += ("anger_gate=" + str(spec.options["anger_gate"]),
                           anger_gate_prompt(str(spec.options["anger_gate"]))[0])
+            if spec.options.get("audio_transform"):  # Wave 9: the audio the model hears is part of the "prompt"
+                parts += (f"audio_transform={spec.options['audio_transform']}@{AUDIO_TRANSFORM_VERSION}",)
         else:
             parts = (LLM_SYSTEM_PROMPT, LLM_TASK_PROMPT)
     return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()

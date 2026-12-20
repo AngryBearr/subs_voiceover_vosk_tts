@@ -51,7 +51,8 @@ LOGIT = "hybrid_logit"
 AV_SINK = "hybrid_av_logit_sink"
 AUDIO_SINK = "hybrid_audio_logit_sink"
 AUDIO_LOGIT = "hybrid_audio_logit"
-PREFERENCE = (AV_SINK, AUDIO_SINK, FAST, LOGIT, AUDIO_LOGIT, BASE)
+CASCADE = "hybrid_audio_av_cascade"
+PREFERENCE = (CASCADE, AV_SINK, AUDIO_SINK, FAST, LOGIT, AUDIO_LOGIT, BASE)
 CATEGORIES = ("agreement", "disagreement_only_llm", "disagreement_only_s1", "unique_mode", "fallback_only")
 TITLE = "Проверка утверждений об эмоциях"
 DESCRIPTION = "Посмотрите и послушайте выделенную реплику, затем оцените утверждение."
@@ -69,9 +70,9 @@ VERIFY_LABEL_CONFIG: dict[str, Any] = {
     "allow_alt": False, "allow_unclear": False, "hide_text_by_default": True,
 }
 AV_VARIANTS = frozenset({AV_SINK, LOGIT, FAST})
-AUDIO_VARIANTS = frozenset({AUDIO_SINK, AUDIO_LOGIT})
+AUDIO_VARIANTS = frozenset({AUDIO_SINK, AUDIO_LOGIT, CASCADE})
 MODEL_WORDS = (
-    r"emotion2vec|qwen|fastgen|av_logit|audio_logit|logit_sink|logit|meralion|"
+    r"emotion2vec|qwen|fastgen|av_logit|audio_logit|audio_av_cascade|logit_sink|logit|meralion|"
     r"hybrid|sensevoice|gemma|voxtral|stage1|stage2"
 )
 FORBIDDEN = re.compile(MODEL_WORDS + r"|sink|trap|ловушк", re.I)
@@ -221,6 +222,10 @@ def load_cues(
                                 and _without_latency(previous[field]) != _without_latency(row[field])):
                             raise ValueError(f"Conflicting {field} for cue {identity}")
                         previous[field] = row[field]
+                if row.get("n_frames") is not None:
+                    prev_frames = previous.get("n_frames")
+                    previous["n_frames"] = (row["n_frames"] if prev_frames is None
+                                            else max(prev_frames, row["n_frames"]))
             else:
                 row["variants"] = dict(row["variants"])
                 merged[identity] = row
@@ -271,6 +276,22 @@ def _eligible(row: Mapping[str, Any], min_duration_s: float = 0.0) -> bool:
             and row.get("is_speech") is not False
             and row.get("speech") is not False
             and (acoustics.get("speech_s") is None or acoustics["speech_s"] > 0))
+
+
+def _cascade_action(row: Mapping[str, Any]) -> str | None:
+    """Cascade action recorded on the cascade stage2 output or variant prediction, if any."""
+    for holder in (row.get("stage2_audio_av_cascade"), (row.get("variants") or {}).get(CASCADE)):
+        action = ((holder or {}).get("raw") or {}).get("cascade_action")
+        if isinstance(action, str):
+            return action
+    return None
+
+
+def _independent_source(row: Mapping[str, Any], model: str, source: str) -> str:
+    """Deduplicate cascade votes against the identical underlying arm that produced them."""
+    if model == CASCADE and source == "stage2_audio_av_cascade":
+        return "stage2_logit" if _cascade_action(row) == "av_sad_rescued" else "stage2_audio_logit_sink"
+    return source
 
 
 def claim_candidates(
@@ -328,7 +349,10 @@ def claim_candidates(
                     ) else f"stage2_{model.removeprefix('hybrid_')}"
                     if model.startswith("hybrid_") and reason in ("stage2", "stage2_av") else None
                 )
-            independent = sorted({source for source in sources.values() if source is not None})
+            independent = sorted({
+                _independent_source(row, model, source)
+                for model, source in sources.items() if source is not None
+            })
             stage2 = any(source.startswith("stage2_") for source in independent)
             category = ("agreement" if len(independent) >= 2 else
                         "unique_mode" if conflict and stage2 else
@@ -370,6 +394,7 @@ def trap_candidates(
     return [row for row in prevalidate_cues(cues)
             if _eligible(row, min_duration_s) and set(row["variants"]) == available
             and not any(reason == "stage2_parse_fallback" for reason in _fusion_reasons(row).values())
+            and _cascade_action(row) != "av_anger_vetoed"
             and all(pred["core"] == "neutral" and not pred["guard"]
                     and not pred.get("delivery") and not (pred.get("raw") or {}).get("delivery")
                     for pred in row["variants"].values())

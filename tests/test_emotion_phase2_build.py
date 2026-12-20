@@ -1215,7 +1215,7 @@ def finalist_cue(
 
 def test_known_variants_preference_and_legacy_default(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert phase2.PREFERENCE == (
-        phase2.AV_SINK, phase2.AUDIO_SINK, phase2.FAST, phase2.LOGIT, phase2.AUDIO_LOGIT, phase2.BASE,
+        phase2.CASCADE, phase2.AV_SINK, phase2.AUDIO_SINK, phase2.FAST, phase2.LOGIT, phase2.AUDIO_LOGIT, phase2.BASE,
     )
     row = cue(tmp_path, 1, ("joy",) * 3)
     row["variants"] = {model: prediction("joy", i % 3 + 1, ["tense"] if i % 2 else [])
@@ -1292,7 +1292,11 @@ def test_all_variant_source_attribution(tmp_path: Path, model: str, reason: str)
     source = ("stage1" if model == phase2.BASE or reason.endswith("fallback") or reason == "not_shortlisted"
               else f"stage2_{model.removeprefix('hybrid_')}" if reason in ("stage2", "stage2_av") else None)
     assert claim["model_sources"] == {model: source}
-    assert claim["independent_sources"] == ([source] if source else [])
+    expected_indep = (
+        "stage2_audio_logit_sink" if model == phase2.CASCADE and source == "stage2_audio_av_cascade"
+        else source
+    )
+    assert claim["independent_sources"] == ([expected_indep] if expected_indep else [])
     assert claim["bucket"] == ("disagreement_only_s1" if model == phase2.BASE else
                                "disagreement_only_llm" if source and source.startswith("stage2_") else
                                "fallback_only")
@@ -1562,3 +1566,105 @@ def test_raw_list_exclusion_and_parse_fallback_trap_and_stage1_conflict(tmp_path
     raw_list = tmp_path / "raw_excl.json"
     raw_list.write_text(json.dumps([{"episode": row["episode"], "index": 1}]), encoding="utf-8")
     assert phase2.load_cues([source], [raw_list]) == []
+
+
+@pytest.mark.parametrize("reason", ["stage2", "stage2_av"])
+@pytest.mark.parametrize("frames", [0, None, 3])
+def test_cascade_load_claim_select_build_without_required_frames(
+    tmp_path: Path, stub_pack_io: list[tuple[str, Any]], reason: str, frames: int | None,
+) -> None:
+    row = finalist_cue(tmp_path, 1, ("sad", "sad", "sad"))
+    row["variants"][phase2.CASCADE] = prediction("sad", 3, ["voice_break"])
+    row["fusion_reasons"][phase2.CASCADE] = reason
+    row["stage2_audio_av_cascade"] = prediction("sad")
+    row["n_frames"] = frames
+    row["text"] = "A cascade of events. We watched the cascade."
+    source = dump_input(tmp_path / "input.json", [row], "audio_av_cascade")
+    loaded = phase2.load_cues([source])
+    assert loaded[0]["stage2_audio_av_cascade"] == row["stage2_audio_av_cascade"]
+    assert phase2.PREFERENCE[0] == phase2.CASCADE
+    assert phase2.PREFERENCE.index(phase2.FAST) < phase2.PREFERENCE.index(phase2.LOGIT)
+    assert phase2.CASCADE not in phase2.AV_VARIANTS and phase2.CASCADE in phase2.AUDIO_VARIANTS
+    candidates = phase2.claim_candidates(loaded)
+    assert len(candidates) == 1
+    claim = candidates[0]
+    assert claim["model_sources"][phase2.CASCADE] == "stage2_audio_av_cascade"
+    # Deduplicated against AUDIO_SINK when cascade stayed on audio (not av_sad_rescued).
+    assert "stage2_audio_logit_sink" in claim["independent_sources"]
+    assert claim["claimed_intensity"] == 3 and claim["claimed_delivery"] == ["voice_break"]
+    if frames == 0:
+        assert claim["models"] == sorted((phase2.CASCADE, phase2.AUDIO_SINK))
+        assert claim["independent_sources"] == ["stage2_audio_logit_sink"]
+        assert claim["bucket"] == "disagreement_only_llm"
+    chosen = phase2.select_claims(candidates, 1, 9)
+    out = tmp_path / "pack"
+    phase2.write_pack(chosen, out)
+    public = json.loads((out / MANIFEST_NAME).read_text(encoding="utf-8"))
+    key = json.loads((out / KEY_NAME).read_text(encoding="utf-8"))
+    entry = next(iter(key["items"].values()))
+    assert phase2.CASCADE in entry["models"]
+    assert entry["meta"]["model_sources"][phase2.CASCADE] == "stage2_audio_av_cascade"
+    assert entry["meta"]["all_variant_predictions"][phase2.CASCADE]["core"] == "sad"
+    assert public["groups"][0]["hidden_text"]["orig"] == row["text"]
+    phase2.verify_phase2_no_leaks(public, out, key=key)
+    for token in ("audio_av_cascade", "hybrid_audio_av_cascade", "stage2_audio_av_cascade"):
+        assert phase2.FORBIDDEN.search(token) and phase2.HIDDEN_FORBIDDEN.search(token)
+        for hidden in (True, False):
+            changed = copy.deepcopy(public)
+            target = changed["groups"][0]["hidden_text"] if hidden else changed["groups"][0]
+            target["orig" if hidden else "text"] = f"This is {token}."
+            with pytest.raises(ValueError, match="leak"):
+                phase2.verify_phase2_no_leaks(changed, key=key)
+    assert not phase2.HIDDEN_FORBIDDEN.search("The cascade was loud.")
+
+
+def test_cascade_dedup_trap_veto_and_n_frames_merge(tmp_path: Path) -> None:
+    # 1. audio_only cascade + audio_logit_sink share one underlying source -> no fake agreement.
+    row = finalist_cue(tmp_path, 1, ("neutral", "anger", "neutral"))
+    row["variants"][phase2.CASCADE] = prediction("anger")
+    row["fusion_reasons"][phase2.CASCADE] = "stage2"
+    row["stage2_audio_av_cascade"] = {**prediction("anger"), "raw": {"cascade_action": "audio_only"}}
+    claims = phase2.claim_candidates([row], [phase2.CASCADE, phase2.AUDIO_SINK], TTS_CORES)
+    assert len(claims) == 1
+    assert claims[0]["independent_sources"] == ["stage2_audio_logit_sink"]
+    assert claims[0]["bucket"] == "disagreement_only_llm"
+    assert claims[0]["model_sources"][phase2.CASCADE] == "stage2_audio_av_cascade"
+
+    # 2. av_sad_rescued cascade + hybrid_logit share stage2_logit -> no fake agreement.
+    sad_row = finalist_cue(tmp_path, 2, ("neutral", "neutral", "sad"))
+    sad_row["variants"][phase2.CASCADE] = prediction("sad")
+    sad_row["fusion_reasons"][phase2.CASCADE] = "stage2"
+    sad_row["stage2_audio_av_cascade"] = {**prediction("sad"), "raw": {"cascade_action": "av_sad_rescued"}}
+    sad_claims = phase2.claim_candidates([sad_row], [phase2.CASCADE, phase2.LOGIT], TTS_CORES)
+    assert len(sad_claims) == 1
+    assert sad_claims[0]["independent_sources"] == ["stage2_logit"]
+    assert sad_claims[0]["bucket"] == "disagreement_only_llm"
+
+    # 3. {CASCADE, AV_SINK} with n_frames == 0 drops AV_SINK because CASCADE is in AUDIO_VARIANTS.
+    missing_row = finalist_cue(tmp_path, 3, ("anger", "anger", "anger"))
+    missing_row["variants"][phase2.CASCADE] = prediction("anger")
+    missing_row["fusion_reasons"][phase2.CASCADE] = "stage2"
+    missing_row["n_frames"] = 0
+    m_claims = phase2.claim_candidates([missing_row], [phase2.CASCADE, phase2.AV_SINK], TTS_CORES)
+    assert len(m_claims) == 1 and m_claims[0]["models"] == [phase2.CASCADE]
+
+    # 4. av_anger_vetoed cue is never eligible as a calm trap.
+    vetoed = finalist_cue(tmp_path, 4, ("neutral", "neutral", "neutral"))
+    vetoed["variants"] = {phase2.BASE: prediction("neutral"), phase2.CASCADE: prediction("neutral")}
+    vetoed["fusion_reasons"] = {phase2.BASE: "stage1", phase2.CASCADE: "stage2"}
+    vetoed["stage2_audio_av_cascade"] = {**prediction("neutral"), "raw": {"cascade_action": "av_anger_vetoed"}}
+    assert phase2.trap_candidates([vetoed]) == []
+
+    # 5. Merging cascade-only (n_frames=None) and eager AV (n_frames=3) keeps 3 in either order.
+    cas_doc = finalist_cue(tmp_path, 5, ("sad", "sad", "sad"))
+    cas_doc["variants"] = {phase2.BASE: prediction("neutral"), phase2.CASCADE: prediction("sad")}
+    cas_doc["fusion_reasons"] = {phase2.BASE: "stage1", phase2.CASCADE: "stage2"}
+    cas_doc["n_frames"] = None
+    av_doc = finalist_cue(tmp_path, 5, ("sad", "sad", "sad"))
+    av_doc["variants"] = {phase2.BASE: prediction("neutral"), phase2.AV_SINK: prediction("sad")}
+    av_doc["fusion_reasons"] = {phase2.BASE: "stage1", phase2.AV_SINK: "stage2"}
+    av_doc["n_frames"] = 3
+    p_cas = dump_input(tmp_path / "cas.json", [cas_doc], "audio_av_cascade")
+    p_av = dump_input(tmp_path / "av.json", [av_doc], "av_logit_sink")
+    assert phase2.load_cues([p_cas, p_av])[0]["n_frames"] == 3
+    assert phase2.load_cues([p_av, p_cas])[0]["n_frames"] == 3

@@ -597,6 +597,8 @@ class Fakes:
         self.shift = 0.0  # added to stage 2 scores to imitate drift
         self.core = "anger"
         self.frames = True
+        self.outputs: dict[tuple[str, int], dict[str, Any]] = {}
+        self.frame_counts: dict[int, int] = {}
 
     def record(self, clip: Mapping[str, Any]) -> int:
         assert Path(clip["target"]).is_file()
@@ -641,6 +643,8 @@ def fakes(monkeypatch: pytest.MonkeyPatch) -> Fakes:
             state.stage2_calls.append((self.spec.arm_id, int(clip["cue"]), dict(clip["frames"]),
                                        self.spec.use_images))
             assert not self.spec.uses_text and self.spec.use_images is bool(clip["frames"])
+            if (key := (self.spec.arm_id, int(clip["cue"]))) in state.outputs:
+                return copy.deepcopy(state.outputs[key])
             if mode == "fastgen":
                 return ebr.parse_llm_emotion_response(f"core={state.core}|int=2|del=tense|conf={0.8 + state.shift}")
             logits = [0.0] * 10
@@ -658,7 +662,9 @@ def fakes(monkeypatch: pytest.MonkeyPatch) -> Fakes:
             pass
 
         def extract(self, start_s: float, end_s: float, out_dir: Path, stem: str) -> dict[str, str]:
-            return {key: str(out_dir / f"{stem}_{key}.png") for key in ebr.FRAME_KEYS} if state.frames else {}
+            state.log.append(f"extract {stem} {start_s} {end_s}")
+            count = state.frame_counts.get(int(stem), len(ebr.FRAME_KEYS) if state.frames else 0)
+            return {key: str(out_dir / f"{stem}_{key}.png") for key in ebr.FRAME_KEYS[:count]}
 
     def make(arm_id: str, device: str) -> ebr.EmotionAdapter:
         return (Emotion if arm_id == "emotion2vec_base" else Qwen)(ebr.ARM_REGISTRY[arm_id], device)
@@ -1067,7 +1073,7 @@ def test_wave6_defaults() -> None:
 
 
 def test_stage2_arms_and_frames_per_mode() -> None:
-    assert [de.needs_frames(m) for m in de.STAGE2_MODES] == [True, True, True, False, False, True]
+    assert [de.needs_frames(m) for m in de.STAGE2_MODES] == [True, True, True, False, False, True, False]
     for mode, arm in (("audio_logit", "qwen25_omni_7b_audio_logit"),
                       ("audio_logit_sink", "qwen25_omni_7b_audio_logit_sink"),
                       ("av_logit_sink", "qwen25_omni_7b_av_logit_sink")):
@@ -1633,3 +1639,273 @@ def test_legacy_cold_replay_does_not_enable_new_gates(tmp_path: Path, fakes: Fak
     assert "--no-early-skip-short" in command and "--no-shortlist-all-eligible" in command
     assert "--max-second-speaker-s" not in command
     assert saved["cues"][7]["stage1"]["raw"]["core"] == "anger"  # old inference, not synthetic neutral
+
+
+# Track 9B: selective audio -> AV cascade, without loading any weights.
+CASCADE = "audio_av_cascade"
+
+
+def _cascade_output(core: str = "neutral", confidence: float = .9, **extra: Any) -> dict[str, Any]:
+    return {"core": core, "confidence": confidence, "intensity": 2,
+            "scores": {core: confidence, "sad": .25} if core != "sad" else {"sad": confidence}, **extra}
+
+
+def _cascade_stage2(tmp: Path, fakes: Fakes, outputs: Sequence[dict[str, Any]], *,
+                    modes: str = CASCADE, guards: Sequence[str] = (), **config_changes: Any
+                    ) -> tuple[list[dict[str, Any]], de._Stopwatch, dict[int, dict[str, str]]]:
+    rows, targets = [], []
+    for i, output in enumerate(outputs):
+        target = tmp / f"{i:05}.wav"
+        target.touch()
+        targets.append(str(target))
+        rows.append({
+            "cue": i + 1, "episode_dir": str(tmp / f"episode{i // 2}"),
+            "episode": f"video{i // 2}.mkv", "source": {"start": 100.0},
+            "start_s": float(i * 2), "end_s": float(i * 2 + 1.5),
+            "baseline": CALM, "base_guards": list(guards), "stage2": {},
+            "decision": de.ShortlistDecision(True, ["all_eligible"], None),
+        })
+        fakes.outputs[(de.STAGE2_ARMS[CASCADE], i + 1)] = output
+    config = {k: getattr(de.build_parser().parse_args([]), k) for k in de.CONFIG_KEYS}
+    config.update(stage2_mode=modes, **config_changes)
+    ticks = iter(range(10_000))
+    watch = de._Stopwatch("cpu", lambda: float(next(ticks)))
+    frames: dict[int, dict[str, str]] = {}
+    if de.needs_frames(modes):
+        frames, _ = watch.run("frame_extract", de._extract_frames, rows, tmp, config["max_image_side"], watch)
+    de._run_stage2(rows, targets, frames, config, watch)
+    return rows, watch, frames
+
+
+@pytest.mark.parametrize("audio,av_output,guards,options,action,core", [
+    (_cascade_output(), _cascade_output("sad"), [], {}, "av_sad_rescued", "sad"),
+    (_cascade_output("sad", .4), _cascade_output("sad"), [], {}, "av_sad_rescued", "sad"),
+    (_cascade_output(scores={"sad": .2}), _cascade_output("sad"), [], {}, "av_sad_rescued", "sad"),
+    (_cascade_output(scores={"sad": .199}), None, [], {}, "audio_only", "neutral"),
+    (_cascade_output("joy"), None, [], {}, "audio_only", "joy"),
+    (_cascade_output(), _cascade_output("joy"), [], {}, "av_sad_kept_neutral", "neutral"),
+    (_cascade_output(), _cascade_output("sad", .4), [], {}, "av_sad_kept_neutral", "neutral"),
+    (_cascade_output(), _cascade_output("sad", nonspeech=True), [], {}, "av_sad_kept_neutral", "neutral"),
+    (_cascade_output(), _cascade_output("unknown", parse_failed=True), [], {},
+     "av_sad_kept_neutral", "neutral"),
+    (_cascade_output("anger"), _cascade_output(scores={"anger": .399}), [], {}, "av_anger_vetoed", "neutral"),
+    (_cascade_output("anger"), _cascade_output("joy", scores={"anger": .4}), [], {},
+     "av_anger_confirmed", "anger"),
+    (_cascade_output("anger"), _cascade_output("anger", nonspeech=True), [], {},
+     "av_anger_unverified", "anger"),
+    (_cascade_output("anger"), _cascade_output("anger", parse_failed=True), [], {},
+     "av_anger_unverified", "anger"),
+    (_cascade_output("anger"), _cascade_output(scores={}), [], {}, "av_anger_vetoed", "neutral"),
+    (_cascade_output("anger", .4, scores={"anger": .4}), None, [], {}, "audio_only", "neutral"),
+    (_cascade_output(nonspeech=True), None, [], {}, "audio_only", "neutral"),
+    (_cascade_output(parse_failed=True), None, [], {}, "audio_only", "neutral"),
+    (_cascade_output(), None, ["overlap"], {}, "audio_only", "neutral"),
+    (_cascade_output("anger"), None, ["overlap"], {}, "audio_only", "neutral"),
+    (_cascade_output(scores={"sad": 1.0}), None, [], {"cascade_sad_audio_min": 1.0}, "audio_only", "neutral"),
+    (_cascade_output("anger"), None, [], {"cascade_anger_av_min": 0.0}, "audio_only", "anger"),
+], ids=[
+    "sad-rescue", "guarded-audio-sad-rescue", "sad-boundary", "sad-below", "other-emotion",
+    "av-other-emotion", "av-low-confidence", "av-nonspeech", "av-parse-failure",
+    "anger-veto", "anger-confirm-boundary", "anger-nonspeech-veto", "anger-parse-veto",
+    "anger-missing-score-veto", "guarded-anger", "audio-nonspeech", "audio-parse-failure",
+    "audio-hard-guard", "anger-hard-guard", "sad-disabled", "anger-disabled",
+])
+def test_cascade_decisions(tmp_path: Path, fakes: Fakes, audio: dict[str, Any],
+                           av_output: dict[str, Any] | None, guards: list[str], options: dict[str, Any],
+                           action: str, core: str) -> None:
+    av_mode = "av_logit_sink" if audio["core"] == "anger" else "logit"
+    if av_output is not None:
+        fakes.outputs[(de.STAGE2_ARMS[av_mode], 1)] = av_output
+    rows, watch, frames = _cascade_stage2(tmp_path, fakes, [audio], guards=guards, **options)
+    prediction = rows[0]["stage2"][CASCADE]
+    raw = prediction["raw"]
+    assert (raw["cascade_action"], prediction["core"]) == (action, core)
+    assert fakes.stage2_calls[0] == (de.STAGE2_ARMS[CASCADE], 1, {}, False)
+    assert len(fakes.stage2_calls) == (2 if av_output is not None else 1)
+    assert prediction["latency_ms"] == (2000 if av_output is not None else 1000)
+    assert watch.samples(f"stage2_{CASCADE}_infer") == [prediction["latency_ms"] / 1000]
+    assert bool(frames) is (av_output is not None)
+    assert any(line.startswith("open ") for line in fakes.log) is (av_output is not None)
+    if action == "av_sad_rescued":
+        assert raw["cascade_audio_scores"] == audio["scores"] and raw["scores"] == av_output["scores"]
+        assert raw["cascade_av_mode"] == "logit"
+    elif action == "av_sad_kept_neutral":
+        assert raw["scores"] == audio["scores"]
+        assert raw["cascade_av_sad"] == float(av_output["scores"].get("sad", 0))
+    elif action.startswith("av_anger_"):
+        if action == "av_anger_unverified":
+            assert raw["scores"] == audio["scores"] and raw["cascade_av_anger"] is None
+        else:
+            p = float(av_output["scores"].get("anger", 0.0))
+            assert raw["scores"] == audio["scores"] and raw["cascade_av_anger"] == p
+            if action == "av_anger_vetoed":
+                assert raw["core"] == "neutral" and raw["cascade_step1_core"] == "anger"
+                assert raw["intensity"] is prediction["intensity"] is None
+                assert prediction["confidence"] == pytest.approx(1 - p) and prediction["guard"] == []
+    if action in ("av_sad_rescued", "av_anger_vetoed"):
+        # Exercise the real downstream fusion, including high min_confidence and anime fallback.
+        fused, reason = de.fuse_predictions(_prediction("anger"), prediction, show_type="anime",
+                                            min_confidence=.7, anime_audio_fallback=True)
+        assert (fused["core"], reason) == (core, "stage2")
+        assert fused["guard"] == []
+        assert fused["raw"]["cascade_action"] == action
+        assert fused["raw"]["scores"] == raw["scores"]
+        assert fused["final"]["tts_mood"] == ("neutral" if core == "neutral" else "sad")
+        if action == "av_anger_vetoed":
+            music_s1 = _prediction("neutral")
+            music_s1["raw"]["events"] = {"music": 0.9, "speech": 0.1}
+            music_s1["guard"] = ["music"]
+            fused_m, _ = de.fuse_predictions(music_s1, prediction, show_type="live", min_confidence=.7)
+            assert fused_m["guard"] == ["music"]
+
+
+def test_cascade_lazy_frames_group_by_episode_and_audio_first(tmp_path: Path, fakes: Fakes) -> None:
+    # Only rows 0, 1 and 4 qualify; row 2's episode must never open.
+    outputs = [_cascade_output(), _cascade_output("anger"), _cascade_output("joy"),
+               _cascade_output("joy"), _cascade_output()]
+    rows, watch, frames = _cascade_stage2(tmp_path, fakes, outputs)
+    assert list(frames) == [0, 1, 4]
+    assert [line for line in fakes.log if line.startswith("open ")] == [
+        "open video0.mkv 336", "open video2.mkv 336"]
+    assert [line for line in fakes.log if line.startswith("extract ")] == [
+        "extract 00000 100.0 101.5", "extract 00001 102.0 103.5", "extract 00004 108.0 109.5"]
+    assert [cue for _, cue, _, _ in fakes.stage2_calls[:5]] == [1, 2, 3, 4, 5]
+    assert all(not images and not shots for _, _, shots, images in fakes.stage2_calls[:5])
+    assert fakes.log.count("load qwen") == fakes.log.count("close qwen") == 1
+    assert watch.samples(f"stage2_{CASCADE}_infer") == [2, 2, 1, 1, 2]
+    timing = de.build_timing(watch, [CASCADE], episode_load_s=0, total_cues=5, n_cues=5, n_shortlisted=5)
+    assert timing["cascade_av_cues"] == 3
+    assert timing["frame_extract_cascade_s"] == timing["frame_extract_s"] > 0
+    assert timing["extrapolated_1200_s_audio_av_cascade"] == 1 + 1200 * (.6 + 1.6)
+    # Latencies cover inference alone, not the selective frame extraction.
+    assert [row["stage2"][CASCADE]["latency_ms"] for row in rows] == [2000, 2000, 1000, 1000, 2000]
+
+
+def test_cascade_estimate_keeps_minority_av_cost(tmp_path: Path, fakes: Fakes) -> None:
+    _, watch, _ = _cascade_stage2(tmp_path, fakes, [_cascade_output(), *[_cascade_output("joy")] * 4])
+    assert watch.samples(f"stage2_{CASCADE}_infer") == [2, 1, 1, 1, 1]
+    timing = de.build_timing(watch, [CASCADE], episode_load_s=0, total_cues=5, n_cues=5, n_shortlisted=5)
+    assert timing["cascade_av_cues"] == 1
+    assert timing["extrapolated_1200_s_audio_av_cascade"] == 1 + 1200 * (.2 + 1 + .2)
+    assert timing["raw_extrapolated_1200_s_audio_av_cascade"] == 1 + 240 * (
+        watch.get("frame_extract_cascade") + watch.get(f"stage2_{CASCADE}_infer"))
+
+
+@pytest.mark.parametrize("count", [0, 1, 3])
+def test_cascade_eager_reuse_and_audio_sibling_isolation(tmp_path: Path, fakes: Fakes, count: int) -> None:
+    fakes.frame_counts = {0: count, 1: count}
+    modes = f"logit,{CASCADE},audio_logit_sink"
+    rows, watch, frames = _cascade_stage2(tmp_path, fakes, [_cascade_output(), _cascade_output("joy")], modes=modes)
+    assert len([line for line in fakes.log if line.startswith("open ")]) == 1
+    assert len([line for line in fakes.log if line.startswith("extract ")]) == 2  # zero-frame attempts reused too
+    assert len(frames[0]) == count
+    cascade = rows[0]["stage2"][CASCADE]
+    assert cascade["raw"]["cascade_action"] == ("av_skipped_no_frames" if count == 0 else "av_sad_rescued")
+    # Sibling predictions are reused without duplicate model calls: 1 logit + 1 audio per cue (4 total).
+    assert len(fakes.stage2_calls) == 4
+    for arm, _, shots, images in fakes.stage2_calls:
+        if arm == de.STAGE2_ARMS["audio_logit_sink"]:
+            assert shots == {} and images is False
+    timing = de.build_timing(watch, de.stage2_modes(modes), episode_load_s=0, total_cues=2,
+                             n_cues=2, n_shortlisted=2)
+    # 1 of 1 episode qualifies: standalone cascade pays the full episode open overhead + its 1 cue extract.
+    eager_s = watch.get("frame_extract")
+    assert timing["frame_extract_cascade_s"] == 1.0 + (eager_s - 2.0)
+    assert timing["cascade_av_cues"] == 1
+    assert timing["extrapolated_1200_s_audio_logit_sink"] == 1201
+    assert timing["raw_extrapolated_1200_s_audio_logit_sink"] == 1201
+    assert timing["extrapolated_1200_s_audio_av_cascade"] == 1 + 1200 * (.5 + (1.5 if count else 1))
+    # Combined raw timing counts physical extraction exactly once, not the reused cascade share.
+    assert timing["raw_extrapolated_1200_s"] == 1 + 600 * (
+        watch.get("frame_extract") + watch.get("stage2_logit_infer")
+        + watch.get("stage2_audio_logit_sink_infer") + watch.get(f"stage2_{CASCADE}_infer"))
+
+
+def test_cascade_missing_frame_counts_only_attempted_cues(tmp_path: Path, fakes: Fakes) -> None:
+    directory = _long_cues(_make_episode(tmp_path))
+    fakes.outputs[(de.STAGE2_ARMS[CASCADE], 4)] = _cascade_output()
+    fakes.outputs[(de.STAGE2_ARMS[CASCADE], 5)] = _cascade_output("anger")
+    fakes.frame_counts = {3: 0, 4: 1}
+    doc = _run(directory, tmp_path / "o.json", "--stage2-mode", CASCADE, defaults=())
+    assert doc["episodes"][0]["cues_with_missing_frames"] == 2
+    cues = {cue["cue"]: cue for cue in doc["cues"]}
+    assert [cues[i]["n_frames"] for i in (1, 4, 5, 8, 12)] == [None, 0, 1, None, None]
+    assert cues[4]["stage2_audio_av_cascade"]["raw"]["cascade_action"] == "av_skipped_no_frames"
+    assert cues[4]["prediction"]["raw"]["cascade_action"] == "av_skipped_no_frames"
+    assert doc["timing"]["cascade_av_cues"] == 2
+    assert len([line for line in fakes.log if line.startswith("extract ")]) == 2
+
+
+def test_cascade_no_qualifiers_never_opens_video(tmp_path: Path, fakes: Fakes) -> None:
+    doc = _run(_long_cues(_make_episode(tmp_path)), tmp_path / "o.json", "--stage2-mode",
+               f"{CASCADE},audio_logit_sink", defaults=())
+    assert not any(line.startswith("open ") for line in fakes.log)
+    assert doc["timing"]["frame_extract_s"] == doc["timing"]["frame_extract_cascade_s"] == 0
+    assert doc["timing"]["cascade_av_cues"] == doc["episodes"][0]["cues_with_missing_frames"] == 0
+    assert all(cue["n_frames"] is None for cue in doc["cues"])
+    for cue in doc["cues"]:
+        if cue["shortlisted"]:
+            assert cue["stage2_audio_av_cascade"]["raw"]["cascade_action"] == "audio_only"
+            assert "cascade_action" not in cue["stage2_audio_logit_sink"]["raw"]
+
+
+def test_cascade_flags_prompt_fingerprint_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    parser = de.build_parser()
+    args = parser.parse_args(["--stage2-mode", CASCADE])
+    assert (args.cascade_sad_audio_min, args.cascade_anger_av_min) == (.2, .4)
+    assert de.AUDIO_ONLY_MODES == ("audio_logit", "audio_logit_sink")
+    assert not de.needs_frames(f"{CASCADE},audio_logit_sink") and de.needs_frames(f"{CASCADE},logit")
+    assert de.STAGE2_ARMS[CASCADE] == de.STAGE2_ARMS["audio_logit_sink"]
+    for flag in ("--cascade-sad-audio-min", "--cascade-anger-av-min"):
+        for value in ("nan", "inf", "-.1", "1.1"):
+            with pytest.raises(SystemExit):
+                parser.parse_args([flag, value])
+    original = de.arm_prompt_sha256
+    baseline = de.stage2_prompt_sha256(CASCADE)
+    assert baseline and len(baseline) == 64 and baseline == de.stage2_prompt_sha256(CASCADE)
+    for name in ("audio_logit_sink", "logit", "av_logit_sink"):
+        with monkeypatch.context() as patch:
+            patch.setattr(de, "arm_prompt_sha256",
+                          lambda spec: "changed" if spec.arm_id == de.STAGE2_ARMS[name] else original(spec))
+            assert de.stage2_prompt_sha256(CASCADE) != baseline
+    for name in de.STAGE2_ARMS:
+        if name != CASCADE:
+            assert de.stage2_prompt_sha256(name) == original(ebr.ARM_REGISTRY[de.STAGE2_ARMS[name]])
+
+
+def test_cascade_cold_verify_and_old_config_replay(tmp_path: Path, fakes: Fakes,
+                                                  subprocess_in_process: list[Any]) -> None:
+    directory = _long_cues(_make_episode(tmp_path))
+    fakes.outputs[(de.STAGE2_ARMS[CASCADE], 4)] = _cascade_output()
+    fakes.outputs[(de.STAGE2_ARMS["logit"], 4)] = _cascade_output("sad")
+    fakes.outputs[(de.STAGE2_ARMS[CASCADE], 5)] = _cascade_output("anger")
+    fakes.outputs[(de.STAGE2_ARMS["av_logit_sink"], 5)] = _cascade_output(scores={"anger": .1})
+    path = tmp_path / "cascade.json"
+    saved = _run(directory, path, "--stage2-mode", CASCADE, "--cascade-sad-audio-min", ".22",
+                  "--cascade-anger-av-min", ".45", defaults=())
+    assert saved["config"]["prompt_sha256"] == {CASCADE: de.stage2_prompt_sha256(CASCADE)}
+    assert de.main(["--cold-verify", str(path)]) == 0
+    args = de.build_parser().parse_args(subprocess_in_process[-1][0][3:])
+    assert (args.cascade_sad_audio_min, args.cascade_anger_av_min) == (.22, .45)
+    assert saved["cues"][3]["prediction"]["core"] == "sad"
+    assert saved["cues"][4]["prediction"]["core"] == "neutral"
+    fresh = copy.deepcopy(saved)
+    fresh["cues"][3][f"stage2_{CASCADE}"]["raw"]["cascade_audio_scores"]["sad"] += .001
+    assert not de.compare_documents(saved, fresh)["passed"]
+    assert de.compare_documents(saved, fresh, .01)["passed"]
+    fresh["cues"][3][f"stage2_{CASCADE}"]["raw"]["cascade_action"] = "audio_only"
+    assert not de.compare_documents(saved, fresh, 1)["passed"]
+    prompt_drift = copy.deepcopy(saved)
+    prompt_drift["config"]["prompt_sha256"][CASCADE] = "0" * 64
+    cmp_prompt = de.compare_documents(saved, prompt_drift)
+    assert not cmp_prompt["passed"] and not cmp_prompt["prompt_match"]
+    # Simulate pre-Wave-9 documents in all previously supported modes; no GPU or real-file reruns.
+    for mode in ("fastgen", "logit", "both", "audio_logit_sink", MIXED):
+        legacy_path = tmp_path / f"old_{mode}.json"
+        legacy = _run(directory, legacy_path, "--stage2-mode", mode, defaults=())
+        del legacy["config"]["cascade_sad_audio_min"]
+        del legacy["config"]["cascade_anger_av_min"]
+        legacy_path.write_text(json.dumps(legacy), encoding="utf-8")
+        assert de.main(["--cold-verify", str(legacy_path)]) == 0
+        replay = de.build_parser().parse_args(subprocess_in_process[-1][0][3:])
+        assert (replay.cascade_sad_audio_min, replay.cascade_anger_av_min) == (.2, .4)

@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import copy
 import dataclasses
+import hashlib
 import importlib.util
 import json
 import logging
@@ -73,12 +74,14 @@ log = logging.getLogger(__name__)
 
 SCHEMA = "emotion_detect/1"
 EPISODE_FILES = ("subs.en.json", "audio.wav", "source.json")  # any of these marks a prepared episode folder
-STAGE2_MODES = ("fastgen", "logit", "both", "audio_logit", "audio_logit_sink", "av_logit_sink")
+STAGE2_MODES = ("fastgen", "logit", "both", "audio_logit", "audio_logit_sink", "av_logit_sink",
+                "audio_av_cascade")
 SHOW_TYPES = ("live_action", "anime", "animation")
 STAGE1_ARM = "emotion2vec_base"
 STAGE2_ARMS = {"fastgen": "qwen25_omni_7b_av_fastgen", "logit": "qwen25_omni_7b_av_logit",
                "audio_logit": "qwen25_omni_7b_audio_logit", "audio_logit_sink": "qwen25_omni_7b_audio_logit_sink",
-               "av_logit_sink": "qwen25_omni_7b_av_logit_sink"}
+               "av_logit_sink": "qwen25_omni_7b_av_logit_sink",
+               "audio_av_cascade": "qwen25_omni_7b_audio_logit_sink"}
 # stage 2 modes that never look at the video: no keyframes are extracted for them
 AUDIO_ONLY_MODES = ("audio_logit", "audio_logit_sink")
 PARALINGUISTIC_EVENTS = ("laugh", "cry", "whisper", "shout", "sigh", "gasp")
@@ -658,8 +661,8 @@ def _stage2_mode_arg(value: str) -> str:
 
 
 def needs_frames(mode: str) -> bool:
-    """Does any arm of this stage 2 mode look at keyframes?"""
-    return any(m not in AUDIO_ONLY_MODES for m in stage2_modes(mode))
+    """Does any arm need eager keyframes? The cascade extracts its candidates lazily."""
+    return any(m not in (*AUDIO_ONLY_MODES, "audio_av_cascade") for m in stage2_modes(mode))
 
 
 def stage2_spec(mode: str, *, max_image_side: int, with_images: bool = True) -> ArmSpec:
@@ -672,6 +675,19 @@ def stage2_spec(mode: str, *, max_image_side: int, with_images: bool = True) -> 
         return spec
     return dataclasses.replace(spec, use_images=with_images,
                                options={**spec.options, "max_image_side": max_image_side})
+
+
+_AV_KEYFRAME_PREAMBLE = "The images are keyframes of the clip; the speaker may be visible."
+
+
+def stage2_prompt_sha256(mode: str) -> str | None:
+    """Fingerprint all three cascade prompts (plus AV keyframe preamble), leaving legacy hashes unchanged."""
+    if mode != "audio_av_cascade":
+        return arm_prompt_sha256(ARM_REGISTRY[STAGE2_ARMS[mode]])
+    parts = [arm_prompt_sha256(ARM_REGISTRY[STAGE2_ARMS[name]]) or ""
+             for name in ("audio_logit_sink", "logit", "av_logit_sink")]
+    parts.append(_AV_KEYFRAME_PREAMBLE)
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
 
 
 def model_clip(row: Mapping[str, Any], target: str, frames: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -701,6 +717,7 @@ def fuse_predictions(stage1: Mapping[str, Any], stage2: Mapping[str, Any] | None
     elif stage2["raw"].get("parse_failed") or stage2["raw"]["core"] == "unknown":
         base, reason = stage1, "stage2_parse_fallback"
     elif (anime_audio_fallback and show_type == "anime" and stage2["raw"]["core"] == "neutral"
+          and stage2["raw"].get("cascade_action") != "av_anger_vetoed"
           and not stage2["raw"].get("nonspeech") and stage1["raw"]["core"] not in ("neutral", "unknown")
           and float(stage1["confidence"]) >= anime_s1_conf_min):
         base, reason = stage1, "anime_audio_fallback"
@@ -712,9 +729,11 @@ def fuse_predictions(stage1: Mapping[str, Any], stage2: Mapping[str, Any] | None
     guards = set(base.get("guard") or []) - {"low_confidence"}  # apply_guards decides that one again
     if raw.get("nonspeech") or _is_music(stage1):
         guards.add("music")
+    # An explicit anger veto already chose neutral with confidence 1-p; don't add a spurious low_confidence guard.
+    effective_min_conf = 0.0 if raw.get("cascade_action") == "av_anger_vetoed" else min_confidence
     fused: dict[str, Any] = dict(apply_guards(
         raw["core"], raw.get("intensity"), raw["delivery"], float(base["confidence"]),
-        [g for g in GUARD_REASONS if g in guards], min_confidence,
+        [g for g in GUARD_REASONS if g in guards], effective_min_conf,
         cue=int(base["cue"]), alt=base.get("alt"), scores=raw["scores"]))
     fused["raw"] = {**raw, **fused["raw"]}
     fused["latency_ms"] = round(sum(float(p.get("latency_ms") or 0.0) for p in (stage1, stage2) if p), 3)
@@ -759,10 +778,22 @@ def build_timing(watch: _Stopwatch, modes: Sequence[str], *, episode_load_s: flo
         # the raw estimate keeps the time spent opening the videos, which is in no per-cue sample;
         # audio-only modes never need the video, even when an A/V mode of the same run opened it
         frames_s = 0.0
-        if any(mode not in AUDIO_ONLY_MODES for mode in chosen):
+        if any(needs_frames(mode) for mode in chosen):
             frames_s = (_per_cue_seconds(watch.samples("frame_extract_cue")) if steady
                         else watch.get("frame_extract") / max(n_shortlisted, 1))
-        stage2_s = sum(_per_cue_seconds(watch.samples(f"stage2_{mode}_infer"), steady=steady) for mode in chosen)
+        elif "audio_av_cascade" in chosen:
+            samples = watch.samples("frame_extract_cascade_cue")
+            frames_s = (_per_cue_seconds(samples) * len(samples) if steady
+                        else watch.get("frame_extract_cascade")) / max(n_shortlisted, 1)
+        stage2_s = 0.0
+        for mode in chosen:
+            if mode == "audio_av_cascade" and steady and watch.samples("cascade_audio_infer"):
+                # A median of A+B over all cues would erase B whenever only a minority needs AV.
+                av_samples = watch.samples("cascade_av_infer")
+                stage2_s += (_per_cue_seconds(watch.samples("cascade_audio_infer"))
+                             + _per_cue_seconds(av_samples) * len(av_samples) / max(n_shortlisted, 1))
+            else:
+                stage2_s += _per_cue_seconds(watch.samples(f"stage2_{mode}_infer"), steady=steady)
         return round(fixed_s + EXTRAPOLATE_CUES * (stage1_s + rate * (frames_s + stage2_s)), 3)
 
     timing: dict[str, Any] = {
@@ -777,6 +808,9 @@ def build_timing(watch: _Stopwatch, modes: Sequence[str], *, episode_load_s: flo
         "n_cues": n_cues, "n_shortlisted": n_shortlisted, "shortlist_rate": round(rate, 4),
         "stage1_skipped_cues": stage1_skipped_cues,
     }
+    if "audio_av_cascade" in modes:
+        timing.update(frame_extract_cascade_s=round(watch.get("frame_extract_cascade"), 4),
+                      cascade_av_cues=len(watch.samples("frame_extract_cascade_cue")))
     for prefix, steady in (("", True), ("raw_", False)):
         timing[f"{prefix}extrapolated_1200_s"] = estimate(modes, steady)
         timing.update({f"{prefix}extrapolated_1200_s_{mode}": estimate([mode], steady) for mode in modes})
@@ -815,6 +849,10 @@ class _Stopwatch:
 
     def get(self, name: str) -> float:
         return sum(self.samples(name))
+
+    def add(self, name: str, spent: float) -> None:
+        """Record a measured duration shared with another timer, without measuring it twice."""
+        self._samples.setdefault(name, []).append(spent)
 
     def samples(self, name: str) -> list[float]:
         return self._samples.get(name, [])
@@ -887,27 +925,79 @@ def _run_stage1(rows: Sequence[dict[str, Any]], tmp: Path, config: Mapping[str, 
     return targets, memory, {k: v for k, v in revisions.items() if v}
 
 
-def _extract_frames(rows: Sequence[Mapping[str, Any]], tmp: Path, max_side: int, watch: _Stopwatch
+def _extract_frames(rows: Sequence[Mapping[str, Any]], tmp: Path, max_side: int, watch: _Stopwatch,
+                    numbers: Sequence[int] | None = None
                     ) -> dict[int, dict[str, str]]:
     """Keyframe paths of shortlisted cues by row number; consecutive cues of one episode share a container."""
     frames: dict[int, dict[str, str]] = {}
     by_episode: dict[str, list[int]] = {}
-    for number, row in enumerate(rows):
+    for number in range(len(rows)) if numbers is None else numbers:
+        row = rows[number]
         if row["decision"].shortlisted:
             by_episode.setdefault(row["episode_dir"], []).append(number)
-    for numbers in by_episode.values():
-        first = rows[numbers[0]]
+    for ep_numbers in by_episode.values():
+        first = rows[ep_numbers[0]]
         offset_s = float(first["source"].get("start") or 0)
         with KeyframeExtractor(first["episode"], max_side) as extractor:
-            for number in numbers:
+            for number in ep_numbers:
                 row = rows[number]
-                frames[number], _ = watch.run("frame_extract_cue", extractor.extract, row["start_s"] + offset_s,
-                                              row["end_s"] + offset_s, tmp, f"{number:05}")
+                frames[number], spent = watch.run("frame_extract_cue", extractor.extract, row["start_s"] + offset_s,
+                                                  row["end_s"] + offset_s, tmp, f"{number:05}")
+                watch.add(f"frame_extract_cue_{number}", spent)
     return frames
 
 
-def _run_stage2(rows: Sequence[dict[str, Any]], targets: Sequence[str], frames: Mapping[int, Mapping[str, str]],
-                config: Mapping[str, Any], watch: _Stopwatch) -> tuple[dict[str, float], dict[str, str]]:
+def _cascade_candidate(prediction: Mapping[str, Any], config: Mapping[str, Any]) -> str | None:
+    """Choose the selective AV question from the finalized audio verdict."""
+    raw = prediction["raw"]
+    if raw.get("nonspeech") or raw.get("parse_failed"):
+        return None
+    sad_min = config.get("cascade_sad_audio_min", .20)
+    if (prediction["core"] == "neutral" and set(prediction["guard"]) <= {"low_confidence"}
+            and sad_min < 1 and float(raw["scores"].get("sad", 0.0)) >= sad_min):
+        return "sad"
+    if (prediction["core"] == "anger" and not prediction["guard"]
+            and config.get("cascade_anger_av_min", .40) > 0):
+        return "anger"
+    return None
+
+
+def _cascade_verdict(audio: dict[str, Any], av_prediction: Mapping[str, Any], candidate: str,
+                     anger_min: float) -> dict[str, Any]:
+    """Keep audio evidence unless a clean AV sadness rescue or an anger veto applies."""
+    av_raw = av_prediction["raw"]
+    if candidate == "sad":
+        if av_prediction["core"] == "sad" and not av_prediction["guard"]:
+            result = copy.deepcopy(dict(av_prediction))
+            result["raw"].update(cascade_audio_scores=dict(audio["raw"]["scores"]),
+                                 cascade_action="av_sad_rescued", cascade_av_mode="logit")
+        else:
+            result = audio
+            result["raw"].update(cascade_action="av_sad_kept_neutral",
+                                 cascade_av_sad=float(av_raw["scores"].get("sad", 0.0)))
+    else:
+        result = audio
+        if av_raw.get("nonspeech") or av_raw.get("parse_failed"):
+            result["raw"].update(cascade_av_anger=None, cascade_action="av_anger_unverified")
+        else:
+            p = float(av_raw["scores"].get("anger", 0.0))
+            result["raw"].update(cascade_av_anger=p, cascade_action="av_anger_confirmed")
+            if p < anger_min:
+                raw = result["raw"]
+                raw.update(core="neutral", intensity=None, cascade_step1_core="anger",
+                           cascade_action="av_anger_vetoed")
+                alt = result.get("alt")
+                result.update(apply_guards("neutral", None, raw["delivery"], 1 - p, [], 0.0,
+                                          cue=result["cue"], alt=alt if alt != "neutral" else None,
+                                          scores=raw["scores"]))
+                result["raw"] = {**raw, **result["raw"]}
+    result["latency_ms"] = round(float(audio["latency_ms"]) + float(av_prediction["latency_ms"]), 3)
+    return result
+
+
+def _run_stage2(rows: Sequence[dict[str, Any]], targets: Sequence[str], frames: dict[int, dict[str, str]],
+                config: Mapping[str, Any], watch: _Stopwatch, *, frame_dir: Path | None = None
+                ) -> tuple[dict[str, float], dict[str, str]]:
     """Fills ``row['stage2'][mode]`` for shortlisted rows with one loaded model, whatever the mode."""
     device, modes = watch.device, stage2_modes(config["stage2_mode"])
     enable_determinism(config["seed"])
@@ -916,20 +1006,78 @@ def _run_stage2(rows: Sequence[dict[str, Any]], targets: Sequence[str], frames: 
     try:
         watch.run("stage2_load", adapter.load)
         revision = loaded_revision(adapter)
-        for done, number in enumerate(frames, 1):
-            row, shots = rows[number], frames[number]
+        shortlisted = [number for number, row in enumerate(rows) if row["decision"].shortlisted]
+        candidates: dict[int, str] = {}
+        cascade_seconds: dict[int, float] = {}
+
+        def predict(number: int, mode: str, shots: Mapping[str, str], timer: str
+                    ) -> tuple[dict[str, Any], float]:
+            clip = model_clip(rows[number], targets[number], shots)
+            adapter.spec = stage2_spec(mode, max_image_side=config["max_image_side"], with_images=bool(shots))
+            output, spent = watch.run(timer, adapter.predict, clip)
+            return finalize_prediction(
+                clip, output, min_confidence=config["min_confidence"],
+                apply_base_guards=config["apply_base_guards"], latency_ms=spent * 1000), spent
+
+        for done, number in enumerate(shortlisted, 1):
+            row, shots = rows[number], frames.get(number, {})
+            step1_audio: tuple[dict[str, Any], float] | None = None
             for mode in modes:
                 # an audio-only mode never sees the keyframes an A/V mode of the same run asked for
-                mode_shots = shots if mode not in AUDIO_ONLY_MODES else {}
-                clip = model_clip(row, targets[number], mode_shots)
-                # ``predict`` reads the mode from the spec, so the loaded weights serve every mode
-                adapter.spec = stage2_spec(mode, max_image_side=config["max_image_side"],
-                                           with_images=bool(mode_shots))
-                output, spent = watch.run(f"stage2_{mode}_infer", adapter.predict, clip)
-                row["stage2"][mode] = finalize_prediction(
-                    clip, output, min_confidence=config["min_confidence"],
-                    apply_base_guards=config["apply_base_guards"], latency_ms=spent * 1000)
-            _progress("stage 2", done, len(frames))
+                mode_shots = shots if mode not in (*AUDIO_ONLY_MODES, "audio_av_cascade") else {}
+                timer = f"stage2_{mode}_infer" if mode != "audio_av_cascade" else "cascade_audio_infer"
+                if mode in ("audio_logit_sink", "audio_av_cascade") and step1_audio is not None:
+                    prediction, spent = copy.deepcopy(step1_audio[0]), step1_audio[1]
+                    watch.add(timer, spent)
+                else:
+                    prediction, spent = predict(number, mode, mode_shots, timer)
+                    if mode in ("audio_logit_sink", "audio_av_cascade"):
+                        step1_audio = (copy.deepcopy(prediction), spent)
+                row["stage2"][mode] = prediction
+                if mode == "audio_av_cascade":
+                    cascade_seconds[number] = spent
+                    prediction["raw"]["cascade_action"] = "audio_only"
+                    candidate = _cascade_candidate(prediction, config)
+                    if candidate is not None:
+                        candidates[number] = candidate
+            _progress("stage 2", done, len(shortlisted))
+
+        if candidates:
+            eager_s = watch.get("frame_extract")
+            eager_cue_s = sum(watch.get(f"frame_extract_cue_{number}") for number in frames)
+            eager_eps = len({rows[number]["episode_dir"] for number in frames})
+            reused = [number for number in candidates if number in frames]  # {} is a cached failed attempt
+            missing = [number for number in candidates if number not in frames]
+            if missing:
+                tmp = frame_dir if frame_dir is not None else Path(targets[missing[0]]).parent
+                extracted, spent = watch.run("frame_extract_cascade", _extract_frames, rows, tmp,
+                                             config["max_image_side"], watch, missing)
+                frames.update(extracted)
+                watch.add("frame_extract", spent)
+            # Charge the standalone cascade container-open overhead per qualifying episode, not per cue.
+            if reused:
+                reused_s = sum(watch.get(f"frame_extract_cue_{number}") for number in reused)
+                reused_eps = len({rows[number]["episode_dir"] for number in reused})
+                watch.add("frame_extract_cascade",
+                          reused_s + max(0.0, eager_s - eager_cue_s) * reused_eps / max(eager_eps, 1))
+            for number, candidate in candidates.items():
+                watch.add("frame_extract_cascade_cue", watch.get(f"frame_extract_cue_{number}"))
+                audio = rows[number]["stage2"]["audio_av_cascade"]
+                if not frames[number]:
+                    audio["raw"]["cascade_action"] = "av_skipped_no_frames"
+                    continue
+                mode = "logit" if candidate == "sad" else "av_logit_sink"
+                if mode in rows[number]["stage2"]:
+                    av_prediction = rows[number]["stage2"][mode]
+                    spent = float(av_prediction["latency_ms"]) / 1000.0
+                    watch.add("cascade_av_infer", spent)
+                else:
+                    av_prediction, spent = predict(number, mode, frames[number], "cascade_av_infer")
+                cascade_seconds[number] += spent
+                rows[number]["stage2"]["audio_av_cascade"] = _cascade_verdict(
+                    audio, av_prediction, candidate, config.get("cascade_anger_av_min", .40))
+        for spent in cascade_seconds.values():
+            watch.add("stage2_audio_av_cascade_infer", spent)
         memory = {"stage2_peak_vram_mb": round(_peak_mb(device), 1),
                   "stage2_peak_reserved_mb": round(_peak_reserved_mb(device), 1)}
     finally:
@@ -985,9 +1133,10 @@ def detect(requests: Sequence[Mapping[str, Any]], config: Mapping[str, Any], *, 
     max_second = config.get("max_second_speaker_s")
     if max_second is not None and (not math.isfinite(float(max_second)) or float(max_second) <= 0):
         raise ValueError(f"max_second_speaker_s must be finite and > 0, got {max_second!r}")
-    # plain strings, canonical mode, and explicit Wave 8 defaults in the saved document for cold-verify parity
+    # Plain strings, canonical mode and explicit defaults in the saved document for cold-verify parity.
     config = {
         "early_skip_short": True, "shortlist_all_eligible": False, "max_second_speaker_s": None,
+        "cascade_sad_audio_min": .20, "cascade_anger_av_min": .40,
         **config, "exclude_clips": exclude_clips, "stage2_mode": parse_stage2_mode(config["stage2_mode"]),
     }
     excluded = load_exclusions(exclude_clips)
@@ -1020,21 +1169,25 @@ def detect(requests: Sequence[Mapping[str, Any]], config: Mapping[str, Any], *, 
                 if needs_frames(config["stage2_mode"]):
                     frames, _ = watch.run("frame_extract", _extract_frames, rows, Path(folder),
                                           config["max_image_side"], watch)
-                else:  # audio-only stage 2: the video is never opened
-                    frames = {number: {} for number, row in enumerate(rows) if row["decision"].shortlisted}
-                peaks, found = _run_stage2(rows, targets, frames, config, watch)
+                peaks, found = _run_stage2(rows, targets, frames, config, watch, frame_dir=Path(folder))
                 memory.update(peaks)
                 revisions.update(found)
+    modes = stage2_modes(config["stage2_mode"])
+    lazy_cascade = "audio_av_cascade" in modes and not needs_frames(config["stage2_mode"])
     for number, row in enumerate(rows):
-        row["n_frames"] = len(frames[number]) if number in frames else None
+        if lazy_cascade:
+            # None = AV never attempted for this cue; 0 = attempted and failed; 1..3 = keyframes extracted.
+            row["n_frames"] = len(frames[number]) if number in frames else None
+        else:
+            row["n_frames"] = len(frames.get(number, {})) if row["decision"].shortlisted else None
     for episode in episodes:
         mine = [i for i, row in enumerate(rows) if row["episode_dir"] == episode["episode_dir"]]
         episode["shortlisted_cues"] = sum(rows[i]["decision"].shortlisted for i in mine)
-        episode["cues_with_missing_frames"] = (sum(len(frames[i]) < len(FRAME_KEYS) for i in mine if i in frames)
-                                               if needs_frames(config["stage2_mode"]) else 0)
+        episode["cues_with_missing_frames"] = sum(len(frames[i]) < len(FRAME_KEYS) for i in mine if i in frames)
 
-    modes, n_cues = stage2_modes(config["stage2_mode"]), len(rows)
-    timing = build_timing(watch, modes, episode_load_s=episode_load_s, n_cues=n_cues, n_shortlisted=len(frames),
+    n_cues = len(rows)
+    timing = build_timing(watch, modes, episode_load_s=episode_load_s, n_cues=n_cues,
+                          n_shortlisted=sum(row["decision"].shortlisted for row in rows),
                           stage1_skipped_cues=sum(bool(row["stage1"]["raw"].get("skipped_stage1")) for row in rows),
                           total_cues=sum(episode["total_cues"] for episode in episodes))
     document = {
@@ -1043,7 +1196,7 @@ def detect(requests: Sequence[Mapping[str, Any]], config: Mapping[str, Any], *, 
             "emotion2vec": ARM_REGISTRY[STAGE1_ARM].model_id,
             "ast": CachedAcousticAdapter.ast_model_id if config["use_ast"] else None,
             "stage2": ARM_REGISTRY[STAGE2_ARMS["fastgen"]].model_id},
-            "prompt_sha256": {mode: arm_prompt_sha256(ARM_REGISTRY[STAGE2_ARMS[mode]]) for mode in modes}},
+            "prompt_sha256": {mode: stage2_prompt_sha256(mode) for mode in modes}},
         "timing": timing, "memory": memory, "versions": _package_versions(revisions),
         "cues": [_cue_record(row, config) for row in rows],
     }
@@ -1097,6 +1250,19 @@ def compare_documents(saved: Mapping[str, Any], fresh: Mapping[str, Any], tolera
         return [(e["episode_dir"], e["media"], e["show_type"], e["subs_sha256"], e["audio_sha256"])
                 for e in doc["episodes"]]
 
+    def cascade_evidence(predictions: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+        return {gid: {key: value for key, value in prediction["raw"].items() if key.startswith("cascade_")}
+                for gid, prediction in predictions.items() if any(
+                    key.startswith("cascade_") for key in prediction["raw"])}
+
+    def evidence_matches(before: Any, after: Any) -> bool:
+        if isinstance(before, Mapping) and isinstance(after, Mapping):
+            return before.keys() == after.keys() and all(
+                evidence_matches(value, after[key]) for key, value in before.items())
+        if isinstance(before, float) and isinstance(after, (int, float)):
+            return abs(before - after) <= tolerance
+        return bool(before == after)
+
     rates = ("exact_label_match_rate", "exact_final_match_rate", "exact_discrete_match_rate")
 
     def matches(result: Mapping[str, Any]) -> bool:
@@ -1108,6 +1274,9 @@ def compare_documents(saved: Mapping[str, Any], fresh: Mapping[str, Any], tolera
     report = compare_runs([before, after])
     raw_before, raw_after = stage2(saved), stage2(fresh)
     raw_report = compare_runs([raw_before, raw_after])
+    saved_prompts = saved.get("config", {}).get("prompt_sha256")
+    fresh_prompts = fresh.get("config", {}).get("prompt_sha256")
+    prompt_match = True if saved_prompts is None else (saved_prompts == fresh_prompts)
     report.update({
         "tolerance": tolerance, "n_cues": len(saved["cues"]), "n_variants": len(before),
         "variants_match": set(before) == set(after), "routing_match": routing(saved) == routing(fresh),
@@ -1119,11 +1288,15 @@ def compare_documents(saved: Mapping[str, Any], fresh: Mapping[str, Any], tolera
         "inputs_match": inputs(saved) == inputs(fresh),
         "device_match": saved["memory"]["device"] == fresh["memory"]["device"],
         "versions_match": saved["versions"] == fresh["versions"],
+        "prompt_match": prompt_match,
+        "cascade_match": evidence_matches(cascade_evidence({**before, **raw_before}),
+                                          cascade_evidence({**after, **raw_after})),
     })
     report["passed"] = bool(
         before and matches(report)
         and all(report[key] for key in ("variants_match", "routing_match", "fusion_reasons_match", "n_frames_match",
-                                        "stage2_match", "inputs_match", "device_match", "versions_match")))
+                                        "stage2_match", "inputs_match", "device_match", "versions_match",
+                                        "prompt_match", "cascade_match")))
     return report
 
 
@@ -1134,9 +1307,11 @@ def _verify_command(saved: Mapping[str, Any], requests: Path, out: Path) -> list
                "--stage2-mode", saved["stage2_mode"], "--device", str(saved["memory"]["device"])]
     # documents from before Wave 6 have no Wave 6 keys: these values reproduce how they were made
     config = {"min_duration_s": 0.0, "use_ast": True, "ast_delivery": True, "non_speech_filter": False,
-              "early_skip_short": False, "shortlist_all_eligible": False, **config}
+              "early_skip_short": False, "shortlist_all_eligible": False,
+              "cascade_sad_audio_min": .20, "cascade_anger_av_min": .40, **config}
     for key in ("seed", "min_confidence", "s1_emo_min", "s1_uncertain_min", "ast_event_min", "z_threshold",
-                "max_image_side", "anime_s1_conf_min", "min_duration_s"):
+                "max_image_side", "anime_s1_conf_min", "min_duration_s",
+                "cascade_sad_audio_min", "cascade_anger_av_min"):
         command += [f"--{key.replace('_', '-')}", str(config[key])]
     command.append("--apply-base-guards" if config["apply_base_guards"] else "--no-apply-base-guards")
     command.append("--anime-audio-fallback" if config["anime_audio_fallback"] else "--no-anime-audio-fallback")
@@ -1268,7 +1443,8 @@ def _share(value: str) -> float:
 CONFIG_KEYS = ("stage2_mode", "seed", "min_confidence", "apply_base_guards", "s1_emo_min", "s1_uncertain_min",
                "ast_event_min", "z_threshold", "max_image_side", "anime_audio_fallback", "anime_s1_conf_min",
                "start_cue", "max_cues", "sample_cues", "exclude_clips", "min_duration_s", "use_ast", "ast_delivery",
-               "non_speech_filter", "early_skip_short", "shortlist_all_eligible", "max_second_speaker_s")
+               "non_speech_filter", "early_skip_short", "shortlist_all_eligible", "max_second_speaker_s",
+               "cascade_sad_audio_min", "cascade_anger_av_min")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1313,6 +1489,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--s1-emo-min", type=_share, default=0.40)
     parser.add_argument("--s1-uncertain-min", type=_share, default=0.35)
     parser.add_argument("--ast-event-min", type=_share, default=0.25)
+    parser.add_argument("--cascade-sad-audio-min", type=_share, default=.20,
+                        help="minimum audio sadness score for AV rescue (1 disables)")
+    parser.add_argument("--cascade-anger-av-min", type=_share, default=.40,
+                        help="minimum AV anger score to keep audio anger (0 disables the check)")
     parser.add_argument("--z-threshold", type=float, default=1.8)
     parser.add_argument("--max-image-side", type=_positive, default=336)
     parser.add_argument("--anime-audio-fallback", action=argparse.BooleanOptionalAction, default=False)

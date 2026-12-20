@@ -411,7 +411,7 @@ def test_registry_specs() -> None:
                 "qwen25_omni_7b_av_text", "qwen25_omni_7b_av_logit", "qwen25_omni_7b_av_logit_2step",
                 "qwen25_omni_7b_av_fastgen", "qwen2_audio_dpo", "qwen2_audio_stock", "r1_omni_05b",
                 "qwen25_omni_7b_audio_logit", "qwen25_omni_7b_audio_logit_sink", "qwen25_omni_7b_av_logit_sink",
-                "qwen25_omni_7b_audio_logit_sink_ctx", "meralion_ser_v1", *WAVE8_ARMS}
+                "qwen25_omni_7b_audio_logit_sink_ctx", "meralion_ser_v1", *WAVE8_ARMS, *WAVE9_ARMS}
     assert set(ebr.ARM_REGISTRY) == expected
     for spec in ebr.ARM_REGISTRY.values():
         assert spec.adapter in ebr.ADAPTERS and spec.audio_mode in ebr.AUDIO_MODES
@@ -1338,7 +1338,7 @@ PRE_WAVE8_HASHES: dict[str, str | None] = {
 
 
 def test_pre_wave8_arm_hashes_unchanged() -> None:
-    assert set(PRE_WAVE8_HASHES) | set(WAVE8_ARMS) == set(ebr.ARM_REGISTRY)
+    assert set(PRE_WAVE8_HASHES) | set(WAVE8_ARMS) | set(WAVE9_ARMS) == set(ebr.ARM_REGISTRY)
     for arm, expected in PRE_WAVE8_HASHES.items():
         assert ebr.arm_prompt_sha256(ebr.ARM_REGISTRY[arm]) == expected, arm
 
@@ -1580,3 +1580,220 @@ def test_text_only_probe_guards_and_uses_text_rules() -> None:
     # an ordinary arm with audio_mode="none" cannot open audio
     with pytest.raises(ValueError, match="no single file"):
         ebr.clip_audio_path(_clip("c01"), "none")
+
+
+# --- Wave 9: "mumbled speech" arms ---------------------------------------------------------------------------------
+
+WAVE9_ARMS = {"qwen25_omni_7b_audio_mumble_lp500": "lp500", "qwen25_omni_7b_audio_mumble_rev80": "rev80",
+              "qwen25_omni_7b_audio_mumble_rev120": "rev120"}
+
+# arm_prompt_sha256 of the Wave 8 arms, frozen before the Wave 9 change
+PRE_WAVE9_WAVE8_HASHES: dict[str, str] = {
+    "qwen25_omni_7b_audio_logit_sink_v2": "14714e0c775d06b116808a2ff9cf56a8a5003a5e8f898cd7eb780818fc5d564c",
+    "qwen25_omni_7b_av_logit_sink_v2": "dfcd5d516d8ddfb4b84b3295f6b561f6b4b13a2764a36fe6d3aeaa4d7d512d30",
+    "qwen25_omni_7b_audio_anger_gate": "decb82ad5d8c531ba114cb6b45512fd5a1556f92e95a632721f3a4beff744fe9",
+    "qwen25_omni_7b_audio_anger_style": "8ef04afdcaddf351dc33c2235e3ef182346a966fb663692025dab184b9ae3986",
+    "qwen25_omni_7b_text_only_sink": "1486dc3b721810aa0991c61c531704349a47cfb687b3bf58d3cb30fb44605ecb",
+}
+
+
+def _sine(freq: float, seconds: float = 2.0, amp: float = 0.3) -> np.ndarray:
+    t = np.arange(int(RATE * seconds)) / RATE
+    return (amp * np.sin(2 * np.pi * freq * t)).astype(np.float32)
+
+
+def _chirp(seconds: float = 2.0) -> np.ndarray:
+    """Rising chirp with a rising envelope: nothing about it is symmetric in time."""
+    t = np.arange(int(RATE * seconds)) / RATE
+    env = 0.2 + 0.6 * t / seconds
+    return (0.4 * env * np.sin(2 * np.pi * (120 * t + 400 * t ** 2))).astype(np.float32)
+
+
+def _rms(x: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(np.square(x.astype(np.float64)))))
+
+
+def test_pre_wave9_hashes_unchanged() -> None:
+    assert set(PRE_WAVE8_HASHES) | set(PRE_WAVE9_WAVE8_HASHES) | set(WAVE9_ARMS) == set(ebr.ARM_REGISTRY)
+    for arm, expected in {**PRE_WAVE8_HASHES, **PRE_WAVE9_WAVE8_HASHES}.items():
+        assert ebr.arm_prompt_sha256(ebr.ARM_REGISTRY[arm]) == expected, arm
+
+
+def test_wave9_registry_specs() -> None:
+    for arm, transform in WAVE9_ARMS.items():
+        spec = ebr.ARM_REGISTRY[arm]
+        assert (spec.adapter, spec.model_id, spec.audio_mode, spec.use_images, spec.uses_text) == (
+            "QwenOmniAdapter", "Qwen/Qwen2.5-Omni-7B", "target", False, False)
+        assert spec.options == {"logit_mode": True, "logit_prompt": "sink_mumble", "audio_transform": transform}
+
+
+def test_wave9_hashes_distinct() -> None:
+    hashes = {arm: ebr.arm_prompt_sha256(ebr.ARM_REGISTRY[arm]) for arm in WAVE9_ARMS}
+    sink = ebr.arm_prompt_sha256(ebr.ARM_REGISTRY["qwen25_omni_7b_audio_logit_sink"])
+    assert all(h and len(h) == 64 for h in hashes.values())
+    assert len(set(hashes.values()) | {sink}) == len(WAVE9_ARMS) + 1
+    older = {h for h in {**PRE_WAVE8_HASHES, **PRE_WAVE9_WAVE8_HASHES}.values() if h}
+    assert not set(hashes.values()) & older
+    # the transform alone changes the hash; the same transform on the plain sink prompt too
+    base = ebr.ARM_REGISTRY["qwen25_omni_7b_audio_logit_sink"]
+    lp_sink = ebr.ArmSpec("x", base.model_id, base.adapter, options={**base.options, "audio_transform": "lp500"})
+    assert ebr.arm_prompt_sha256(lp_sink) not in older | set(hashes.values())
+
+
+def test_sink_mumble_prompt() -> None:
+    system, task = ebr.logit_prompts(False, "sink_mumble")
+    assert (system, task) == (ebr.LLM_AUDIO_SYSTEM_PROMPT, ebr.LOGIT_SINK_MUMBLE_AUDIO_TASK_PROMPT)
+    lines = task.splitlines()
+    assert "muffled or scrambled" in lines[0] and "cannot be understood" in lines[0]
+    assert "pitch, rhythm, energy, and vocal tone" in lines[0]
+    assert lines[1] == "Classify the speaker's dominant emotion from vocal tone and prosody ONLY into ONE digit:"
+    assert len(lines) == 13 and lines[-1] == "Reply with ONLY one digit 0-9."
+    for digit, label in enumerate(ebr.LOGIT_DIGIT_LABELS):
+        assert lines[digit + 2].startswith(f"{digit}={label} (")
+    assert "no human voice at all" in lines[2] and "scrambled human voice is NOT nonspeech" in lines[2]
+    # the digit lines 1..9 are exactly those of the audio sink prompt
+    sink = ebr.LOGIT_SINK_AUDIO_TASK_PROMPT.splitlines()
+    assert lines[3:] == sink[2:] and lines[2] != sink[1]
+    forbidden = {"face", "facial", "image", "visible", "smirk", "smiling"}
+    assert not forbidden & set(re.findall(r"[a-z]+", task.lower()))
+    with pytest.raises(ValueError, match="sink_mumble"):
+        ebr.logit_prompts(True, "sink_mumble")  # audio-only variant
+
+
+@pytest.mark.parametrize("transform", ["lp500", "rev80", "rev120"])
+@pytest.mark.parametrize("seconds", [0.0, 1 / RATE, 0.05, 2.0, 2.0371])
+def test_audio_transform_shape_dtype_determinism(transform: str, seconds: float) -> None:
+    wav = _chirp(seconds) if seconds else np.zeros(0, dtype=np.float32)
+    out = ebr.apply_audio_transform(wav, transform)
+    again = ebr.apply_audio_transform(wav.copy(), transform)
+    assert out.shape == wav.shape and out.dtype == np.float32 and np.all(np.isfinite(out))
+    assert np.array_equal(out, again)
+    assert np.max(np.abs(out), initial=0.0) <= 0.95 + 1e-7
+    silent = ebr.apply_audio_transform(np.zeros_like(wav), transform)
+    assert silent.shape == wav.shape and silent.dtype == np.float32 and not np.any(silent)
+
+
+@pytest.mark.parametrize("transform", [None, ""])
+def test_audio_transform_none_is_identity(transform: str | None) -> None:
+    wav = _chirp(0.3)
+    out = ebr.apply_audio_transform(wav, transform)
+    assert out.dtype == np.float32 and np.array_equal(out, wav)
+    assert ebr.apply_audio_transform(wav.astype(np.float64), transform).dtype == np.float32
+
+
+def test_audio_transform_rejects_unknown() -> None:
+    for bad in ("lp400", "reverse", "REV80"):
+        with pytest.raises(ValueError, match="audio_transform"):
+            ebr.apply_audio_transform(_chirp(0.1), bad)
+
+
+def test_lp500_keeps_low_and_kills_high() -> None:
+    low, high = _sine(200.0), _sine(2500.0)
+    out_low = ebr.apply_audio_transform(low, "lp500")
+    # 200 Hz passes almost untouched away from the edges (RMS-matched, zero phase)
+    inner = slice(RATE // 10, -RATE // 10)
+    assert np.max(np.abs(out_low[inner] - low[inner])) < 0.01
+    # mixed signal: the 2500 Hz part is gone; RMS matching rescales the 200 Hz part only
+    mixed = (low + high) / 2
+    out = ebr.apply_audio_transform(mixed, "lp500").astype(np.float64)
+    spectrum = np.abs(np.fft.rfft(out))
+    freqs = np.fft.rfftfreq(out.size, 1 / RATE)
+    p_low = spectrum[np.argmin(np.abs(freqs - 200))]
+    p_high = spectrum[np.argmin(np.abs(freqs - 2500))]
+    assert p_high / p_low < 1e-3
+    # before RMS matching, a pure 2500 Hz tone loses more than 60 dB away from the edges
+    filtered = ebr._lowpass_500(high.astype(np.float64), RATE)
+    assert _rms(filtered[inner]) / _rms(high[inner]) < 1e-3
+    # and in the final waveform, capped makeup gain prevents amplifying stop-band noise back up
+    out_high = ebr.apply_audio_transform(high, "lp500")
+    assert _rms(out_high[inner]) / _rms(high[inner]) < 1e-2
+
+
+@pytest.mark.parametrize("transform,win", [("rev80", 1280), ("rev120", 1920)])
+def test_local_reversal_changes_signal_keeps_energy(transform: str, win: int) -> None:
+    wav = _chirp(2.0)
+    out = ebr.apply_audio_transform(wav, transform)
+    assert np.max(np.abs(out - wav)) > 0.1  # a non-symmetric signal really changes
+    assert abs(_rms(out) - _rms(wav)) / _rms(wav) < 1e-3  # RMS matched (no clipping at this level)
+    # local, not global: the envelope over 0.25 s blocks still rises like the input
+    blocks = [_rms(out[i:i + RATE // 4]) for i in range(0, out.size, RATE // 4)]
+    assert blocks[-1] > blocks[0] * 1.5
+    # interior samples are exactly the reversed frames (Hann 50 % OLA sums to 1): check one frame's middle
+    hop = win // 2
+    pos = 4 * hop
+    window = np.hanning(win + 1)[:-1]
+    x = wav.astype(np.float64)
+    expect = np.zeros(win)
+    expect[:hop] += x[pos - hop:pos + hop][::-1][hop:] * window[hop:]  # second half of the previous frame
+    expect[:hop] += x[pos:pos + win][::-1][:hop] * window[:hop]
+    raw = ebr._local_reversal(x, RATE, {"rev80": 0.08, "rev120": 0.12}[transform])
+    assert np.allclose(raw[pos:pos + hop], expect[:hop], atol=1e-9)
+    # sub-frame clips (<= half a frame and < one frame) reverse the real samples and keep full energy
+    for seconds in (0.03, 0.05):
+        short = _chirp(seconds)
+        out_short = ebr.apply_audio_transform(short, transform)
+        assert abs(_rms(out_short) - _rms(short)) / _rms(short) < 1e-3
+        assert np.allclose(out_short, short[::-1], atol=1e-5)
+        assert not np.allclose(out_short, short, atol=1e-3)
+
+
+def test_audio_transform_clips_peaks() -> None:
+    loud = np.clip(_chirp(1.0) * 4, -1.0, 1.0).astype(np.float32)
+    for transform in ("lp500", "rev80", "rev120"):
+        out = ebr.apply_audio_transform(loud, transform)
+        assert np.max(np.abs(out)) <= 0.95 + 1e-7 and np.all(np.isfinite(out))
+
+
+def _encode_audio(tmp_path: Path, spec: ebr.ArmSpec, wav: np.ndarray) -> np.ndarray:
+    sf.write(tmp_path / "t.wav", wav, RATE, subtype="FLOAT")
+    seen: dict[str, Any] = {}
+
+    class Processor:
+        def apply_chat_template(self, conversation: list[dict[str, Any]], **_: Any) -> str:
+            seen["conversation"] = conversation
+            return "text"
+
+        def __call__(self, *, text: str, audio: list[Any], images: Any, **_: Any) -> dict[str, Any]:
+            seen.update(audio=audio, images=images)
+            return {"input_ids": [[1]]}
+
+    adapter = ebr.QwenOmniAdapter(spec, "cpu")
+    adapter.processor = Processor()
+    adapter._encode({"cue": 1, "target": str(tmp_path / "t.wav"), "context": str(tmp_path / "t.wav")})
+    assert seen["images"] is None and len(seen["audio"]) == 1
+    seen["prompt"] = seen["conversation"][1]["content"][-1]["text"]
+    seen["system"] = seen["conversation"][0]["content"][0]["text"]
+    _encode_audio.last = seen  # type: ignore[attr-defined]
+    return np.asarray(seen["audio"][0])
+
+
+@pytest.mark.parametrize("arm,transform", list(WAVE9_ARMS.items()))
+def test_qwen_encode_sends_transformed_audio(tmp_path: Path, arm: str, transform: str) -> None:
+    wav = _chirp(1.0)
+    sent = _encode_audio(tmp_path, ebr.ARM_REGISTRY[arm], wav)
+    raw = ebr.load_wav(tmp_path / "t.wav")
+    assert np.array_equal(sent, ebr.apply_audio_transform(raw, transform))
+    assert not np.allclose(sent, raw, atol=1e-3)
+    seen = _encode_audio.last  # type: ignore[attr-defined]
+    assert seen["prompt"] == ebr.LOGIT_SINK_MUMBLE_AUDIO_TASK_PROMPT
+    assert seen["system"] == ebr.LLM_AUDIO_SYSTEM_PROMPT
+
+
+@pytest.mark.parametrize("arm", ["qwen25_omni_7b_audio_logit_sink", "qwen25_omni_7b_audio_logit_sink_v2",
+                                 "qwen25_omni_7b_audio", "qwen25_omni_7b_audio_anger_gate"])
+def test_qwen_encode_untouched_without_transform(tmp_path: Path, arm: str,
+                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*_: Any, **__: Any) -> np.ndarray:
+        raise AssertionError("apply_audio_transform must not run without audio_transform")
+
+    monkeypatch.setattr(ebr, "apply_audio_transform", boom)
+    wav = _chirp(1.0)
+    sent = _encode_audio(tmp_path, ebr.ARM_REGISTRY[arm], wav)
+    assert np.array_equal(sent, ebr.load_wav(tmp_path / "t.wav"))
+
+
+def test_qwen_encode_rejects_unknown_transform(tmp_path: Path) -> None:
+    spec = ebr.ArmSpec("bad", "Qwen/Qwen2.5-Omni-7B", "QwenOmniAdapter",
+                       options={"logit_mode": True, "logit_prompt": "sink_mumble", "audio_transform": "lp9000"})
+    with pytest.raises(ValueError, match="audio_transform"):
+        _encode_audio(tmp_path, spec, _chirp(0.2))
