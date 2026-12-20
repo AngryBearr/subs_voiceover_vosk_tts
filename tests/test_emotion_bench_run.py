@@ -411,7 +411,7 @@ def test_registry_specs() -> None:
                 "qwen25_omni_7b_av_text", "qwen25_omni_7b_av_logit", "qwen25_omni_7b_av_logit_2step",
                 "qwen25_omni_7b_av_fastgen", "qwen2_audio_dpo", "qwen2_audio_stock", "r1_omni_05b",
                 "qwen25_omni_7b_audio_logit", "qwen25_omni_7b_audio_logit_sink", "qwen25_omni_7b_av_logit_sink",
-                "qwen25_omni_7b_audio_logit_sink_ctx", "meralion_ser_v1"}
+                "qwen25_omni_7b_audio_logit_sink_ctx", "meralion_ser_v1", *WAVE8_ARMS}
     assert set(ebr.ARM_REGISTRY) == expected
     for spec in ebr.ARM_REGISTRY.values():
         assert spec.adapter in ebr.ADAPTERS and spec.audio_mode in ebr.AUDIO_MODES
@@ -1310,3 +1310,273 @@ def test_meralion_load_pins_logspace_to_cpu(monkeypatch: pytest.MonkeyPatch) -> 
     assert adapter.processor == "processor MERaLiON/MERaLiON-SER-v1"
     assert (seen["trust_remote_code"], seen["logspace_device"], seen["device"]) == (True, "cpu", "cpu")
     assert torch.logspace is original
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Wave 8: sink_v2 prompts, 2nd-pass anger verifiers, text-only lexical probe
+
+WAVE8_ARMS = ("qwen25_omni_7b_audio_logit_sink_v2", "qwen25_omni_7b_av_logit_sink_v2",
+              "qwen25_omni_7b_audio_anger_gate", "qwen25_omni_7b_audio_anger_style", "qwen25_omni_7b_text_only_sink")
+
+# arm_prompt_sha256 of every pre-Wave-8 arm, frozen before the Wave 8 change: cached runs must stay valid
+_GEN = "24dec809aa866d6fc6ec67da8fcc39da2a49552db807cafae664d9a6ee6c0e16"
+PRE_WAVE8_HASHES: dict[str, str | None] = {
+    "cached_acoustic": None, "sensevoice_target": None, "sensevoice_context": None, "emotion2vec_large": None,
+    "emotion2vec_base": None, "meralion_ser_v1": None,
+    "gemma4_e2b_audio": _GEN, "gemma4_e2b_av": _GEN, "gemma4_e2b_av_text": _GEN, "voxtral_mini_3b_audio": _GEN,
+    "voxtral_mini_3b_audio_text": _GEN, "qwen25_omni_7b_audio": _GEN, "qwen25_omni_7b_av": _GEN,
+    "qwen25_omni_7b_av_text": _GEN, "qwen25_omni_7b_av_fastgen": _GEN, "qwen2_audio_dpo": _GEN,
+    "qwen2_audio_stock": _GEN,
+    "qwen25_omni_7b_av_logit": "ff3c4a617f2f511974affb569bdfb85513438efcdadd2ba95af9c49adc2c7196",
+    "qwen25_omni_7b_av_logit_2step": "0c640e14ac6c93b0d4933f715ad767216977b51f37452ad10479a3f393f7136d",
+    "qwen25_omni_7b_audio_logit": "ae37ac14c13151796862b2ae4f8af6414ea2f3507977e5c2e2eeaa450c038649",
+    "qwen25_omni_7b_audio_logit_sink": "ea2057df0a6a9547205885b19a247ce2db8e891c15e27dca851536055482cec7",
+    "qwen25_omni_7b_av_logit_sink": "26f8b6cfb173feccc76b362dace8d0f08ea7dc2928993338f93503111d9cf482",
+    "qwen25_omni_7b_audio_logit_sink_ctx": "ea2057df0a6a9547205885b19a247ce2db8e891c15e27dca851536055482cec7",
+    "r1_omni_05b": "b345bdfa25c3248f1242cc89f0afff68c4cea92ff40f78896fa228affae902dc",
+}
+
+
+def test_pre_wave8_arm_hashes_unchanged() -> None:
+    assert set(PRE_WAVE8_HASHES) | set(WAVE8_ARMS) == set(ebr.ARM_REGISTRY)
+    for arm, expected in PRE_WAVE8_HASHES.items():
+        assert ebr.arm_prompt_sha256(ebr.ARM_REGISTRY[arm]) == expected, arm
+
+
+def test_pre_wave8_prompts_unchanged() -> None:
+    assert ebr.logit_prompts(False, "sink") == (ebr.LLM_AUDIO_SYSTEM_PROMPT, ebr.LOGIT_SINK_AUDIO_TASK_PROMPT)
+    assert "encouragement, or unclear/mixed emotion" in ebr.LOGIT_SINK_AUDIO_TASK_PROMPT
+    assert "NOT firm commands" not in ebr.LOGIT_SINK_AUDIO_TASK_PROMPT
+
+
+def test_wave8_registry_specs() -> None:
+    for arm, images in (("qwen25_omni_7b_audio_logit_sink_v2", False), ("qwen25_omni_7b_av_logit_sink_v2", True)):
+        spec = ebr.ARM_REGISTRY[arm]
+        assert spec.options["logit_mode"] is True and spec.options["logit_prompt"] == "sink_v2"
+        assert spec.use_images is images and spec.options.get("max_image_side") == (336 if images else None)
+        assert not spec.uses_text
+    for arm, mode, threshold in (("qwen25_omni_7b_audio_anger_gate", "binary", 0.50),
+                                 ("qwen25_omni_7b_audio_anger_style", "style", 0.35)):
+        spec = ebr.ARM_REGISTRY[arm]
+        assert (spec.audio_mode, spec.use_images, spec.uses_text) == ("target", False, False)
+        assert spec.options == {"logit_mode": True, "logit_prompt": "sink", "anger_gate": mode,
+                                "anger_gate_min_conf": 0.45, "anger_gate_threshold": threshold}
+    text = ebr.ARM_REGISTRY["qwen25_omni_7b_text_only_sink"]
+    assert (text.audio_mode, text.use_images, text.uses_text, text.modalities) == ("none", False, True, ("text",))
+    assert text.options == {"logit_mode": True, "logit_prompt": "sink", "text_only_probe": True}
+    assert "none" in ebr.AUDIO_MODES
+
+
+def test_sink_v2_prompts() -> None:
+    for prompt in (ebr.LOGIT_SINK_V2_AUDIO_TASK_PROMPT, ebr.LOGIT_SINK_V2_AV_TASK_PROMPT):
+        lines = prompt.splitlines()
+        assert len(lines) == 12 and lines[-1] == "Reply with ONLY one digit 0-9."
+        for digit, label in enumerate(ebr.LOGIT_DIGIT_LABELS):
+            assert lines[digit + 1].startswith(f"{digit}={label} (")
+        assert lines[4] == ("3=anger (clear audible hostility, aggression, or sharp irritation directed at someone or "
+                            "something \u2014 NOT firm commands, dramatic or theatrical delivery, distorted/broadcast "
+                            "voices, sarcasm, questioning, confusion, urgency, or cheering)")
+        assert lines[7] == ("6=surprise (shock, disbelief, confusion, puzzlement, questioning, sarcasm, encouragement, "
+                            "urgency, firm commands, dramatic or theatrical delivery, determination, "
+                            "distorted/broadcast voices, intense non-hostile speech that fits none of the other digits, "
+                            "or unclear/mixed emotion)")
+    forbidden = {"face", "facial", "image", "visible", "look", "smirk", "smiling"}
+    assert not forbidden & set(re.findall(r"[a-z]+", ebr.LOGIT_SINK_V2_AUDIO_TASK_PROMPT.lower()))
+    av = ebr.LOGIT_SINK_V2_AV_TASK_PROMPT
+    assert "active speaker's facial expression (ignore listeners' faces)" in av and "listener smiling" in av
+    assert ebr.logit_prompts(False, "sink_v2") == (ebr.LLM_AUDIO_SYSTEM_PROMPT, ebr.LOGIT_SINK_V2_AUDIO_TASK_PROMPT)
+    assert ebr.logit_prompts(True, "sink_v2") == (ebr.LLM_SYSTEM_PROMPT, ebr.LOGIT_SINK_V2_AV_TASK_PROMPT)
+    # the v2 prompts differ from v1 only in the anger and surprise lines
+    for v1, v2 in ((ebr.LOGIT_SINK_AUDIO_TASK_PROMPT, ebr.LOGIT_SINK_V2_AUDIO_TASK_PROMPT),
+                   (ebr.LOGIT_SINK_AV_TASK_PROMPT, ebr.LOGIT_SINK_V2_AV_TASK_PROMPT)):
+        diff = [i for i, (a, b) in enumerate(zip(v1.splitlines(), v2.splitlines())) if a != b]
+        assert diff == [4, 7]
+
+
+def test_wave8_hashes_unique() -> None:
+    hashes = {arm: ebr.arm_prompt_sha256(ebr.ARM_REGISTRY[arm]) for arm in WAVE8_ARMS}
+    assert all(h and len(h) == 64 for h in hashes.values())
+    assert len(set(hashes.values())) == len(WAVE8_ARMS)
+    assert not set(hashes.values()) & {h for h in PRE_WAVE8_HASHES.values() if h}
+    base = ebr.ARM_REGISTRY["qwen25_omni_7b_audio_anger_gate"]
+    other = ebr.ArmSpec("x", base.model_id, base.adapter, options={**base.options, "anger_gate_threshold": 0.9})
+    assert ebr.arm_prompt_sha256(other) == hashes["qwen25_omni_7b_audio_anger_gate"]  # thresholds: spec_options
+
+
+def _fake_qwen_seq(arm_id: str, monkeypatch: pytest.MonkeyPatch, logits_seq: list[list[float]],
+                   ) -> tuple[ebr.QwenOmniAdapter, list[dict[str, Any]], list[str | None]]:
+    """A QwenOmniAdapter whose fake forward pass returns ``logits_seq[i]`` (digits 0..9) on its i-th call."""
+    torch = pytest.importorskip("torch")
+    calls: list[dict[str, Any]] = []
+    prompts: list[str | None] = []
+    queue = list(logits_seq)
+
+    class Model:
+        dtype = None
+        device = "cpu"
+
+        def generate(self, *_: Any, **__: Any) -> Any:
+            raise AssertionError("logit arms never call generate()")
+
+        def __call__(self, input_ids: Any, **kwargs: Any) -> Any:
+            calls.append(dict(kwargs))
+            logits = torch.zeros((1, input_ids.shape[1], 200))
+            for digit, value in enumerate(queue.pop(0)):
+                logits[0, -1, 15 + digit] = value
+            return type("Out", (), {"logits": logits})()
+
+    adapter = ebr.make_adapter(arm_id, "cpu")
+    assert isinstance(adapter, ebr.QwenOmniAdapter)
+    adapter.model, adapter.processor = Model(), _FakeProcessor([])
+
+    def encode(clip: Mapping[str, Any], prompt: str | None = None) -> dict[str, Any]:
+        prompts.append(prompt)
+        return {"input_ids": torch.tensor([[1, 2, 3]])}
+
+    monkeypatch.setattr(adapter, "_encode", encode)
+    return adapter, calls, prompts
+
+
+GATE_ARMS = ("qwen25_omni_7b_audio_anger_gate", "qwen25_omni_7b_audio_anger_style")
+
+
+@pytest.mark.parametrize("arm", GATE_ARMS)
+@pytest.mark.parametrize("step1", [_digit_logits(d2=6.0), _digit_logits(d5=6.0), _digit_logits(d4=6.0),
+                                   _digit_logits(d1=6.0), _digit_logits(d0=6.0),
+                                   _digit_logits(d3=1.0, d1=0.9, d6=0.9)])  # weak anger below min_conf
+def test_anger_gate_skips_non_anger_and_weak_anger(monkeypatch: pytest.MonkeyPatch, arm: str,
+                                                   step1: list[float]) -> None:
+    adapter, calls, prompts = _fake_qwen_seq(arm, monkeypatch, [step1])
+    out = adapter.predict({"cue": 1})
+    assert calls == [{"use_cache": False}] and prompts == [None]  # one forward pass, the step-1 prompt
+    assert out == ebr.parse_logit_emotion_distribution([float(np.float32(x)) for x in step1])  # fake is fp32
+    assert "step1_anger_conf" not in (out.get("events") or {})
+
+
+def _gate_check(out: dict[str, Any], step1: dict[str, Any]) -> dict[str, Any]:
+    assert out["scores"] == step1["scores"]  # full step-1 9-class distribution kept
+    pred = ebr.finalize_prediction({"cue": 1}, out)
+    assert pred["raw"]["scores"] == pytest.approx(step1["scores"])
+    assert pred["raw"]["events"]["step1_anger_conf"] == pytest.approx(step1["confidence"])
+    return pred
+
+
+@pytest.mark.parametrize(("p1_logit", "keep"), [(3.0, True), (-3.0, False)])
+def test_anger_gate_binary(monkeypatch: pytest.MonkeyPatch, p1_logit: float, keep: bool) -> None:
+    step1_logits = _digit_logits(d3=6.0, d1=3.0)
+    step1 = ebr.parse_logit_emotion_distribution(step1_logits)
+    assert step1["core"] == "anger" and step1["confidence"] >= 0.45
+    adapter, calls, prompts = _fake_qwen_seq("qwen25_omni_7b_audio_anger_gate", monkeypatch,
+                                             [step1_logits, [0.0, p1_logit] + [9.0] * 8])
+    out = adapter.predict({"cue": 1})
+    assert calls == [{"use_cache": False}, {"use_cache": False}]
+    assert prompts == [None, ebr.ANGER_GATE_BINARY_PROMPT]
+    p1 = 1.0 / (1.0 + math.exp(-p1_logit))  # only digits 0 and 1 count, the other logits are ignored
+    events = out["events"]
+    assert events["anger_gate_p1"] == pytest.approx(p1) and events["anger_gate_p0"] == pytest.approx(1 - p1)
+    assert events["step1_anger_conf"] == pytest.approx(step1["confidence"])
+    pred = _gate_check(out, step1)
+    if keep:
+        assert out["core"] == "anger" and out["confidence"] == step1["confidence"]
+        assert pred["core"] == "anger" and pred["raw"]["events"]["anger_gate_rejected"] == 0.0
+    else:
+        assert out["core"] == "neutral" and out["intensity"] is None
+        assert out["confidence"] == pytest.approx(1 - p1)
+        assert pred["core"] == "neutral" and pred["guard"] == [] and pred["alt"] == "anger"
+        assert pred["raw"]["events"]["anger_gate_rejected"] == 1.0
+
+
+@pytest.mark.parametrize(("gate_logits", "keep", "top"), [
+    ([0.0, 4.0, 1.0, 0.0, 0.0], True, 1),  # angry wins clearly
+    ([0.0, 2.0, 4.0, 0.0, 0.0], False, 2),  # dramatic, not hostile
+    ([3.0, 0.0, 0.0, 0.0, 0.0], False, 0),  # calm / broadcast
+    ([0.0, 1.0, 0.9, 0.9, 0.9], False, 1),  # angry is top but below 0.35
+])
+def test_anger_gate_style(monkeypatch: pytest.MonkeyPatch, gate_logits: list[float], keep: bool, top: int) -> None:
+    step1_logits = _digit_logits(d3=6.0, d6=3.0)
+    step1 = ebr.parse_logit_emotion_distribution(step1_logits)
+    adapter, calls, prompts = _fake_qwen_seq("qwen25_omni_7b_audio_anger_style", monkeypatch,
+                                             [step1_logits, gate_logits + [9.0] * 5])
+    out = adapter.predict({"cue": 1})
+    assert len(calls) == 2 and prompts == [None, ebr.ANGER_GATE_STYLE_PROMPT]
+    probs = np.exp(gate_logits) / np.exp(gate_logits).sum()
+    events = out["events"]
+    for label, prob in zip(("calm", "angry", "dramatic", "excited", "fearful"), probs):
+        assert events[f"anger_style_{label}"] == pytest.approx(prob)
+    assert events["anger_gate_p1"] == pytest.approx(probs[1]) and events["anger_style_top"] == top
+    assert (out["core"] == "anger") is keep
+    if not keep:
+        assert out["intensity"] is None and out["confidence"] == pytest.approx(1 - probs[1])
+    _gate_check(out, step1)
+
+
+def test_anger_gate_bad_logits_keep_anger() -> None:
+    step1 = ebr.parse_logit_emotion_distribution(_digit_logits(d3=6.0))
+    out = ebr.apply_anger_gate(step1, [0.0, float("nan")], "binary", 0.5)
+    assert out["core"] == "anger" and out["events"]["anger_gate_failed"] == 1.0
+    with pytest.raises(ValueError, match="anger_gate"):
+        ebr.anger_gate_prompt("nope")
+
+
+def test_anger_gate_prompts_text() -> None:
+    assert ebr.ANGER_GATE_BINARY_PROMPT.endswith("Reply with ONLY 0 or 1.")
+    assert "\n0=ordinary, serious, firm, commanding" in ebr.ANGER_GATE_BINARY_PROMPT
+    lines = ebr.ANGER_GATE_STYLE_PROMPT.splitlines()
+    assert len(lines) == 7 and [ln[:2] for ln in lines[1:6]] == ["0=", "1=", "2=", "3=", "4="]
+    for prompt in (ebr.ANGER_GATE_BINARY_PROMPT, ebr.ANGER_GATE_STYLE_PROMPT):
+        assert "Ignore the topic, threats, violent words, and plot." in prompt
+
+
+def test_text_only_probe_encodes_no_audio_no_images() -> None:
+    seen: dict[str, Any] = {}
+
+    class Processor:
+        def apply_chat_template(self, conversation: list[dict[str, Any]], **_: Any) -> str:
+            seen["conversation"] = conversation
+            return "text"
+
+        def __call__(self, **kwargs: Any) -> dict[str, Any]:
+            seen["kwargs"] = kwargs
+            return {"input_ids": [[1]]}
+
+    adapter = ebr.make_adapter("qwen25_omni_7b_text_only_sink", "cpu")
+    adapter.processor = Processor()
+    # media paths that do not exist: nothing may try to open them
+    clip = _clip("c01", text="You killed him!")
+    adapter._encode(clip)
+    assert set(seen["kwargs"]) == {"text", "return_tensors", "padding"}
+    system_part, user = seen["conversation"]
+    assert system_part["content"][0]["text"] == ebr.LOGIT_TEXT_ONLY_SYSTEM_PROMPT
+    assert [item["type"] for item in user["content"]] == ["text"]
+    prompt = user["content"][0]["text"]
+    assert prompt.startswith("Target line: You killed him!\n\n") and prompt.endswith("Reply with ONLY one digit 0-9.")
+    lines = prompt.splitlines()
+    for digit, label in enumerate(ebr.LOGIT_DIGIT_LABELS):
+        assert lines[digit + 3].startswith(f"{digit}={label} (")
+    for empty in ("", "   ", None, []):
+        assert ebr.build_text_only_prompt({"text": empty}).startswith("Target line: -\n")
+    assert ebr.build_text_only_prompt({"text": ["Line one", " two "]}).startswith("Target line: Line one two\n")
+
+
+def test_text_only_probe_scores_digits(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter, calls, _ = _fake_qwen_seq("qwen25_omni_7b_text_only_sink", monkeypatch, [_digit_logits(d3=6.0)])
+    out = adapter.predict(_clip("c01", text="You killed him!"))
+    assert out["core"] == "anger" and set(out["scores"]) == set(CORE_EMOTIONS) and len(calls) == 1
+    assert out == ebr.parse_logit_emotion_distribution(_digit_logits(d3=6.0), {"z_rms": 0.5, "z_f0": None})
+
+
+def test_text_only_probe_guards_and_uses_text_rules() -> None:
+    # normal audio logit arms still refuse uses_text=True
+    spec = ebr.ArmSpec("bad", "Qwen/Qwen2.5-Omni-7B", "QwenOmniAdapter", uses_text=True,
+                       options={"logit_mode": True, "logit_prompt": "sink"})
+    with pytest.raises(ValueError, match="uses_text"):
+        ebr.QwenOmniAdapter(spec, "cpu")._prompt({"cue": 1})
+    # a text-only probe with audio or images is refused
+    for kwargs in ({"audio_mode": "target"}, {"audio_mode": "none", "use_images": True}):
+        bad = ebr.ArmSpec("bad", "Qwen/Qwen2.5-Omni-7B", "QwenOmniAdapter", uses_text=True,
+                          options={"logit_mode": True, "text_only_probe": True}, **kwargs)
+        with pytest.raises(ValueError, match="text_only_probe"):
+            ebr.QwenOmniAdapter(bad, "cpu")._prompt({"cue": 1, "text": "x"})
+    # an ordinary arm with audio_mode="none" cannot open audio
+    with pytest.raises(ValueError, match="no single file"):
+        ebr.clip_audio_path(_clip("c01"), "none")

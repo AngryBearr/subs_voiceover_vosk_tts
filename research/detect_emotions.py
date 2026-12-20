@@ -162,7 +162,65 @@ def _cue_window(cue: Mapping[str, Any], offset_s: float, duration_s: float) -> t
     return (start, end) if round(end * RATE) > round(start * RATE) else None
 
 
-def load_episode(directory: str | Path, *, show: str | None = None, show_type: str = "auto"
+def load_diarization_turns(episode_dir: str | Path) -> list[dict[str, Any]] | None:
+    """Read audio-clock turns, preferring refined DiariZen; None means no valid file is available."""
+    directory = Path(episode_dir)
+    refined = sorted(directory.glob("diarization.*.refined.*.json"),
+                     key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+    candidates = [*refined, directory / "diarization.diarizen-v2.json"]
+    seen_paths: set[Path] = set()
+    for path in candidates:
+        if path in seen_paths or not path.is_file():
+            continue
+        seen_paths.add(path)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            turns = data["turns"]
+            if not isinstance(turns, list) or not turns:
+                raise ValueError("expected a non-empty list of turns")
+            clean: list[dict[str, Any]] = []
+            for turn in turns:
+                start, end = float(turn["start"]), float(turn["end"])
+                speaker = turn["speaker"]
+                if not (math.isfinite(start) and math.isfinite(end) and end > start
+                        and isinstance(speaker, str) and speaker):
+                    raise ValueError("invalid turn")
+                clean.append({"start": start, "end": end, "speaker": speaker})
+            return clean
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            log.warning("%s: cannot read diarization turns (%s)", path, exc)
+    return None
+
+
+def _union_length(intervals: Sequence[tuple[float, float]]) -> float:
+    """Total union length of positive intervals (prevents double-counting overlapping turns)."""
+    ordered = sorted(intervals)
+    total, cur_s, cur_e = 0.0, ordered[0][0], ordered[0][1]
+    for s, e in ordered[1:]:
+        if s <= cur_e:
+            cur_e = max(cur_e, e)
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    return total + (cur_e - cur_s)
+
+
+def second_speaker_overlap(turns: Sequence[Mapping[str, Any]] | None, start_s: float,
+                           end_s: float) -> tuple[float | None, int | None]:
+    """Second-largest per-speaker union overlap and number of speakers inside the cue."""
+    if not turns:
+        return None, None
+    by_speaker: dict[str, list[tuple[float, float]]] = {}
+    for turn in turns:
+        lo, hi = max(start_s, float(turn["start"])), min(end_s, float(turn["end"]))
+        if hi > lo:
+            by_speaker.setdefault(str(turn["speaker"]), []).append((lo, hi))
+    ranked = sorted((_union_length(spans) for spans in by_speaker.values()), reverse=True)
+    return round(ranked[1], 4) if len(ranked) > 1 else 0.0, len(ranked)
+
+
+def load_episode(directory: str | Path, *, show: str | None = None, show_type: str = "auto",
+                 max_second_speaker_s: float | None = None
                  ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """``(episode metadata, rows)`` with acoustics, speaker baselines and base guards over ALL cues.
 
@@ -197,6 +255,7 @@ def load_episode(directory: str | Path, *, show: str | None = None, show_type: s
     }
     offset_s = float(source.get("start") or 0)
     samples, _ = sf.read(audio, dtype="float64")  # once: opening the file per cue is slow on some disks
+    turns = load_diarization_turns(directory)
     rows: list[dict[str, Any]] = []
     seen: set[int] = set()
     for position, cue in enumerate(subtitles):
@@ -210,13 +269,19 @@ def load_episode(directory: str | Path, *, show: str | None = None, show_type: s
             continue
         start_s, end_s = window
         acoustics = extract_cue_acoustics(samples, start_s, end_s)
+        second_speaker_s, n_turn_speakers = second_speaker_overlap(turns, start_s, end_s)
+        acoustics.update(second_speaker_s=second_speaker_s, n_turn_speakers=n_turn_speakers)
+        guards = detect_base_guards(cue, acoustics["snr_db"], acoustics["speech_s"])
+        if (max_second_speaker_s is not None and second_speaker_s is not None
+                and second_speaker_s >= max_second_speaker_s):
+            guards = [g for g in GUARD_REASONS if g in {*guards, "overlap"}]
         text = _text(cue)
         rows.append({
             **cue, "id": str(number), "cue": number, "episode_dir": str(directory), "episode": str(media),
             "show": show, "show_type": show_type, "source": source, "duration_s": episode["duration_s"],
             "start_s": start_s, "end_s": end_s, "text": text, "ru_text": russian.get(number, ""),
             "acoustics": acoustics, "non_speech": bool(cue.get("non_speech")) or is_non_speech(text),
-            "base_guards": detect_base_guards(cue, acoustics["snr_db"], acoustics["speech_s"]),
+            "base_guards": guards,
         })
     baselines = compute_speaker_baselines(rows)
     for row in rows:
@@ -438,7 +503,8 @@ def is_short_cue(start_s: float, end_s: float, min_duration_s: float) -> bool:
 def should_shortlist(stage1: Mapping[str, Any], baseline: Mapping[str, Any] | None = None, *,
                      apply_base_guards: bool = False, s1_emo_min: float = 0.40, s1_uncertain_min: float = 0.35,
                      ast_event_min: float = 0.25, z_threshold: float = 1.8, non_speech: bool = False,
-                     duration_s: float | None = None, min_duration_s: float = 0.0) -> ShortlistDecision:
+                     duration_s: float | None = None, min_duration_s: float = 0.0,
+                     shortlist_all_eligible: bool = False) -> ShortlistDecision:
     """Does this cue deserve the slow audio + video model?
 
     A subtitle that only describes a sound (``non_speech``), music / non-speech and a cue shorter than
@@ -464,6 +530,8 @@ def should_shortlist(stage1: Mapping[str, Any], baseline: Mapping[str, Any] | No
         reasons.append("ast_event")
     if any(abs(_finite((baseline or {}).get(name)) or 0.0) >= z_threshold for name in ("z_rms", "z_f0")):
         reasons.append("acoustic_shift")
+    if shortlist_all_eligible and not reasons:
+        reasons.append("all_eligible")
     return ShortlistDecision(bool(reasons), reasons, None if reasons else "not_shortlisted")
 
 
@@ -625,6 +693,8 @@ def fuse_predictions(stage1: Mapping[str, Any], stage2: Mapping[str, Any] | None
     A music / non-speech verdict of either stage silences the cue. Stage 1 stays in charge when stage 2 gave no readable answer, or (anime only) when
     stage 2 hears nothing but emotion2vec is confident of an emotion.
     """
+    if stage2 is None and stage1["raw"].get("skipped_stage1"):
+        return copy.deepcopy(dict(stage1)), "not_shortlisted"
     base, reason = stage2, "stage2"
     if stage2 is None:
         base, reason = stage1, "not_shortlisted"
@@ -667,7 +737,7 @@ def _median_ms(samples: Sequence[float]) -> float | None:
 
 
 def build_timing(watch: _Stopwatch, modes: Sequence[str], *, episode_load_s: float, total_cues: int, n_cues: int,
-                 n_shortlisted: int) -> dict[str, Any]:
+                 n_shortlisted: int, stage1_skipped_cues: int = 0) -> dict[str, Any]:
     """Measured totals, per-cue medians and estimates for one episode of ``EXTRAPOLATE_CUES`` cues.
 
     ``extrapolated_1200_s*`` uses steady per-cue times: scaling the slow first CUDA calls of a short run by 60
@@ -684,7 +754,8 @@ def build_timing(watch: _Stopwatch, modes: Sequence[str], *, episode_load_s: flo
     def estimate(chosen: Sequence[str], steady: bool) -> float:
         if not n_cues:
             return 0.0
-        stage1_s = _per_cue_seconds(watch.samples("stage1_infer"), steady=steady)
+        stage1_s = (_per_cue_seconds(watch.samples("stage1_infer"), steady=steady)
+                    * (n_cues - stage1_skipped_cues) / n_cues)
         # the raw estimate keeps the time spent opening the videos, which is in no per-cue sample;
         # audio-only modes never need the video, even when an A/V mode of the same run opened it
         frames_s = 0.0
@@ -704,6 +775,7 @@ def build_timing(watch: _Stopwatch, modes: Sequence[str], *, episode_load_s: flo
         "frame_extract_median_ms": _median_ms(watch.samples("frame_extract_cue")),
         **{f"stage2_{mode}_median_ms": _median_ms(watch.samples(f"stage2_{mode}_infer")) for mode in modes},
         "n_cues": n_cues, "n_shortlisted": n_shortlisted, "shortlist_rate": round(rate, 4),
+        "stage1_skipped_cues": stage1_skipped_cues,
     }
     for prefix, steady in (("", True), ("raw_", False)):
         timing[f"{prefix}extrapolated_1200_s"] = estimate(modes, steady)
@@ -775,21 +847,36 @@ def _run_stage1(rows: Sequence[dict[str, Any]], tmp: Path, config: Mapping[str, 
         for directory, group in groupby(enumerate(rows), key=lambda item: item[1]["episode_dir"]):
             with sf.SoundFile(Path(directory) / "audio.wav") as audio:
                 for number, row in group:
-                    target = tmp / f"{number:05}.wav"
-                    (clip, output, tagged), spent = watch.run("stage1_infer", _scan_cue, row, audio, target,
-                                                              emotion, events)
-                    targets.append(str(target))
-                    if is_short_cue(row["start_s"], row["end_s"], config["min_duration_s"]):
-                        clip = {**clip, "base_guards": [*clip["base_guards"], "too_short"]}
+                    short = is_short_cue(row["start_s"], row["end_s"], config["min_duration_s"])
                     non_speech = bool(config.get("non_speech_filter", True) and row.get("non_speech"))
-                    row["stage1"] = build_stage1_prediction(
-                        clip, output, tagged["events"], min_confidence=config["min_confidence"],
-                        apply_base_guards=config["apply_base_guards"], latency_ms=spent * 1000,
-                        ast_delivery=config["ast_delivery"], non_speech=non_speech)
+                    if (config.get("early_skip_short", True) and config["apply_base_guards"]
+                            and (short or non_speech or row["base_guards"])):
+                        targets.append("")
+                        guards = [*row["base_guards"], *(["too_short"] if short else []),
+                                  *(["music"] if non_speech else [])]
+                        row["stage1"] = dict(apply_guards(
+                            "neutral", None, [], 0.0, guards, 0.0, cue=row["cue"], scores={}))
+                        row["stage1"].update(latency_ms=0.0, raw={
+                            "core": "neutral", "intensity": None, "delivery": [], "scores": {}, "events": {},
+                            "nonspeech": bool(non_speech), "skipped_stage1": True, "parse_failed": False,
+                            "base_guards": list(guards), "raw_output": "skipped_stage1",
+                        })
+                    else:
+                        target = tmp / f"{number:05}.wav"
+                        (clip, output, tagged), spent = watch.run("stage1_infer", _scan_cue, row, audio, target,
+                                                                  emotion, events)
+                        targets.append(str(target))
+                        if short:
+                            clip = {**clip, "base_guards": [*clip["base_guards"], "too_short"]}
+                        row["stage1"] = build_stage1_prediction(
+                            clip, output, tagged["events"], min_confidence=config["min_confidence"],
+                            apply_base_guards=config["apply_base_guards"], latency_ms=spent * 1000,
+                            ast_delivery=config["ast_delivery"], non_speech=non_speech)
                     row["decision"] = should_shortlist(
                         row["stage1"], row["baseline"], apply_base_guards=config["apply_base_guards"],
                         non_speech=non_speech, duration_s=row["end_s"] - row["start_s"],
                         min_duration_s=config["min_duration_s"],
+                        shortlist_all_eligible=config.get("shortlist_all_eligible", False),
                         **{k: config[k] for k in ("s1_emo_min", "s1_uncertain_min", "ast_event_min", "z_threshold")})
                     _progress("stage 1", number + 1, len(rows))
         memory = {"stage1_peak_vram_mb": round(_peak_mb(device), 1),
@@ -895,14 +982,21 @@ def detect(requests: Sequence[Mapping[str, Any]], config: Mapping[str, Any], *, 
     began = clock()
     watch = _Stopwatch(device, clock)
     exclude_clips = exclusion_paths(config.get("exclude_clips"))
-    # plain strings and the canonical mode in the saved document
-    config = {**config, "exclude_clips": exclude_clips, "stage2_mode": parse_stage2_mode(config["stage2_mode"])}
+    max_second = config.get("max_second_speaker_s")
+    if max_second is not None and (not math.isfinite(float(max_second)) or float(max_second) <= 0):
+        raise ValueError(f"max_second_speaker_s must be finite and > 0, got {max_second!r}")
+    # plain strings, canonical mode, and explicit Wave 8 defaults in the saved document for cold-verify parity
+    config = {
+        "early_skip_short": True, "shortlist_all_eligible": False, "max_second_speaker_s": None,
+        **config, "exclude_clips": exclude_clips, "stage2_mode": parse_stage2_mode(config["stage2_mode"]),
+    }
     excluded = load_exclusions(exclude_clips)
     episodes: list[dict[str, Any]] = []
     rows: list[dict[str, Any]] = []
     for request in requests:
         episode, all_rows = load_episode(request["episode_dir"], show=request.get("show"),
-                                         show_type=request.get("show_type") or "auto")
+                                         show_type=request.get("show_type") or "auto",
+                                         max_second_speaker_s=config.get("max_second_speaker_s"))
         if any(episode["episode_dir"] == other["episode_dir"] for other in episodes):
             raise ValueError(f"Episode given twice: {episode['episode_dir']}")
         chosen = select_cues(all_rows, excluded=excluded, cues=request.get("cues"), seed=config["seed"],
@@ -941,6 +1035,7 @@ def detect(requests: Sequence[Mapping[str, Any]], config: Mapping[str, Any], *, 
 
     modes, n_cues = stage2_modes(config["stage2_mode"]), len(rows)
     timing = build_timing(watch, modes, episode_load_s=episode_load_s, n_cues=n_cues, n_shortlisted=len(frames),
+                          stage1_skipped_cues=sum(bool(row["stage1"]["raw"].get("skipped_stage1")) for row in rows),
                           total_cues=sum(episode["total_cues"] for episode in episodes))
     document = {
         "schema": SCHEMA, "stage2_mode": config["stage2_mode"], "episodes": episodes,
@@ -1038,7 +1133,8 @@ def _verify_command(saved: Mapping[str, Any], requests: Path, out: Path) -> list
     command = [sys.executable, "-m", "research.detect_emotions", "--episodes-json", str(requests), "--out", str(out),
                "--stage2-mode", saved["stage2_mode"], "--device", str(saved["memory"]["device"])]
     # documents from before Wave 6 have no Wave 6 keys: these values reproduce how they were made
-    config = {"min_duration_s": 0.0, "use_ast": True, "ast_delivery": True, "non_speech_filter": False, **config}
+    config = {"min_duration_s": 0.0, "use_ast": True, "ast_delivery": True, "non_speech_filter": False,
+              "early_skip_short": False, "shortlist_all_eligible": False, **config}
     for key in ("seed", "min_confidence", "s1_emo_min", "s1_uncertain_min", "ast_event_min", "z_threshold",
                 "max_image_side", "anime_s1_conf_min", "min_duration_s"):
         command += [f"--{key.replace('_', '-')}", str(config[key])]
@@ -1047,6 +1143,11 @@ def _verify_command(saved: Mapping[str, Any], requests: Path, out: Path) -> list
     command.append("--use-ast" if config["use_ast"] else "--no-ast")
     command.append("--ast-delivery" if config["ast_delivery"] else "--no-ast-delivery")
     command.append("--non-speech-filter" if config["non_speech_filter"] else "--no-non-speech-filter")
+    for key in ("early_skip_short", "shortlist_all_eligible"):
+        flag = key.replace("_", "-")
+        command.append(f"--{flag}" if config[key] else f"--no-{flag}")
+    if config.get("max_second_speaker_s") is not None:
+        command += ["--max-second-speaker-s", str(config["max_second_speaker_s"])]
     return command
 
 
@@ -1143,6 +1244,13 @@ def check_packages() -> None:
                            f"`uv pip install --python {sys.executable} praat-parselmouth==0.4.7`")
 
 
+def _positive_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("must be finite and > 0")
+    return number
+
+
 def _positive(value: str) -> int:
     number = int(value)
     if number < 1:
@@ -1160,7 +1268,7 @@ def _share(value: str) -> float:
 CONFIG_KEYS = ("stage2_mode", "seed", "min_confidence", "apply_base_guards", "s1_emo_min", "s1_uncertain_min",
                "ast_event_min", "z_threshold", "max_image_side", "anime_audio_fallback", "anime_s1_conf_min",
                "start_cue", "max_cues", "sample_cues", "exclude_clips", "min_duration_s", "use_ast", "ast_delivery",
-               "non_speech_filter")
+               "non_speech_filter", "early_skip_short", "shortlist_all_eligible", "max_second_speaker_s")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1189,6 +1297,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="shorter cues never reach stage 2 and stay neutral when base guards are on (0 disables)")
     parser.add_argument("--non-speech-filter", action=argparse.BooleanOptionalAction, default=True,
                         help="silence pure sound-description subtitles like [MEOWS] (off only for Wave 5 replay)")
+    parser.add_argument("--early-skip-short", action=argparse.BooleanOptionalAction, default=True,
+                        help="skip stage 1 inference for short / non-speech / base-guarded cues when guards are on")
+    parser.add_argument("--shortlist-all-eligible", action=argparse.BooleanOptionalAction, default=False,
+                        help="send every cue that passes the hard gates to stage 2")
+    parser.add_argument("--max-second-speaker-s", type=_positive_float, default=None, metavar="S",
+                        help="add the overlap guard when the second speaker occupies at least S seconds")
     parser.add_argument("--use-ast", "--ast", dest="use_ast", action=argparse.BooleanOptionalAction, default=True,
                         help="AudioSet tagger for the music guard and the shortlist; --no-ast never loads it")
     parser.add_argument("--ast-delivery", action=argparse.BooleanOptionalAction, default=False,

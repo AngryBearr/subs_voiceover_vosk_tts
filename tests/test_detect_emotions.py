@@ -1152,7 +1152,8 @@ def test_default_run_with_long_cues(tmp_path: Path, fakes: Fakes, mode: str) -> 
         assert (cues[number]["fusion_reason"], cues[number]["prediction"]["guard"]) == (
             "non_speech_subtitle", ["music"])
         assert cues[number]["prediction"]["final"]["tts_mood"] == "neutral"
-    assert cues[8]["stage1"]["raw"]["core"] == "anger"
+    assert cues[8]["stage1"]["raw"]["core"] == "neutral"
+    assert cues[8]["stage1"]["raw"]["skipped_stage1"] is True
     assert cues[4]["variants"][f"hybrid_{mode}"]["core"] == "sad"
     assert cues[4][f"stage2_{mode}"] is not None and cues[4]["primary_variant"] == f"hybrid_{mode}"
     assert cues[4]["stage2_fastgen"] is None and "stage2_logit" in cues[4]
@@ -1394,3 +1395,241 @@ def test_check_output_path_refuses_blind_pack_and_protected_inputs(tmp_path: Pat
         de.check_output_path(excl, [], protected_inputs=[excl])
     with pytest.raises(ValueError, match="STT_"):
         de.check_output_path(tmp_path / "stt_season_20" / "out.json", [])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Track 8B-2: early stage 1 gates, all-eligible routing and diarization telemetry
+
+
+def test_track8_detector_flags_and_replay_defaults() -> None:
+    parser = de.build_parser()
+    args = parser.parse_args([])
+    assert (args.early_skip_short, args.shortlist_all_eligible, args.max_second_speaker_s) == (True, False, None)
+    assert {"early_skip_short", "shortlist_all_eligible", "max_second_speaker_s"} <= set(de.CONFIG_KEYS)
+    args = parser.parse_args(["--no-early-skip-short", "--shortlist-all-eligible", "--max-second-speaker-s", "0.2"])
+    assert (args.early_skip_short, args.shortlist_all_eligible, args.max_second_speaker_s) == (False, True, 0.2)
+    config = {k: getattr(parser.parse_args(list(WAVE5)), k) for k in de.CONFIG_KEYS}
+    for key in ("early_skip_short", "shortlist_all_eligible", "max_second_speaker_s"):
+        config.pop(key)
+    saved = {"config": config, "stage2_mode": "fastgen", "memory": {"device": "cpu"}}
+    command = de._verify_command(saved, Path("requests.json"), Path("fresh.json"))
+    assert "--no-early-skip-short" in command and "--no-shortlist-all-eligible" in command
+    assert "--max-second-speaker-s" not in command
+    replay = parser.parse_args(command[3:])
+    assert (replay.early_skip_short, replay.shortlist_all_eligible, replay.max_second_speaker_s) == (
+        False, False, None)
+    config.update(early_skip_short=True, shortlist_all_eligible=True, max_second_speaker_s=0.25)
+    replay = parser.parse_args(de._verify_command(saved, Path("r.json"), Path("o.json"))[3:])
+    assert (replay.early_skip_short, replay.shortlist_all_eligible, replay.max_second_speaker_s) == (True, True, 0.25)
+
+
+def test_early_skip_happens_before_wav_and_both_predicts(tmp_path: Path, fakes: Fakes,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    _, rows = de.load_episode(_long_cues(_make_episode(tmp_path)))
+    rows = rows[:5]
+    for row in rows:
+        row.update(base_guards=[], baseline=CALM)
+    rows[0].update(end_s=rows[0]["start_s"] + 1.0, base_guards=["caption"])
+    rows[1]["non_speech"] = True
+    rows[2]["base_guards"] = ["overlap"]
+    rows[3].update(end_s=rows[3]["start_s"] + 1.0, base_guards=["noise"], non_speech=True)
+    config = {k: getattr(de.build_parser().parse_args([]), k) for k in de.CONFIG_KEYS}
+    config["shortlist_all_eligible"] = True  # cannot bypass any hard gate
+    writes: list[Path] = []
+    original = de.write_target_wav
+
+    def write(audio: sf.SoundFile, start_s: float, end_s: float, out: Path) -> None:
+        writes.append(out)
+        original(audio, start_s, end_s, out)
+
+    monkeypatch.setattr(de, "write_target_wav", write)
+    targets, _, _ = de._run_stage1(rows, tmp_path, config, _watch())
+    assert targets == ["", "", "", "", str(tmp_path / "00004.wav")]
+    assert writes == [tmp_path / "00004.wav"]
+    assert [clip["cue"] for clip in fakes.clips] == [5, 5]  # emotion2vec and AST only for the active row
+    assert [row["decision"].fusion_reason for row in rows] == [
+        "short_cue", "non_speech_subtitle", "stage1_guard", "non_speech_subtitle", None]
+    for row, guards in zip(rows[:4], (["too_short", "caption"], ["music"], ["overlap"],
+                                      ["music", "noise", "too_short"])):
+        stage1 = row["stage1"]
+        assert stage1["guard"] == guards
+        assert (stage1["core"], stage1["alt"], stage1["intensity"], stage1["delivery"],
+                stage1["confidence"], stage1["latency_ms"]) == ("neutral", None, None, [], 0.0, 0.0)
+        assert stage1["raw"] == {
+            "core": "neutral", "intensity": None, "delivery": [], "scores": {}, "events": {},
+            "nonspeech": bool(row["non_speech"]), "skipped_stage1": True, "parse_failed": False,
+            "base_guards": list(row["base_guards"]) + (["too_short"] if row["end_s"] - row["start_s"] < 1.5 else [])
+            + (["music"] if row["non_speech"] else []), "raw_output": "skipped_stage1",
+        }
+        fused, _ = de.fuse_predictions(stage1, None, show_type="live_action", min_confidence=0.5)
+        assert fused == stage1 and "low_confidence" not in fused["guard"]
+        assert stage1["final"] == {"tts_mood": "neutral", "strength": 0, "whisper": False, "shout": False}
+
+
+@pytest.mark.parametrize("flag", ["--no-early-skip-short", "--no-apply-base-guards"])
+def test_early_skip_requires_both_switches(tmp_path: Path, fakes: Fakes, flag: str) -> None:
+    doc = _run(_make_episode(tmp_path), tmp_path / "o.json", flag, defaults=())
+    assert len(fakes.clips) == 2 * N_CUES
+    assert not any(cue["stage1"]["raw"].get("skipped_stage1") for cue in doc["cues"])
+    assert doc["timing"]["stage1_skipped_cues"] == 0
+    assert not any(cue["shortlisted"] for cue in doc["cues"])
+
+
+def test_unfiltered_sound_description_is_not_early_skipped(tmp_path: Path, fakes: Fakes) -> None:
+    directory = _long_cues(_make_episode(tmp_path), texts={4: "[MEOWS]"})
+    doc = _run(directory, tmp_path / "o.json", "--non-speech-filter", defaults=())
+    assert doc["cues"][3]["stage1"]["raw"]["skipped_stage1"]
+    doc = _run(directory, tmp_path / "p.json", "--no-non-speech-filter", defaults=())
+    assert not doc["cues"][3]["stage1"]["raw"].get("skipped_stage1")
+    assert doc["cues"][3]["shortlisted"]
+
+
+@pytest.mark.parametrize("skipped", [0, 5, 10])
+def test_stage1_estimates_scale_by_active_share(skipped: int) -> None:
+    active = 10 - skipped
+    timing = de.build_timing(_watch(stage1_load=[2.0], stage1_infer=[0.2] * active), ("logit",),
+                             episode_load_s=1.0, total_cues=100, n_cues=10, n_shortlisted=0,
+                             stage1_skipped_cues=skipped)
+    assert timing["stage1_skipped_cues"] == skipped
+    assert timing["extrapolated_1200_s"] == timing["raw_extrapolated_1200_s"] == pytest.approx(
+        2 + 12 + 1200 * 0.2 * active / 10)
+    assert timing["stage1_median_ms"] == (200.0 if active else None)
+
+
+def test_pipeline_counts_all_early_skips(tmp_path: Path, fakes: Fakes) -> None:
+    ticks = iter(range(1000))
+    config = {k: getattr(de.build_parser().parse_args([]), k) for k in de.CONFIG_KEYS}
+    doc = de.detect([{"episode_dir": str(_make_episode(tmp_path))}], config, device="cpu",
+                    clock=lambda: float(next(ticks)))
+    assert not fakes.clips
+    timing = doc["timing"]
+    assert timing["stage1_skipped_cues"] == N_CUES
+    assert (timing["stage1_infer_s"], timing["stage1_median_ms"], timing["stage2_infer_s"]) == (0.0, None, 0.0)
+    assert timing["extrapolated_1200_s"] == timing["raw_extrapolated_1200_s"] == 101.0
+
+
+def test_all_eligible_preserves_triggers_and_hard_gate_precedence() -> None:
+    assert de.should_shortlist(_prediction(), CALM, shortlist_all_eligible=True) == (True, ["all_eligible"], None)
+    angry = _prediction("anger", 0.9, events={"laugh": 0.9})
+    normal = de.should_shortlist(angry, {"z_rms": 4.0})
+    assert de.should_shortlist(angry, {"z_rms": 4.0}, shortlist_all_eligible=True) == normal
+    guarded = _prediction("anger", clip={"cue": 7, "base_guards": ["overlap"]}, apply_base_guards=True)
+    music = _prediction("anger", nonspeech=True, clip={"cue": 7, "base_guards": ["overlap"]},
+                        apply_base_guards=True)
+    options = {"shortlist_all_eligible": True, "apply_base_guards": True, "duration_s": 0.1,
+               "min_duration_s": 1.5}
+    assert de.should_shortlist(music, non_speech=True, **options).fusion_reason == "non_speech_subtitle"
+    assert de.should_shortlist(music, **options).fusion_reason == "stage1_music_guard"
+    assert de.should_shortlist(guarded, **options).fusion_reason == "short_cue"
+    assert de.should_shortlist(guarded, shortlist_all_eligible=True,
+                               apply_base_guards=True).fusion_reason == "stage1_guard"
+    assert de.should_shortlist(guarded, shortlist_all_eligible=True).shortlisted
+
+
+def test_all_eligible_pipeline_and_cold_replay(tmp_path: Path, fakes: Fakes,
+                                              subprocess_in_process: list[Any]) -> None:
+    directory = _long_cues(_make_episode(tmp_path), texts={2: "[BEEPING]"})
+    out = tmp_path / "o.json"
+    doc = _run(directory, out, "--shortlist-all-eligible", defaults=())
+    assert [c["cue"] for c in doc["cues"] if c["shortlisted"]] == [1, *range(3, N_CUES + 1)]
+    assert doc["cues"][0]["shortlist_reasons"] == ["all_eligible"]
+    assert doc["cues"][3]["shortlist_reasons"] == ["s1_emotion", "s1_uncertain"]
+    assert de.main(["--cold-verify", str(out)]) == 0
+
+
+@pytest.mark.parametrize(("turns", "expected"), [
+    (None, (None, None)),
+    ([], (None, None)),
+    ([{"start": 0, "end": 1, "speaker": "A"}], (0.0, 1)),
+    ([{"start": 0, "end": 0.1, "speaker": "A"}, {"start": 1, "end": 2, "speaker": "B"}], (0.0, 0)),
+    ([{"start": 0, "end": 1, "speaker": "A"}, {"start": 0.5, "end": 0.7, "speaker": "B"},
+      {"start": 0.6, "end": 0.75, "speaker": "B"},  # overlaps B's first span: union is 0.25, not 0.35
+      {"start": 0.8, "end": 2, "speaker": "B"}, {"start": 0.5, "end": 0.833333, "speaker": "C"}], (0.45, 3)),
+])
+def test_second_speaker_intersections(turns: list[dict[str, Any]] | None,
+                                      expected: tuple[float | None, int | None]) -> None:
+    assert de.second_speaker_overlap(turns, 0.5, 1.0) == expected
+
+
+def test_second_speaker_rounds_and_sums_sequential_turns() -> None:
+    turns = [{"start": 0, "end": 0.1, "speaker": "A"}, {"start": 0.1, "end": 0.2, "speaker": "A"},
+             {"start": 0.2, "end": 0.323456, "speaker": "B"}]
+    assert de.second_speaker_overlap(turns, 0.0, 1.0) == (0.1235, 2)
+
+
+def test_diarization_preference_fallback_and_read_only_telemetry(tmp_path: Path) -> None:
+    directory = _long_cues(_make_episode(tmp_path, offset_s=100.0))
+    refined = directory / "diarization.diarizen-v2.refined.resnet293.json"
+    fallback = directory / "diarization.diarizen-v2.json"
+    base_turns = [{"start": 0, "end": 2.5, "speaker": "A"}]
+    fallback.write_text(json.dumps({"turns": base_turns}), encoding="utf-8")
+    before = _snapshot(directory)
+    assert de.load_diarization_turns(directory) == base_turns
+    _, rows = de.load_episode(directory)
+    assert (rows[0]["acoustics"]["second_speaker_s"], rows[0]["acoustics"]["n_turn_speakers"]) == (0.0, 1)
+    assert _snapshot(directory) == before
+    refined_turns = [*base_turns, {"start": 0.5, "end": 0.75, "speaker": "B"}]
+    refined.write_text(json.dumps({"turns": refined_turns}), encoding="utf-8")
+    before = _snapshot(directory)
+    assert de.load_diarization_turns(directory) == refined_turns
+    _, rows = de.load_episode(directory)
+    assert (rows[0]["acoustics"]["second_speaker_s"], rows[0]["acoustics"]["n_turn_speakers"]) == (0.25, 2)
+    assert "overlap" not in rows[0]["base_guards"]  # telemetry alone never changes guards
+    _, guarded = de.load_episode(directory, max_second_speaker_s=0.25)
+    assert "overlap" in guarded[0]["base_guards"]  # inclusive
+    _, loose = de.load_episode(directory, max_second_speaker_s=0.2501)
+    assert "overlap" not in loose[0]["base_guards"]
+    assert _snapshot(directory) == before
+    refined.write_text('{"turns": [{"start": "bad"}]}', encoding="utf-8")
+    assert de.load_diarization_turns(directory) == base_turns
+    fallback.unlink()
+    assert de.load_diarization_turns(directory) is None
+
+
+def test_missing_diarization_is_unknown_even_with_opt_in_guard(tmp_path: Path) -> None:
+    _, rows = de.load_episode(_make_episode(tmp_path), max_second_speaker_s=0.0)
+    assert all((r["acoustics"]["second_speaker_s"], r["acoustics"]["n_turn_speakers"]) == (None, None) for r in rows)
+    assert all("overlap" not in row["base_guards"] for row in rows)
+
+
+def test_second_speaker_guard_pipeline_and_cold_replay(tmp_path: Path, fakes: Fakes,
+                                                      subprocess_in_process: list[Any]) -> None:
+    directory = _long_cues(_make_episode(tmp_path))
+    (directory / "diarization.diarizen-v2.json").write_text(json.dumps({"turns": [
+        {"start": 6.5, "end": 8.1, "speaker": "A"}, {"start": 6.5, "end": 6.75, "speaker": "B"}]}),
+        encoding="utf-8")
+    normal = _run(directory, tmp_path / "normal.json", defaults=())
+    assert normal["cues"][3]["shortlisted"]
+    out = tmp_path / "guarded.json"
+    guarded = _run(directory, out, "--max-second-speaker-s", "0.25", defaults=())
+    assert guarded["cues"][3]["base_guards"] == ["overlap"]
+    assert guarded["cues"][3]["fusion_reason"] == "stage1_guard"
+    assert guarded["cues"][3]["stage1"]["raw"]["skipped_stage1"]
+    assert de.main(["--cold-verify", str(out)]) == 0
+    loose = _run(directory, tmp_path / "loose.json", "--max-second-speaker-s", "0.25", "--no-apply-base-guards",
+                 defaults=())
+    assert loose["cues"][3]["shortlisted"]
+
+
+def test_legacy_cold_replay_does_not_enable_new_gates(tmp_path: Path, fakes: Fakes,
+                                                     subprocess_in_process: list[Any]) -> None:
+    directory = _long_cues(_make_episode(tmp_path), texts={8: "[BEEPING]"})
+    path = directory / "subs.en.json"
+    cues = json.loads(path.read_text(encoding="utf-8"))
+    cues[3].update(end=cues[3]["start"] + 1000, duration=1000)
+    cues[4]["overlap"] = True
+    path.write_text(json.dumps(cues), encoding="utf-8")
+    out = tmp_path / "legacy.json"
+    saved = _run(directory, out, "--no-early-skip-short", defaults=())
+    for key in ("early_skip_short", "shortlist_all_eligible", "max_second_speaker_s"):
+        del saved["config"][key]
+    del saved["timing"]["stage1_skipped_cues"]
+    for cue in saved["cues"]:
+        for key in ("second_speaker_s", "n_turn_speakers"):
+            del cue["acoustics"][key]
+    out.write_text(json.dumps(saved), encoding="utf-8")
+    assert de.main(["--cold-verify", str(out)]) == 0
+    command, _ = subprocess_in_process[0]
+    assert "--no-early-skip-short" in command and "--no-shortlist-all-eligible" in command
+    assert "--max-second-speaker-s" not in command
+    assert saved["cues"][7]["stage1"]["raw"]["core"] == "anger"  # old inference, not synthetic neutral

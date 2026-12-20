@@ -65,7 +65,8 @@ DEFAULT_OUT_DIR = Path("output/exp_emo_det/runs")
 SAMPLE_RATE = 16_000
 EXTRAPOLATE_CUES = 1200.0
 MAX_NEW_TOKENS = 48
-AUDIO_MODES = ("context", "target", "both")
+# "none": a text-only probe arm that never opens an audio file
+AUDIO_MODES = ("context", "target", "both", "none")
 
 # genuine non-speech guard: music clearly present and the speaking voice nearly absent (e.g. a horn sting)
 MUSIC_GUARD_MIN = 0.70
@@ -492,19 +493,146 @@ LOGIT_SINK_AV_TASK_PROMPT = (
     + "8=amusement (laughing, giggling, joking, playful \u2014 NOT merely a listener smiling)\n"
     + _LOGIT_SINK_TAIL
 )
+# "sink_v2" prompts (Wave 8): the sink prompts with a narrower anger (hostility directed at someone) and a wider
+# surprise sink for firm commands, dramatic / theatrical delivery and distorted / broadcast voices. Same digits.
+_LOGIT_SINK_V2_COMMON = (
+    _LOGIT_SINK_COMMON
+    .replace("3=anger (clear anger, hostility, sharp irritation, rage \u2014 NOT questioning, confusion, urgency, or "
+             "cheering)\n",
+             "3=anger (clear audible hostility, aggression, or sharp irritation directed at someone or something "
+             "\u2014 NOT firm commands, dramatic or theatrical delivery, distorted/broadcast voices, sarcasm, "
+             "questioning, confusion, urgency, or cheering)\n")
+    .replace("6=surprise (shock, disbelief, confusion, puzzlement, questioning, sarcasm, encouragement, or "
+             "unclear/mixed emotion)\n",
+             "6=surprise (shock, disbelief, confusion, puzzlement, questioning, sarcasm, encouragement, urgency, "
+             "firm commands, dramatic or theatrical delivery, determination, distorted/broadcast voices, "
+             "intense non-hostile speech that fits none of the other digits, or unclear/mixed emotion)\n")
+)
+LOGIT_SINK_V2_AUDIO_TASK_PROMPT = LOGIT_SINK_AUDIO_TASK_PROMPT.replace(_LOGIT_SINK_COMMON, _LOGIT_SINK_V2_COMMON)
+LOGIT_SINK_V2_AV_TASK_PROMPT = LOGIT_SINK_AV_TASK_PROMPT.replace(_LOGIT_SINK_COMMON, _LOGIT_SINK_V2_COMMON)
 LOGIT_PROMPTS: dict[tuple[bool, str], str] = {
     (True, "default"): LOGIT_TASK_PROMPT,
     (False, "default"): LOGIT_AUDIO_TASK_PROMPT,
     (True, "sink"): LOGIT_SINK_AV_TASK_PROMPT,
     (False, "sink"): LOGIT_SINK_AUDIO_TASK_PROMPT,
+    (True, "sink_v2"): LOGIT_SINK_V2_AV_TASK_PROMPT,
+    (False, "sink_v2"): LOGIT_SINK_V2_AUDIO_TASK_PROMPT,
 }
+
+# text-only lexical bias probe (Wave 8): the same ten digits judged from the words of the line alone, no audio
+LOGIT_TEXT_ONLY_SYSTEM_PROMPT = (
+    "You are an expert in emotion recognition from dialogue transcripts. Judge the emotion the speaker most likely "
+    "expresses from the words of the line alone."
+)
+LOGIT_TEXT_ONLY_LINE_SLOT = "{text}"
+_LOGIT_SINK_TEXT_ONLY_COMMON = (
+    _LOGIT_SINK_COMMON
+    .replace("0=nonspeech (no speaking voice: only music, instruments, animal sounds, silence or noise)\n",
+             "0=nonspeech (pure sound description only, e.g. [MUSIC], [LAUGHTER], [MEOWS], or empty line)\n")
+    .replace("1=neutral (ordinary calm speech, narration, news reading, matter-of-fact statement, even if emotional words "
+             "are spoken)\n",
+             "1=neutral (ordinary, calm, or matter-of-fact wording)\n")
+)
+LOGIT_SINK_TEXT_ONLY_PROMPT = (
+    "Target line: " + LOGIT_TEXT_ONLY_LINE_SLOT + "\n\n"
+    "Classify the speaker's dominant emotion from the words of the target line ONLY into ONE digit:\n"
+    + _LOGIT_SINK_TEXT_ONLY_COMMON
+    + "8=amusement (laughing, giggling, joking, playful)\n"
+    + _LOGIT_SINK_TAIL
+)
+
+
+def build_text_only_prompt(clip: Mapping[str, Any]) -> str:
+    """``LOGIT_SINK_TEXT_ONLY_PROMPT`` with the clip's target line (``-`` when the line is empty)."""
+    raw = clip.get("text")
+    line = " ".join(str(x) for x in raw) if isinstance(raw, (list, tuple)) else str(raw or "")
+    line = " ".join(line.split()) or "-"
+    return LOGIT_SINK_TEXT_ONLY_PROMPT.replace(LOGIT_TEXT_ONLY_LINE_SLOT, line, 1)
+
+
+# 2nd-pass anger verifiers (Wave 8, ``anger_gate``): one more 1-token forward pass on the same audio, only for a
+# confident step-1 anger. "binary" scores digits 0/1, "style" scores a 5-way delivery style 0..4.
+ANGER_GATE_BINARY_PROMPT = (
+    "Listen to the speaking voice ONLY. Does the vocal delivery itself express clear anger, hostility, or sharp "
+    "irritation?\n"
+    "0=ordinary, serious, firm, commanding, dramatic, theatrical, distorted/broadcast, frightened, excited, "
+    "sarcastic, confused, or insufficient evidence\n"
+    "1=unmistakably angry, hostile, or sharply irritated vocal delivery\n"
+    "Ignore the topic, threats, violent words, and plot. Reply with ONLY 0 or 1."
+)
+ANGER_GATE_STYLE_PROMPT = (
+    "Listen to the speaking voice ONLY. Classify the speaker's vocal delivery style into ONE digit:\n"
+    "0=calm, neutral, matter-of-fact, narration, or distorted/broadcast voice\n"
+    "1=angry, hostile, aggressive, or sharply irritated\n"
+    "2=serious, firm, commanding, dramatic, theatrical, or determined (not hostile)\n"
+    "3=excited, happy, amused, playful, triumphant, or sarcastic\n"
+    "4=fearful, anxious, startled, confused, or questioning\n"
+    "Ignore the topic, threats, violent words, and plot. Reply with ONLY one digit 0-4."
+)
+ANGER_GATE_STYLE_LABELS: tuple[str, ...] = ("calm", "angry", "dramatic", "excited", "fearful")
+ANGER_GATE_PROMPTS: dict[str, tuple[str, int]] = {
+    "binary": (ANGER_GATE_BINARY_PROMPT, 2),
+    "style": (ANGER_GATE_STYLE_PROMPT, len(ANGER_GATE_STYLE_LABELS)),
+}
+ANGER_GATE_DEFAULT_THRESHOLD = {"binary": 0.50, "style": 0.35}
+ANGER_GATE_DEFAULT_MIN_CONF = 0.45
+
+
+def anger_gate_prompt(mode: str) -> tuple[str, int]:
+    """``(prompt, number of answer digits)`` of an ``anger_gate`` mode."""
+    if mode not in ANGER_GATE_PROMPTS:
+        raise ValueError(f"Unknown anger_gate {mode!r}; known: {', '.join(ANGER_GATE_PROMPTS)}")
+    return ANGER_GATE_PROMPTS[mode]
+
+
+def apply_anger_gate(pred: ModelOutput, logits: Sequence[float], mode: str, threshold: float) -> ModelOutput:
+    """Accept or reject a step-1 anger from the gate digit logits; step-1 ``scores`` always stay.
+
+    The gate probabilities and the step-1 anger confidence go to ``events`` so an offline sweep can re-apply any
+    threshold. A rejected anger becomes neutral with confidence ``1 - p(angry)``. Bad logits keep the anger.
+    """
+    _, n = anger_gate_prompt(mode)
+    values = np.asarray([float(x) for x in logits], dtype=np.float64)
+    out: ModelOutput = dict(pred)  # type: ignore[assignment]
+    step1_conf = float(pred.get("confidence") or 0.0)
+    events = dict(pred.get("events") or {})
+    events["step1_anger_conf"] = step1_conf
+    raw = str(pred.get("raw_output") or "")
+    if values.shape != (n,) or not np.all(np.isfinite(values)):
+        events["anger_gate_failed"] = 1.0
+        out["events"] = events
+        out["raw_output"] = f"{raw}|anger_gate={mode}:bad_logits"
+        return out
+    probs = _softmax(values)
+    if mode == "binary":
+        p_angry = float(probs[1])
+        events["anger_gate_p0"] = float(probs[0])
+        events["anger_gate_p1"] = p_angry
+        reject = p_angry < threshold
+    else:
+        for label, prob in zip(ANGER_GATE_STYLE_LABELS, probs):
+            events[f"anger_style_{label}"] = float(prob)
+        p_angry = float(probs[1])
+        top = int(np.argmax(probs))  # first maximum = lowest digit on ties
+        events["anger_gate_p1"] = p_angry
+        events["anger_style_top"] = float(top)
+        reject = top != 1 or p_angry < threshold
+    events["anger_gate_rejected"] = 1.0 if reject else 0.0
+    out["events"] = events
+    out["raw_output"] = f"{raw}|anger_gate={mode}:p1={p_angry:.4f}:{'reject' if reject else 'keep'}"
+    if reject:
+        out["core"] = "neutral"
+        out["intensity"] = None
+        out["alt"] = None  # finalize_prediction re-derives the runner-up (usually anger) from the step-1 scores
+        out["confidence"] = float(1.0 - p_angry)
+    return out
 
 
 def logit_prompts(use_images: bool, variant: str = "default") -> tuple[str, str]:
     """``(system prompt, digit task prompt)`` of a ``logit_mode`` arm; audio-only never mentions faces."""
     key = (bool(use_images), str(variant))
     if key not in LOGIT_PROMPTS:
-        raise ValueError(f"Unknown logit_prompt {variant!r}; known: default, sink")
+        raise ValueError(f"Unknown logit_prompt {variant!r}; known: default, sink, sink_v2")
     return (LLM_SYSTEM_PROMPT if use_images else LLM_AUDIO_SYSTEM_PROMPT), LOGIT_PROMPTS[key]
 
 
@@ -1142,7 +1270,13 @@ class QwenOmniAdapter(ChatLLMAdapter):
       and ``parse_logit_emotion_distribution`` turns them into a calibrated distribution. The prompt comes from
       ``logit_prompts(spec.use_images, logit_prompt)``: with images ``LOGIT_TASK_PROMPT`` (unchanged), without
       them an audio-only system and task prompt that never mention faces;
-    * ``logit_prompt`` (with ``logit_mode``): ``"default"`` or ``"sink"`` (unclear / mixed feelings to digit 6);
+    * ``logit_prompt`` (with ``logit_mode``): ``"default"``, ``"sink"`` (unclear / mixed feelings to digit 6) or
+      ``"sink_v2"`` (also firm, dramatic and distorted non-hostile speech to digit 6);
+    * ``anger_gate`` (with ``logit_mode``): ``"binary"`` or ``"style"``; a step-1 anger with confidence at least
+      ``anger_gate_min_conf`` gets one more 1-token forward pass on the same clip (``apply_anger_gate``) and is
+      turned into neutral below ``anger_gate_threshold``;
+    * ``text_only_probe`` (with ``logit_mode``, ``audio_mode="none"``): no audio and no images, only the target
+      line (``LOGIT_SINK_TEXT_ONLY_PROMPT``), to measure how much the words alone push each emotion;
     * ``two_step_delivery`` (with ``logit_mode``): for an emotional, speaking clip, a second short greedy line
       ``int=<1-3>|del=<tags>`` given the chosen core; a malformed line keeps the baseline intensity.
     """
@@ -1187,6 +1321,9 @@ class QwenOmniAdapter(ChatLLMAdapter):
     def _prompt(self, clip: Mapping[str, Any]) -> str:
         if not self._option("logit_mode"):
             return super()._prompt(clip)
+        if self._option("text_only_probe"):
+            self._check_text_only()
+            return build_text_only_prompt(clip)
         if self.spec.uses_text:
             raise ValueError(f"{self.spec.arm_id}: logit_mode does not support uses_text=True")
         _, task = logit_prompts(bool(self.spec.use_images), self._option("logit_prompt", "default"))
@@ -1199,8 +1336,14 @@ class QwenOmniAdapter(ChatLLMAdapter):
     def _system_prompt(self) -> str:
         """The audio-only digit arms get a system prompt without faces; every other arm keeps the old one."""
         if self._option("logit_mode"):
+            if self._option("text_only_probe"):
+                return LOGIT_TEXT_ONLY_SYSTEM_PROMPT
             return logit_prompts(bool(self.spec.use_images), self._option("logit_prompt", "default"))[0]
         return LLM_SYSTEM_PROMPT
+
+    def _check_text_only(self) -> None:
+        if not self._option("logit_mode") or self.spec.use_images or self.spec.audio_mode != "none":
+            raise ValueError(f"{self.spec.arm_id}: text_only_probe needs logit_mode, audio_mode='none' and no images")
 
     # --- tokens ----------------------------------------------------------------------------------------------
 
@@ -1238,6 +1381,14 @@ class QwenOmniAdapter(ChatLLMAdapter):
     # --- encoding / prediction -------------------------------------------------------------------------------
 
     def _encode(self, clip: Mapping[str, Any], prompt: str | None = None) -> dict[str, Any]:
+        if self._option("text_only_probe"):
+            self._check_text_only()
+            conversation = [{"role": "system", "content": [{"type": "text", "text": self._system_prompt()}]},
+                            {"role": "user", "content": [{"type": "text",
+                                                          "text": prompt if prompt is not None
+                                                          else self._prompt(clip)}]}]
+            text = self.processor.apply_chat_template(conversation, add_generation_prompt=True, tokenize=False)
+            return dict(self.processor(text=text, return_tensors="pt", padding=True))
         path = clip_audio_path(clip, self.spec.audio_mode)
         images = self._frames(clip)
         content: list[dict[str, Any]] = [{"type": "audio", "audio": path}]
@@ -1267,12 +1418,31 @@ class QwenOmniAdapter(ChatLLMAdapter):
         logits10 = out.logits[0, -1, digit_ids].float().cpu().tolist()
         del out, inputs
         pred = parse_logit_emotion_distribution(logits10, clip.get("baseline"))
+        gate = self._option("anger_gate")
+        if (gate and not pred.get("parse_failed") and not pred.get("nonspeech") and pred.get("core") == "anger"
+                and float(pred.get("confidence") or 0.0) >= float(self._option("anger_gate_min_conf",
+                                                                                ANGER_GATE_DEFAULT_MIN_CONF))):
+            pred = self._run_anger_gate(clip, pred, str(gate))
         if (self._option("two_step_delivery") and not pred.get("parse_failed") and not pred.get("nonspeech")
                 and pred.get("core") != "neutral"):
             config = self._generation_config(DELIVERY_STEP_MAX_NEW_TOKENS, stop_on_newline=True)
             line = self._generate_text(clip, config, build_delivery_step_prompt(str(pred["core"])))
             pred = apply_delivery_step(pred, line, clip.get("baseline"))
         return pred
+
+    def _run_anger_gate(self, clip: Mapping[str, Any], pred: ModelOutput, mode: str) -> ModelOutput:
+        """One deterministic 1-token forward pass of the anger verifier on the same clip (no ``generate()``)."""
+        import torch
+
+        prompt, n = anger_gate_prompt(mode)
+        threshold = float(self._option("anger_gate_threshold", ANGER_GATE_DEFAULT_THRESHOLD[mode]))
+        gate_ids = [self._single_token_id(str(d)) for d in range(n)]
+        inputs = move_inputs(self._encode(clip, prompt), self._input_device(), getattr(self.model, "dtype", None))
+        with torch.inference_mode():
+            out = self.model(**inputs, use_cache=False)
+        logits = out.logits[0, -1, gate_ids].float().cpu().tolist()
+        del out, inputs
+        return apply_anger_gate(pred, logits, mode, threshold)
 
     def predict(self, clip: Mapping[str, Any]) -> ModelOutput:
         if self._option("logit_mode"):
@@ -1513,6 +1683,20 @@ ARM_REGISTRY: dict[str, ArmSpec] = {spec.arm_id: spec for spec in (
             use_images=True, options={"max_image_side": 336, "logit_mode": True, "logit_prompt": "sink"}),
     ArmSpec("qwen25_omni_7b_audio_logit_sink_ctx", _QWEN_OMNI, "QwenOmniAdapter", audio_mode="context",
             options={"logit_mode": True, "logit_prompt": "sink"}),
+    # Wave 8: sink_v2 digit prompts, 2nd-pass anger verifiers, and a text-only lexical bias probe
+    ArmSpec("qwen25_omni_7b_audio_logit_sink_v2", _QWEN_OMNI, "QwenOmniAdapter",
+            options={"logit_mode": True, "logit_prompt": "sink_v2"}),
+    ArmSpec("qwen25_omni_7b_av_logit_sink_v2", _QWEN_OMNI, "QwenOmniAdapter", modalities=("audio", "image"),
+            use_images=True, options={"max_image_side": 336, "logit_mode": True, "logit_prompt": "sink_v2"}),
+    ArmSpec("qwen25_omni_7b_audio_anger_gate", _QWEN_OMNI, "QwenOmniAdapter", audio_mode="target",
+            use_images=False, options={"logit_mode": True, "logit_prompt": "sink", "anger_gate": "binary",
+                                       "anger_gate_min_conf": 0.45, "anger_gate_threshold": 0.50}),
+    ArmSpec("qwen25_omni_7b_audio_anger_style", _QWEN_OMNI, "QwenOmniAdapter", audio_mode="target",
+            use_images=False, options={"logit_mode": True, "logit_prompt": "sink", "anger_gate": "style",
+                                       "anger_gate_min_conf": 0.45, "anger_gate_threshold": 0.35}),
+    ArmSpec("qwen25_omni_7b_text_only_sink", _QWEN_OMNI, "QwenOmniAdapter", modalities=("text",),
+            audio_mode="none", use_images=False, uses_text=True,
+            options={"logit_mode": True, "logit_prompt": "sink", "text_only_probe": True}),
     ArmSpec("meralion_ser_v1", "MERaLiON/MERaLiON-SER-v1", "MeralionSerAdapter"),
     ArmSpec("qwen2_audio_dpo", "IHP-Lab/Qwen2-Audio_PCLM_DPO", "Qwen2AudioAdapter", options={"pclm": True}),
     ArmSpec("qwen2_audio_stock", "Qwen/Qwen2-Audio-7B-Instruct", "Qwen2AudioAdapter"),
@@ -1760,7 +1944,15 @@ def arm_prompt_sha256(spec: ArmSpec) -> str | None:
             step2 = build_delivery_step_prompt("{core}") if spec.options.get("two_step_delivery") else ""
             # the AV default arm hashes exactly as before: (LLM_SYSTEM_PROMPT, LOGIT_TASK_PROMPT, step2)
             system, task = logit_prompts(bool(spec.use_images), spec.options.get("logit_prompt", "default"))
+            if spec.options.get("text_only_probe"):
+                system, task = LOGIT_TEXT_ONLY_SYSTEM_PROMPT, LOGIT_SINK_TEXT_ONLY_PROMPT
             parts = (system, task, step2)
+            # Wave 8 extras are appended only when set, so every older arm keeps its hash
+            if spec.options.get("text_only_probe"):
+                parts += ("text_only_probe",)
+            if spec.options.get("anger_gate"):
+                parts += ("anger_gate=" + str(spec.options["anger_gate"]),
+                          anger_gate_prompt(str(spec.options["anger_gate"]))[0])
         else:
             parts = (LLM_SYSTEM_PROMPT, LLM_TASK_PROMPT)
     return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
