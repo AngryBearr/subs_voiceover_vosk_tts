@@ -9,6 +9,8 @@
 #   bash scripts/setup_envs.sh diarizen # optional diarizen_env: DiariZen v2 diarization ("diarizer": "diarizen-v2");
 #                                       # its own torch 2.1 and pyannote 3.1 fork; weights CC BY-NC 4.0
 #   bash scripts/setup_envs.sh xvoice   # optional xvoice_env: X-Voice makes Russian reference samples (stt.ru_samples)
+#   bash scripts/setup_envs.sh emo      # optional emo_det_env: original-audio emotion detection (stt.emotions),
+#                                       # Python 3.12, torch 2.11 CUDA 12.8 and pinned VoxParadox PCLM code
 #   bash scripts/setup_envs.sh lava     # optional lava_env: LavaSR v2 widens the cloned voices of narrowband (old)
 #                                       # seasons before the mix ("mix.widen"); CPU torch; code MIT, weights Apache-2.0
 # An environment that already exists is kept and only brought up to date (run again after `git pull`).
@@ -83,6 +85,35 @@ if has xvoice; then
   VIRTUAL_ENV=$PWD/xvoice_env uv pip install -e models/X-Voice
   VIRTUAL_ENV=$PWD/xvoice_env uv pip install "pyarrow<20"
   xvoice_env/bin/python -c "import x_voice, torch; print('X-Voice ok, CUDA:', torch.cuda.is_available())"
+fi
+
+if has emo; then
+  venv emo_det_env 3.12
+  VIRTUAL_ENV=$PWD/emo_det_env uv pip install torch==2.11.0 torchvision==0.26.0 torchaudio==2.11.0 \
+    --index-url https://download.pytorch.org/whl/cu128
+  # Keep the CUDA builds selected above when resolving the detector's dependencies.
+  VIRTUAL_ENV=$PWD/emo_det_env uv pip install -r requirements-emo-det.txt \
+    --extra-index-url https://download.pytorch.org/whl/cu128 --index-strategy unsafe-best-match \
+    "torch==2.11.0+cu128" "torchvision==0.26.0+cu128" "torchaudio==2.11.0+cu128"
+  voxparadox_commit=2fed89d6e082264e6b4e569d44bff8cfad0d626a
+  if [ ! -d models/voxparadox ]; then
+    git clone https://github.com/ihp-lab/VoxParadox models/voxparadox
+  fi
+  if [ "$(git -C models/voxparadox rev-parse HEAD 2>/dev/null || true)" != "$voxparadox_commit" ]; then
+    if [ -n "$(git -C models/voxparadox status --porcelain 2>/dev/null || true)" ]; then
+      echo "setup_envs: models/voxparadox has local changes; expected commit $voxparadox_commit" >&2
+      exit 1
+    fi
+    git -C models/voxparadox checkout "$voxparadox_commit" || {
+      git -C models/voxparadox fetch origin "$voxparadox_commit"
+      git -C models/voxparadox checkout "$voxparadox_commit"
+    }
+  fi
+  # The detector's Hugging Face models are not downloaded here: the first run fetches them (about 37 GB) into the
+  # shared HF cache unless they are cached already (HF_HUB_OFFLINE=1 keeps a run offline):
+  #   emotion2vec/emotion2vec_plus_base, MIT/ast-finetuned-audioset-10-10-0.4593,
+  #   Qwen/Qwen2.5-Omni-7B, IHP-Lab/Qwen2-Audio_PCLM_DPO
+  emo_det_env/bin/python -c "import torch, transformers, funasr, bitsandbytes, parselmouth; print('Emotion detector ok')"
 fi
 
 if has diarizen; then

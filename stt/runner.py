@@ -31,6 +31,7 @@ class WorkerSpec:
 ENV_WORKERS: dict[str, WorkerSpec] = {
     "f5": WorkerSpec("f5_env", "voiceover.f5_worker", "F5 worker"),
     "xvoice": WorkerSpec("xvoice_env", "voiceover.xvoice_worker", "X-Voice worker", isolated=True),
+    "emotions": WorkerSpec("emo_det_env", "stt.emotion_worker", "Emotion detector"),
     "diarizen": WorkerSpec("diarizen_env", "stt.worker"),
     "lava": WorkerSpec("lava_env", "stt.widen", "LavaSR worker"),
 }

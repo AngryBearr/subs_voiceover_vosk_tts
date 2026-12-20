@@ -52,6 +52,9 @@
         `voiceover/xvoice_worker.py`); веса под CC-BY-NC, только некоммерческое использование.
     - `diarizen_env` — DiariZen v2, разделение говорящих по умолчанию (код в `models/diarizen/repo`);
         без него `stt.run` берёт pyannote.
+    - `emo_det_env` — эмоции в оригинальной дорожке (`stt.emotions`, worker `stt.emotion_worker`);
+        Python 3.12, torch 2.11 cu128, установка `bash scripts/setup_envs.sh emo`.
+        Код PCLM из VoxParadox закреплён в `models/voxparadox`; окружение и модели общие.
     - `stt_qwen_env` — необязательное, только для сравнений с Qwen3-ASR; удалено 29.10
         (`bash scripts/setup_envs.sh qwen` создаёт заново); пайплайн его не использует.
 - **Настройки**: `stt_config.json` (общие, в git) и поверх него `stt_config.local.json` (личные, не в
@@ -74,6 +77,12 @@
     субтитров CBS, S20) и `stt.sdh_eval --cues` (SDH-метки, S51); скрипты замеров в `output/exp_boundary/`.
     Что уже пробовали и не помогло (DiCoW, аудио-LLM, громкость, вокальная дорожка, голосование диаризаторов,
     разделение голосов): `docs/experiments.md`.
+- **Эмоции оригинала**: `stt.emotions` сохраняет `emotions.json` (`stt-emotions-v1`) перед фактически
+    нужным `dub`, до сжатия видео, по умолчанию только для `f5`. Кэш общий для движков, девять основных
+    этапов и их отметки не меняются; готовые сценарии и озвучка не пересчитываются из-за эмоций.
+    `--no-emotions`, `emotions.enabled: false`, наборы `fast`/`previous` отключают детектор;
+    `--prepare` и `--until translate` его не запускают. Проверка окружения и локального PCLM-кода —
+    в `stt.preflight`, параметры и Python API — в `docs/stt_local.md`.
 - **Документация**: открытые пункты — `docs/roadmap.md`; журнал завершённых этапов и исследований —
     `docs/history.md`; устаревшие планы и описание классического пайплайна — `docs/archive/`;
     разовые исследовательские скрипты — `research/`.

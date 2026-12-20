@@ -20,9 +20,9 @@ ENGINE_STAGES = ["dub", "voiceover", "check", "mix"]
 SHARED = [stage for stage in STAGES if stage not in ENGINE_STAGES]
 STAGE_RU = {"transcribe": "распознавание", "glossary": "словарь", "speakers": "спикеры", "translate": "перевод",
             "dub": "сценарий", "stress": "ударения", "voiceover": "озвучка", "check": "проверка речи",
-            "mix": "сведение"}
+            "mix": "сведение", "emotions": "эмоции"}
 STARTED = {"transcribe": "начато", "glossary": "начат", "speakers": "начаты", "translate": "начат", "dub": "начат",
-           "stress": "начаты", "voiceover": "начата", "check": "начата", "mix": "начато"}
+           "stress": "начаты", "voiceover": "начата", "check": "начата", "mix": "начато", "emotions": "начаты"}
 UNIT_RU = {"lines": "реплик", "parts": "частей", "requests": "запросов", "steps": "шагов", "clips": "клипов"}
 Key = tuple[str, str | None]
 

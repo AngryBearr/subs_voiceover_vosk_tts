@@ -50,7 +50,7 @@ Large environments, downloaded models, outputs, and personal files are stored **
 bash scripts/link_shared.sh
 ```
 
-Linked items: `subs_env`, `f5_env`, `diarizen_env`, `lava_env`, `xvoice_env`, `stt_qwen_env`, `models`, `output`, `.env`, `stt_config.local.json`, `ui.local.json`. The script also adds them to `.git/info/exclude` so `git status` stays clean.
+Linked items: `subs_env`, `f5_env`, `diarizen_env`, `lava_env`, `xvoice_env`, `emo_det_env`, `stt_qwen_env`, `models`, `output`, `.env`, `stt_config.local.json`, `ui.local.json`. The script also adds them to `.git/info/exclude` so `git status` stays clean.
 
 > **Important:** Do not copy these files or folders into a worktree. A setting saved inside a copy will not be visible in other checkouts, and missing symlinks (for example `lava_env` or `models/espeech_donors`) cause `stt.run` preflight (`stt/preflight.py`) to stop at startup instead of silently producing worse audio.
 
@@ -67,7 +67,7 @@ Nested JSON dictionaries are **deep-merged** (`stt/config.py`): changing one key
 2. stt_config.local.json          (your personal global overrides)
 3. --preset <name>                (presets.<name>.settings)
 4. Show profile                   (shows.<name>.settings — auto-matched by video path or --show)
-5. CLI flags                      (--mode, --engine, --out-root, --no-subtitles, --no-season-voices)
+5. CLI flags                      (--mode, --engine, --out-root, --no-subtitles, --no-season-voices, --no-emotions)
 ```
 
 > **Note:** `stt.run` on the command line does **not** automatically read `<results>/season_settings.json` (that file belongs to the browser UI and `/dub-run`). Inspect the exact resolved CLI config and which layer set every key without loading models:
@@ -99,6 +99,32 @@ Nested JSON dictionaries are **deep-merged** (`stt/config.py`): changing one key
 `stt_config.json` points to `voiceover_config.json` via `voiceover.config`. The `voiceover.policy` block in `stt_config.json` (and any higher layer) is merged **on top of** `voiceover_config.json`'s `policy`. Presets in `stt_config.json` do **not** apply to standalone `uv run -m voiceover.pipeline`.
 
 ---
+
+### Original-audio emotion detection (`emotions`)
+
+Defaults: `{"enabled": true, "engines": ["f5"], "pclm_anger_verifier": true, "sad_rescue": true,
+"min_duration_s": 1.5, "min_confidence": 0.5, "sad_rescue_min": 0.2, "seed": 0}`.
+`min_duration_s` is the minimum clip duration in seconds; `min_confidence` is the detection confidence
+threshold, and `sad_rescue_min` is the sad-rescue threshold. `seed` fixes the detector's random seed.
+`pclm_anger_verifier` enables PCLM anger verification; `sad_rescue` enables the sad rescue path.
+
+Detection writes `emotions.json` (`stt-emotions-v1`) in a configured engine's lane, before its pending `dub`
+and before that lane starts video compression; parallel Vosk/TeraTTS lanes are not ordered against it. It does
+not yet alter synthesis or invalidate existing dubbed archives. The UI shows it as «Эмоции» in logs and progress
+without changing the nine-stage count.
+`--no-emotions` wins over show settings; local `emotions.enabled: false` disables it persistently.
+`fast`/`previous` override only `enabled: false`; `main`/`upload` inherit. Legacy configs without
+the block are disabled. Preparation and runs ending at `translate` do not need the detector.
+
+Shared `emo_det_env` uses Python 3.12 / torch 2.11 cu128; install with
+`bash scripts/setup_envs.sh emo` (`requirements-emo-det.txt`). Preflight requires its interpreter
+and, by default, `models/voxparadox/qwen2audio/modeling_qwen2audio.py`; setup pins VoxParadox to
+`2fed89d6e082264e6b4e569d44bff8cfad0d626a`. Disabling `pclm_anger_verifier` removes only the code-asset
+requirement. The four Hugging Face models (about 37 GB) download on the first run when not cached; set
+`HF_HUB_OFFLINE=1` to keep runs offline (they must be cached then). `--season-voices-only` needs none of this.
+Reading by cue (`for_cue` / `tts_for_cue`) requires valid timing and a matching speaker; use `get(index)` for an
+index-only lookup. See [the pipeline guide](stt_local.md#emotions-in-the-original-audio-sttemotions) for the
+Python API and standalone CLI reference.
 
 ## 3. Built-in Presets (`presets`)
 

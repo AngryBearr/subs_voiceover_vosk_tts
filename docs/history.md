@@ -9,6 +9,21 @@ What comes after the current pipeline (`docs/stt_local.md`). Numbers are from S2
 The experiment folders named below (`output/stt_dz_*`, `output/tts_eval/*`, `models/fireredtts3`,
 ...) were deleted on 29.10.2026; what each showed is summed up in `docs/experiments.md`.
 
+## Original-audio emotion detection: Waves 1–11 completed (21.12.2026)
+
+The supplied research results report **89.3% combined precision on 12 unseen episodes** and
+**100% deterministic** results for the tested inputs. These are the completed study's measurements,
+not a new GPU benchmark of the integration.
+
+Track 11 integrates `stt.emotions` and its isolated `emo_det_env` worker: `emotions.json`
+(`stt-emotions-v1`) is ready for future emotional TTS. Detection runs before pending F5 dubbing,
+under the episode lock, before compression, and is shared across engines through freshness checks.
+Nine pipeline stages and existing dub/stress/voiceover marks stay unchanged; already dubbed archives
+are protected. Added `--no-emotions`, fast/previous opt-outs, preflight environment/PCLM checks,
+shared links, pinned dependencies/setup, optional full self-test, and UI progress labels.
+This milestone detects source emotions only; it does not reopen the closed M8 synthesis approaches
+or change production's calm voiceover.
+
 ## M8 emotional character voiceover: Waves 0L–0M and final closure (11.12.2026)
 
 Ran the real multi-mood pivot from the 0K closeout on branch `feat/m8-emotions-wave-0f-0g` (zero production code

@@ -50,7 +50,7 @@
 bash scripts/link_shared.sh
 ```
 
-Ссылаются: `subs_env`, `f5_env`, `diarizen_env`, `lava_env`, `xvoice_env`, `stt_qwen_env`, `models`, `output`, `.env`, `stt_config.local.json`, `ui.local.json`. Скрипт также добавляет их в `.git/info/exclude`, чтобы не засорять `git status`.
+Ссылаются: `subs_env`, `f5_env`, `diarizen_env`, `lava_env`, `xvoice_env`, `emo_det_env`, `stt_qwen_env`, `models`, `output`, `.env`, `stt_config.local.json`, `ui.local.json`. Скрипт также добавляет их в `.git/info/exclude`, чтобы не засорять `git status`.
 
 > **Важно:** никогда не копируйте эти файлы и папки в worktree вручную. Настройка, сохранённая в копии, потеряется для других копий репозитория, а при отсутствии нужной ссылки (например `lava_env` или `models/espeech_donors`) предварительная проверка (`stt/preflight.py`) сразу остановит `stt.run`, чтобы не получить ухудшенный звук.
 
@@ -67,7 +67,7 @@ bash scripts/link_shared.sh
 2. stt_config.local.json          (ваши личные общие настройки)
 3. --preset <имя>                 (presets.<имя>.settings)
 4. Профиль шоу                    (shows.<имя>.settings — по пути видео или --show)
-5. Флаги командной строки         (--mode, --engine, --out-root, --no-subtitles, --no-season-voices)
+5. Флаги командной строки         (--mode, --engine, --out-root, --no-subtitles, --no-season-voices, --no-emotions)
 ```
 
 > **Обратите внимание:** `stt.run` из командной строки **не** читает `<результаты>/season_settings.json` сам (этот файл принадлежит веб-интерфейсу и `/dub-run`). Посмотреть итоговый конфиг и источник каждого параметра без запуска моделей можно командой:
@@ -99,6 +99,31 @@ bash scripts/link_shared.sh
 На `voiceover_config.json` указывает ключ `voiceover.config` в `stt_config.json`. Блок `voiceover.policy` из `stt_config.json` (и всех верхних слоёв) накладывается **поверх** блока `policy` из `voiceover_config.json`. Пресеты из `stt_config.json` на отдельный `uv run -m voiceover.pipeline` **не** действуют.
 
 ---
+
+### Эмоции оригинала (`emotions`)
+
+Стандарт: `{"enabled": true, "engines": ["f5"], "pclm_anger_verifier": true, "sad_rescue": true,
+"min_duration_s": 1.5, "min_confidence": 0.5, "sad_rescue_min": 0.2, "seed": 0}`.
+`min_duration_s` — минимальная длина фрагмента в секундах, `min_confidence` — порог уверенности,
+`sad_rescue_min` — порог дополнительной проверки грусти. `seed` фиксирует случайность;
+`pclm_anger_verifier` включает проверку гнева через PCLM, `sad_rescue` — дополнительный поиск грусти.
+
+Детектор сохраняет `emotions.json` (`stt-emotions-v1`) в очереди подходящего движка: перед её действительно
+нужным `dub` и до того, как эта очередь начнёт сжимать видео; с параллельными очередями Vosk/TeraTTS порядок не
+согласуется. Синтез пока не меняется, готовые озвученные серии не пересчитываются. В интерфейсе этап виден как
+«Эмоции» в журнале и прогрессе, число из девяти этапов не меняется.
+`--no-emotions` главнее профиля шоу; для постоянного отключения задайте `emotions.enabled: false`
+в личном конфиге. `fast`/`previous` меняют только `enabled: false`, `main`/`upload` наследуют стандарт.
+В старом конфиге без блока детектор выключен. При подготовке и остановке на `translate` он не нужен.
+
+Общее `emo_det_env` использует Python 3.12 / torch 2.11 cu128; установка —
+`bash scripts/setup_envs.sh emo` (`requirements-emo-det.txt`). Перед запуском проверяются интерпретатор
+и, по умолчанию, файл `models/voxparadox/qwen2audio/modeling_qwen2audio.py`; setup закрепляет VoxParadox
+на `2fed89d6e082264e6b4e569d44bff8cfad0d626a`. `pclm_anger_verifier: false` убирает только требование
+этого файла. Четыре модели Hugging Face (около 37 ГБ) скачиваются при первом запуске, если их ещё нет в кэше;
+`HF_HUB_OFFLINE=1` оставляет запуск без сети (тогда модели должны быть в кэше). `--season-voices-only` ничего из
+этого не требует. Чтение по реплике (`for_cue` / `tts_for_cue`) требует правильных времён и того же говорящего;
+поиск только по номеру — `get(index)`. Python API и справка отдельного CLI описаны в [руководстве пайплайна](stt_local.md#emotions-in-the-original-audio-sttemotions).
 
 ## 3. Готовые наборы настроек (`presets`)
 

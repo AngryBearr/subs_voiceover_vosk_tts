@@ -309,6 +309,7 @@ def _env_info(results: Path, f5_config: dict[str, Any] | None = None) -> dict[st
         free_gb = None
     return {"f5_env": (REPO_ROOT / "f5_env" / "bin" / "python").is_file(),
             "xvoice_env": (REPO_ROOT / "xvoice_env" / "bin" / "python").is_file(),
+            "emo_det_env": (REPO_ROOT / "emo_det_env" / "bin" / "python").is_file(),
             "diarizen_env": (REPO_ROOT / "diarizen_env" / "bin" / "python").is_file(),
             "lava_env": (REPO_ROOT / "lava_env" / "bin" / "python").is_file(), "gpu": gpu, "keys": keys,
             "opencode": opencode, "disk_free_gb": free_gb,

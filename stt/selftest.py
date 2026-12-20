@@ -248,6 +248,11 @@ CHECKS = [
                                    "print('скачано')"), required=False, full_only=True),
     Check("X-Voice, русские образцы (xvoice_env)", _env("xvoice_env", "import x_voice, torch; print('есть')"),
           required=False, full_only=True),
+    Check("Эмоции (emo_det_env)", _env("emo_det_env", (
+        "import torch, transformers, funasr, bitsandbytes, parselmouth; from pathlib import Path; "
+        "assert Path('models/voxparadox/qwen2audio/modeling_qwen2audio.py').is_file(), "
+        "'нет кода PCLM models/voxparadox (bash scripts/setup_envs.sh emo)'; print('есть')")),
+          required=False, full_only=True),
     Check("DiariZen (diarizen_env)", _env("diarizen_env", "import diarizen; from huggingface_hub import "
                                           "snapshot_download; snapshot_download('BUT-FIT/diarizen-wavlm-large-s80-md-v2'); "
                                           "print('скачано')"), required=False, full_only=True),

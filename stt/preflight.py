@@ -16,7 +16,7 @@ DONORS_MANIFEST = "donors_manifest.json"  # stt.donor_cast.MANIFEST_NAME (not im
 DONORS_DEFAULT = Path("models") / "espeech_donors"  # stt.donor_cast.DEFAULT_DONORS_DIR, relative to the checkout
 
 # what scripts/link_shared.sh links from the shared folder (keep in sync)
-SHARED_ITEMS = ("subs_env", "f5_env", "diarizen_env", "lava_env", "xvoice_env", "stt_qwen_env", "models", "output", ".env",
+SHARED_ITEMS = ("subs_env", "f5_env", "diarizen_env", "lava_env", "xvoice_env", "emo_det_env", "stt_qwen_env", "models", "output", ".env",
                 "stt_config.local.json", "ui.local.json")
 
 
@@ -38,6 +38,10 @@ def needed_envs(config: dict[str, Any], engines: list[str], until: str, stages: 
     if "f5" in engines and reach >= stages.index("dub") and (f5_config.get("own_voice") or {}).get("enabled"):
         need.setdefault("xvoice_env", "Russian voice samples of speakers without a clip "
                         "(setting voiceover.engines.f5.own_voice.enabled)")
+    emotions = config.get("emotions") or {}
+    if (emotions.get("enabled", False) and reach >= stages.index("dub")
+            and any(e in engines for e in (emotions.get("engines") or ["f5"]))):
+        need["emo_det_env"] = "emotion detection on original audio/video (setting emotions.enabled)"
     widen = (config.get("mix") or {}).get("widen") or {}
     if (widen.get("enabled") and reach >= stages.index("mix")
             and any(e in engines for e in widen.get("engines", ["f5"]))):
@@ -60,6 +64,9 @@ def missing_envs(root: Path, config: dict[str, Any], engines: list[str], until: 
     donors = missing_donor_library(root, config, engines, until, stages)
     if donors:
         missing.append(donors)
+    emotion_assets = missing_emotion_assets(root, config, engines, until, stages)
+    if emotion_assets:
+        missing.append(emotion_assets)
     return missing
 
 
@@ -115,6 +122,21 @@ def missing_donor_library(root: Path, config: dict[str, Any], engines: list[str]
     return (f"ESpeech donor library ({why}): {problem}. Fix: run `bash scripts/link_shared.sh` (links the shared "
             "models), or build it with `subs_env/bin/python -m stt.donor_build`, or set "
             "voiceover.engines.f5.fallback to \"teratts\" and crowd.f5_native to false.")
+
+
+def missing_emotion_assets(root: Path, config: dict[str, Any], engines: list[str], until: str,
+                           stages: list[str]) -> str | None:
+    """Check the local PCLM code only; do not probe interpreters or model caches."""
+    emotions = config.get("emotions") or {}
+    if not emotions.get("pclm_anger_verifier", True) or "emo_det_env" not in needed_envs(
+            config, engines, until, stages):
+        return None
+    path = root / "models/voxparadox/qwen2audio/modeling_qwen2audio.py"
+    if path.is_file():
+        return None
+    return (f"Emotion anger verifier: {path} not found. Fix: run `bash scripts/link_shared.sh` "
+            "(links the shared models), or `bash scripts/setup_envs.sh emo`, or set "
+            "emotions.pclm_anger_verifier to false.")
 
 
 def f5_shared_packages_error(root: Path) -> str | None:

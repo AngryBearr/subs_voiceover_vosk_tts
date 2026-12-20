@@ -82,6 +82,7 @@ def test_link_script_lists_the_same_items() -> None:
     items = re.search(r"^ITEMS=\((.*)\)$", script, re.M)
     assert items is not None
     assert tuple(items.group(1).split()) == preflight.SHARED_ITEMS
+    assert preflight.SHARED_ITEMS[preflight.SHARED_ITEMS.index("xvoice_env") + 1] == "emo_det_env"
 
 
 @pytest.mark.parametrize("contents", [None, "", "# only a comment\n", "/missing/shared/site-packages\n",
@@ -255,3 +256,70 @@ def test_run_all_preflight_uses_show_specific_settings(tmp_path: Path, monkeypat
     }
     with pytest.raises(SystemExit, match="donors_manifest.json"):
         run.run_all(make_args("donor_only"), base_teratts, [media], tmp_path / "out")
+
+
+@pytest.mark.parametrize("engines", [["f5"], ["f5", "vosk"], ["vosk"], ["teratts"]])
+@pytest.mark.parametrize("until", ["speakers", "translate", "dub", "mix"])
+@pytest.mark.parametrize("enabled", [True, False, None])
+def test_emotion_environment_and_assets_gates(tmp_path: Path, engines: list[str], until: str,
+                                            enabled: bool | None) -> None:
+    config = {"emotions": {"enabled": enabled}} if enabled is not None else {}
+    expected = enabled is True and "f5" in engines and until in ("dub", "mix")
+    need = preflight.needed_envs(config, engines, until, STAGES)
+    assert ("emo_det_env" in need) is expected
+    if expected:
+        assert need["emo_det_env"] == "emotion detection on original audio/video (setting emotions.enabled)"
+    assert (preflight.missing_emotion_assets(tmp_path, config, engines, until, STAGES) is not None) is expected
+
+
+@pytest.mark.parametrize("engines", [None, [], ["teratts"]])
+def test_emotions_respect_configured_engines(tmp_path: Path, engines: list[str] | None) -> None:
+    config = {"emotions": {"enabled": True, "engines": engines}}
+    for engine in ("f5", "vosk", "teratts"):
+        expected = engine in (engines or ["f5"])
+        assert ("emo_det_env" in preflight.needed_envs(config, [engine], "dub", STAGES)) is expected
+        assert (preflight.missing_emotion_assets(tmp_path, config, [engine], "dub", STAGES) is not None) is expected
+
+
+def test_emotion_assets_report_and_verifier_opt_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    def no_process(*args: object, **kwargs: object) -> None:
+        raise AssertionError("asset preflight must not run an interpreter")
+
+    monkeypatch.setattr(subprocess, "run", no_process)
+    monkeypatch.setattr(subprocess, "Popen", no_process)
+    config = {"emotions": {"enabled": True, "engines": ["vosk"]}}
+    _make_env(tmp_path, "emo_det_env")
+    missing = preflight.missing_envs(tmp_path, config, ["vosk"], "mix", STAGES)
+    assert len(missing) == 1
+    text = missing[0]
+    asset = tmp_path / "models/voxparadox/qwen2audio/modeling_qwen2audio.py"
+    assert str(asset) in text and "\n" not in text
+    assert all(hint in text for hint in ("bash scripts/link_shared.sh", "bash scripts/setup_envs.sh emo",
+                                         "emotions.pclm_anger_verifier to false"))
+    off = {"emotions": {**config["emotions"], "pclm_anger_verifier": False}}
+    assert preflight.missing_envs(tmp_path, off, ["vosk"], "mix", STAGES) == []
+    assert "emo_det_env" in preflight.needed_envs(off, ["vosk"], "dub", STAGES)
+    asset.mkdir(parents=True)  # a directory is not a usable code file
+    assert preflight.missing_emotion_assets(tmp_path, config, ["vosk"], "mix", STAGES)
+    asset.rmdir()
+    asset.write_text("# local PCLM code\n", encoding="utf-8")
+    assert preflight.missing_envs(tmp_path, config, ["vosk"], "mix", STAGES) == []
+
+
+@pytest.mark.parametrize("preset,expected", [("main", True), ("upload", True), ("fast", False), ("previous", False)])
+def test_emotion_presets_preflight(preset: str, expected: bool, tmp_path: Path) -> None:
+    shared = json.loads((REPO_ROOT / "stt_config.json").read_text(encoding="utf-8"))
+    config = apply_preset(shared, preset)
+    assert ("emo_det_env" in preflight.needed_envs(config, ["f5"], "mix", STAGES)) is expected
+    assert (preflight.missing_emotion_assets(tmp_path, config, ["f5"], "mix", STAGES) is not None) is expected
+
+
+def test_speakers_reach_needs_no_dub_side_environments(tmp_path: Path) -> None:
+    """``--season-voices-only`` checks up to ``speakers``: no emotion, F5, X-Voice or LavaSR requirements."""
+    config = {**BASE, "diarizer": "pyannote-community-1", "emotions": {"enabled": True, "engines": ["f5"]}}
+    need = preflight.needed_envs(config, ["f5"], "speakers", STAGES)
+    assert not {"emo_det_env", "f5_env", "xvoice_env", "lava_env"} & set(need)
+    assert preflight.missing_emotion_assets(tmp_path, config, ["f5"], "speakers", STAGES) is None
+    assert "emo_det_env" in preflight.needed_envs(config, ["f5"], "mix", STAGES)

@@ -127,6 +127,8 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
         self.args = args
         self.show = show_of(config, media, getattr(args, "show", None))
         self.config = config = apply_show(config, self.show)
+        if getattr(args, "no_emotions", False):
+            self.config = config = {**config, "emotions": {**(config.get("emotions") or {}), "enabled": False}}
         self.profile = profile_of(config, self.show)
         self.out = out_root / episode_name(media, self.show)
         if self.show:
@@ -374,6 +376,7 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
                     continue
                 executed = True
                 if stage == "dub":
+                    self._ensure_emotions()
                     self.start_compression()  # the first stage of the voicing: the picture is made beside it
                 if stage == "mix" and background is not None and self.gpu_overlap("mix"):
                     # the lane goes on with its next engine's dub / voiceover meanwhile; it joins this thread at its end
@@ -384,6 +387,31 @@ class Episode(VoiceoverMixin, MediaMixin, ProcessMixin):
                 self.forced_from = position + 1  # later stages depend on fresh output
         if executed:
             self.write_run_summary()
+
+    def _ensure_emotions(self) -> None:
+        """Detect once per episode before pending dubbing, without invalidating stage marks."""
+        cfg = self.config.get("emotions") or {}
+        if not emotions_enabled(self.config, self.args) or self.engine not in (cfg.get("engines") or ["f5"]):
+            return
+        # A lock of its own, not ``self.lock``: the shared-stage lock would stall the Vosk / TeraTTS lanes of this
+        # episode for the whole GPU detection; this one only keeps two engines from detecting the same episode.
+        with emotion_lock(self.out):
+            from stt import emotions as stt_emotions
+
+            if stt_emotions.is_fresh(self.out, self.config, media=self.media):
+                log.info("[%s] emotions: done earlier", self.media.stem)
+                return
+            log.info("[%s] emotions ...", self.media.stem)
+            started = time.monotonic()
+            with progress.track(self.out, "emotions", None):
+                stt_emotions.detect_episode(self.out, self.config, media=self.media,
+                                            log_path=self.out / "logs" / "emotions.log")
+            elapsed = time.monotonic() - started
+            try:
+                gpu_budget.record_stage_timing(self.out / "logs" / "timings.json", "emotions", elapsed, engine=None)
+            except Exception as error:  # noqa: BLE001 - timing must not fail a completed detection
+                log.debug("[%s] stage timing of emotions not written: %s", self.media.stem, error)
+            log.info("[%s] emotions: finished in %d s", self.media.stem, round(elapsed))
 
     def write_run_summary(self) -> None:
         """``logs/run_summary.json``: the stages' times and the measured video memory of this episode so far (a mix
@@ -714,6 +742,11 @@ def run_lanes(files: list[Path], out_root: Path, args: argparse.Namespace, confi
 VIDEO_SUFFIXES = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm", ".ts"}
 
 
+def emotions_enabled(config: dict[str, Any], args: argparse.Namespace) -> bool:
+    """Emotion detection on in this config and not disabled on the command line."""
+    return bool((config.get("emotions") or {}).get("enabled", False)) and not getattr(args, "no_emotions", False)
+
+
 def season_voices_enabled(config: dict[str, Any], args: argparse.Namespace) -> bool:
     """Season voices on for this (already show-resolved) config and not turned off on the command line."""
     return bool((config.get("season_voices") or {}).get("enabled", False)) and not getattr(args, "no_season_voices", False)
@@ -929,6 +962,17 @@ def refresh_acoustic(out: Path, config: dict[str, Any], start: float | None = No
     write_acoustic(out, load_json(subs_path), offset)
 
 
+_EMOTION_LOCKS: dict[Path, threading.Lock] = {}
+_EMOTION_LOCKS_GUARD = threading.Lock()
+
+
+def emotion_lock(folder: Path) -> threading.Lock:
+    """The emotion-detection lock of one episode folder (one per resolved path, shared by its engine lanes)."""
+    key = Path(folder).resolve()
+    with _EMOTION_LOCKS_GUARD:
+        return _EMOTION_LOCKS.setdefault(key, threading.Lock())
+
+
 _EPISODE_CODE = re.compile(r"S\d{1,2}E\d{1,3}", re.IGNORECASE)
 
 
@@ -1051,6 +1095,8 @@ def main(argv: list[str] | None = None) -> None:
                         help="Do not look for existing subtitles that name speakers (config: subtitles)")
     parser.add_argument("--no-season-voices", action="store_true",
                         help="Do not assign the words again over the season's named people (config: season_voices)")
+    parser.add_argument("--no-emotions", action="store_true",
+                        help="Do not detect speaker emotions on the original audio/video (config: emotions)")
     parser.add_argument("--season-voices-only", action="store_true",
                         help="Only count the season's voices again from the episodes that have a transcript; process nothing else")
     parser.add_argument("--download-voice-model", action="store_true",
@@ -1080,6 +1126,8 @@ def main(argv: list[str] | None = None) -> None:
             cli["subtitles"] = {"enabled": False}
         if args.no_season_voices:
             cli["season_voices"] = {"enabled": False}
+        if args.no_emotions:
+            cli["emotions"] = {"enabled": False}
         # Episode applies the show after the preset; CLI options remain authoritative.
         media, _ = expand_media(args.media)
         for path in media or [Path(p) for p in args.media] or [Path()]:
@@ -1160,9 +1208,13 @@ def run_all(args: argparse.Namespace, config: dict[str, Any], files: list[Path],
     forced = getattr(args, "show", None)
     show_configs = ([apply_show(config, show) for show in dict.fromkeys(show_of(config, media, forced) for media in files)]
                     if files else [config])
+    if getattr(args, "no_emotions", False):
+        show_configs = [{**cfg, "emotions": {**(cfg.get("emotions") or {}), "enabled": False}} for cfg in show_configs]
+    # --season-voices-only stops after counting season voices: no dub / voiceover / mix, so no emotion or voice envs
+    preflight_until = "speakers" if args.season_voices_only else args.until
     absent = list(dict.fromkeys(
         item for show_cfg in show_configs
-        for item in preflight.missing_envs(REPO_ROOT, show_cfg, engines, args.until, STAGES)))
+        for item in preflight.missing_envs(REPO_ROOT, show_cfg, engines, preflight_until, STAGES)))
     if absent:  # stop now instead of a quietly worse result hours later
         raise SystemExit(preflight.message(absent))
     if args.season_voices_only:

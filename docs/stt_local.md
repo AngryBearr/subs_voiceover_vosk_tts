@@ -1163,11 +1163,75 @@ invented lines, unheard SDH cues now covered).
 
 `dub.ru.<engine>.json` carries a `voice` per line (by speaker gender); the voice-over uses it.
 
+## Emotions in the original audio (`stt.emotions`)
+
+`emotions.json` (`stt-emotions-v1`) records detected emotions from the original audio/video for future
+emotional TTS. This is detection only: it does not change the current calm synthesis or choose new voices.
+Detection is enabled in the shared config for `f5`: in the F5 lane, immediately before its **pending** `dub` and
+before that lane starts video compression. Vosk/TeraTTS lanes running in parallel are not ordered against it
+(they neither wait for it nor read it). Vosk/TeraTTS-only runs, `--prepare`, `--until translate` and
+`--season-voices-only` do not run it by default. A per-episode emotion lock (not the shared-stage lock, so the
+CPU lanes keep going) protects the freshness check and detection; multiple configured engines share one result.
+There is no tenth pipeline stage and no emotion stage stamp: existing dub/stress/voiceover outputs are not
+invalidated, and an already dubbed archive is left alone.
+
+```json
+"emotions": {
+  "enabled": true, "engines": ["f5"],
+  "pclm_anger_verifier": true, "sad_rescue": true,
+  "min_duration_s": 1.5, "min_confidence": 0.5, "sad_rescue_min": 0.2, "seed": 0
+}
+```
+
+For one run, use `subs_env/bin/python -m stt.run <video> --no-emotions`; this overrides even a show's
+`emotions.enabled: true`, without discarding its other emotion options. For a persistent opt-out set
+`emotions.enabled: false` in the local config. Presets `fast`/`previous` disable only `enabled`;
+`main`/`upload` inherit the shared emotion settings. A missing legacy block means disabled.
+
+The worker uses shared `emo_det_env` (Python 3.12, torch 2.11 cu128; direct pins in
+`requirements-emo-det.txt`). Link it with `bash scripts/link_shared.sh`; create/update it with
+`bash scripts/setup_envs.sh emo`. Setup also checks out VoxParadox at
+`2fed89d6e082264e6b4e569d44bff8cfad0d626a` in `models/voxparadox`, preserving local changes.
+Before runs reaching `dub`, preflight checks the environment and, when the anger verifier is enabled,
+`models/voxparadox/qwen2audio/modeling_qwen2audio.py`. It does not launch interpreters or probe model
+caches. `emotions.pclm_anger_verifier: false` removes only this asset requirement, not detection or its
+environment requirement. The four Hugging Face models (`emotion2vec/emotion2vec_plus_base`,
+`MIT/ast-finetuned-audioset-10-10-0.4593`, `Qwen/Qwen2.5-Omni-7B`, `IHP-Lab/Qwen2-Audio_PCLM_DPO`, about 37 GB)
+are downloaded on the first run when they are not in the shared cache yet; with `HF_HUB_OFFLINE=1` the run stays
+offline and needs them cached. The PCLM verifier refuses weights it cannot verify (no loading info, missing keys).
+
+Python API (the config is the full effective STT config):
+
+```python
+from pathlib import Path
+from stt import emotions
+
+out = Path("output/stt/episode")
+media = Path("/media/episode.mkv")
+if not emotions.is_fresh(out, config, media=media):
+    emotions.detect_episode(out, config, media=media, log_path=out / "logs/emotions.log")
+```
+
+`detect_episode` also accepts optional keyword arguments `force`, `debug`, `python`, and `on_poll`; it checks
+that the written `emotions.json` carries the expected input fingerprint.
+
+Reading: `emotions.load_emotions(out)` gives an `EpisodeEmotions`. `for_cue(cue)` / `tts_for_cue(cue)` match a
+subtitle or dub record only when its index (`source_index` or `index`), its speaker (when the record has a
+`speaker` key, a cleared one included) and a valid time interval still match: `start_ms`/`end_ms`, `start_s`/`end_s`
+or `start`/`end` (two ints are milliseconds, a float on either side makes both seconds). A record without valid
+times never matches (`tts_for_cue` gives neutral); look up by index alone with `get(index, speaker=...)`. Returned
+entries are read-only (`final`, `acoustics`, `evidence` are mapping proxies); `tts()` returns a fresh dict.
+For the standalone CLI's argument reference use `subs_env/bin/python -m stt.emotions --help`;
+the normal pipeline entry point remains `stt.run`. Progress appears as «Эмоции» in the UI logs and progress
+(counted in clips across the detector steps; the nine-stage count of the season view does not change);
+the worker log is `logs/emotions.log`, elapsed time is in `logs/timings.json`.
+
 ## Environments
 
 | venv | Python / torch | Used for |
 |---|---|---|
 | `subs_env` | 3.12 / 2.11 cu128 | everything: orchestration, Whisper, Cohere, pyannote 4, gender/age, OCR, RUAccent/RUNorm, Vosk, TeraTTS, GigaAM, mixing, Gradio |
+| `emo_det_env` (optional) | 3.12 / 2.11 cu128 | original-audio emotion detection for configured engines (`f5` by default); `bash scripts/setup_envs.sh emo` |
 | `stt_qwen_env` (optional) | 3.12 / 2.11 cu128 | benchmarks with Qwen3-ASR / Qwen3-ForcedAligner (`qwen-asr` pins transformers 4.57) |
 
 Model stages run as subprocesses in their venv automatically. `onnxruntime-gpu` is the only
@@ -1276,6 +1340,7 @@ episode: equal speaker purity, pyannote 2.5x faster. Full tables: `docs/stt_benc
   `[S03] text` for review.
 - `dub.ru.<engine>.json` / `dub.report.json` — voiced lines with `voice`, skipped lines with reasons.
 - `stress.json` — checked words, the votes of each LLM, applied corrections.
+- `emotions.json` — original-audio emotion detections (`stt-emotions-v1`), shared across configured engines.
 - `speakers.json` — ID, talk time, voice gender/confidence, age, LLM name/label/role/evidence,
   `gender_source` (`voice`, `voice+text`, `text`, `manual`), speaker embedding.
 - `glossary.json/.txt`, `hotwords.txt`; the season glossary sits next to the episode folders.

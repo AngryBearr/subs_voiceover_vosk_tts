@@ -4,6 +4,16 @@ Open items only. The full chronological log of finished studies, plans and stage
 and verdict) is `docs/history.md`; measurements are in `docs/experiments.md`; how the pipeline works today is
 `docs/stt_local.md`. Superseded plans live in `docs/archive/`.
 
+## Original-audio emotion detection — Waves 1–11 completed (21.12.2026)
+
+Completed source-emotion detection and Track 11 integration (`stt.emotions`, `emo_det_env`,
+`emotions.json`). The supplied evaluation reports **89.3% combined precision on 12 unseen episodes**
+and **100% deterministic** results on the tested inputs; these are research measurements, not a new
+integration GPU run. `stt-emotions-v1` is ready for emotional TTS. The integration detects only:
+production synthesis stays calm, existing dubbed archives and the nine main stage marks stay intact.
+Details, opt-outs and the API are in `docs/stt_local.md`; the completed milestone is in `docs/history.md`.
+Emotional synthesis remains a separate future task subject to the M8 reopening criteria below.
+
 ## Approved milestones (29.11.2026)
 
 Blind Step 1-2 results, quick wins, completed **M1** (audit, `voiceover/audio_quality.py`, `truncated_end`,
