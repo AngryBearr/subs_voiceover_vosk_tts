@@ -17,7 +17,7 @@ DONORS_DEFAULT = Path("models") / "espeech_donors"  # stt.donor_cast.DEFAULT_DON
 
 # what scripts/link_shared.sh links from the shared folder (keep in sync)
 SHARED_ITEMS = ("subs_env", "f5_env", "diarizen_env", "lava_env", "xvoice_env", "emo_det_env", "stt_qwen_env", "models", "output", ".env",
-                "stt_config.local.json", "ui.local.json")
+                "stt_config.local.json", "ui.local.json", "AGENTS.local.md", "CLAUDE.local.md")
 
 
 def needed_envs(config: dict[str, Any], engines: list[str], until: str, stages: list[str]) -> dict[str, str]:

@@ -11,13 +11,19 @@ temp
 output/
 /artifacts/
 # virtual environments
-subs_env/
-stt_qwen_env/
-f5_env/
-diarizen_env/
-vosk_env/
-stt_env/
+/subs_env
+/stt_qwen_env
+/f5_env
+/diarizen_env
+/emo_det_env
+/lava_env
+/xvoice_env
+/vosk_env
+/stt_env
 .venv/
 # personal settings on top of the shared configs (stt_config.local.json)
 *.local.json
 *.local.json.bak
+# local agent memory (symlinked from shared folder, never committed)
+AGENTS.local.md
+CLAUDE.local.md

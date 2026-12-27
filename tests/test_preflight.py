@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -83,6 +86,130 @@ def test_link_script_lists_the_same_items() -> None:
     assert items is not None
     assert tuple(items.group(1).split()) == preflight.SHARED_ITEMS
     assert preflight.SHARED_ITEMS[preflight.SHARED_ITEMS.index("xvoice_env") + 1] == "emo_det_env"
+    assert {"AGENTS.local.md", "CLAUDE.local.md"} <= set(preflight.SHARED_ITEMS)
+
+
+def _run_link_script(checkout: Path, shared: Path) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "SUBS_SHARED": str(shared)}
+    return subprocess.run(["bash", str(REPO_ROOT / "scripts" / "link_shared.sh"), str(checkout)],
+                          env=env, capture_output=True, text=True, check=False)
+
+
+def _git_checkout(root: Path) -> Path:
+    checkout = root / "checkout"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    return checkout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or shutil.which("git") is None, reason="needs bash and git")
+def test_link_script_links_local_agent_memory(tmp_path: Path) -> None:
+    shared = tmp_path / "shared"
+    (shared / "agent_memory").mkdir(parents=True)
+    (shared / "agent_memory" / "AGENTS.local.md").write_text("# local\n", encoding="utf-8")
+    (shared / "AGENTS.local.md").symlink_to(shared / "agent_memory" / "AGENTS.local.md")
+    (shared / "CLAUDE.local.md").write_text("# claude\n", encoding="utf-8")
+    checkout = _git_checkout(tmp_path)
+    result = _run_link_script(checkout, shared)
+    assert result.returncode == 0, result.stderr
+    for name in ("AGENTS.local.md", "CLAUDE.local.md"):
+        assert (checkout / name).is_symlink()
+        assert os.readlink(checkout / name) == str(shared.resolve() / name)
+    assert (checkout / "AGENTS.local.md").read_text(encoding="utf-8") == "# local\n"
+    exclude = (checkout / ".git" / "info" / "exclude").read_text(encoding="utf-8").splitlines()
+    assert "AGENTS.local.md" in exclude and "CLAUDE.local.md" in exclude
+    assert _run_link_script(checkout, shared).returncode == 0  # rerun: links replaced, no duplicates
+    exclude = (checkout / ".git" / "info" / "exclude").read_text(encoding="utf-8").splitlines()
+    assert exclude.count("AGENTS.local.md") == 1
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or shutil.which("git") is None, reason="needs bash and git")
+def test_link_script_skips_missing_or_broken_agent_memory(tmp_path: Path) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "AGENTS.local.md").symlink_to(shared / "agent_memory" / "AGENTS.local.md")  # broken
+    checkout = _git_checkout(tmp_path)
+    result = _run_link_script(checkout, shared)
+    assert result.returncode == 0, result.stderr
+    for name in ("AGENTS.local.md", "CLAUDE.local.md"):
+        assert not (checkout / name).exists() and not (checkout / name).is_symlink()
+    exclude = checkout / ".git" / "info" / "exclude"
+    assert "AGENTS.local.md" not in exclude.read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or shutil.which("git") is None, reason="needs bash and git")
+def test_link_script_keeps_a_real_local_file(tmp_path: Path) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "AGENTS.local.md").write_text("shared\n", encoding="utf-8")
+    checkout = _git_checkout(tmp_path)
+    (checkout / "AGENTS.local.md").write_text("mine\n", encoding="utf-8")
+    result = _run_link_script(checkout, shared)
+    assert result.returncode == 0, result.stderr
+    assert not (checkout / "AGENTS.local.md").is_symlink()
+    assert (checkout / "AGENTS.local.md").read_text(encoding="utf-8") == "mine\n"
+    assert "left as it is" in result.stderr
+    exclude = (checkout / ".git" / "info" / "exclude").read_text(encoding="utf-8").splitlines()
+    assert "AGENTS.local.md" in exclude  # a preserved private file still stays out of commits
+
+
+_NEEDS_BASH_GIT = pytest.mark.skipif(shutil.which("bash") is None or shutil.which("git") is None,
+                                     reason="needs bash and git")
+
+
+@_NEEDS_BASH_GIT
+def test_link_script_resolves_a_relative_shared_folder(tmp_path: Path) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "CLAUDE.local.md").write_text("# claude\n", encoding="utf-8")
+    checkout = _git_checkout(tmp_path)
+    env = {**os.environ, "SUBS_SHARED": "shared"}  # relative to the working directory, not to the checkout
+    result = subprocess.run(["bash", str(REPO_ROOT / "scripts" / "link_shared.sh"), str(checkout)], cwd=tmp_path,
+                            env=env, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    link = checkout / "CLAUDE.local.md"
+    assert os.path.isabs(os.readlink(link)) and os.readlink(link) == str(shared.resolve() / "CLAUDE.local.md")
+    assert link.read_text(encoding="utf-8") == "# claude\n"
+
+
+@_NEEDS_BASH_GIT
+def test_link_script_in_a_linked_worktree_with_spaces(tmp_path: Path) -> None:
+    shared = tmp_path / "shared dir"
+    shared.mkdir()
+    (shared / "AGENTS.local.md").write_text("# local\n", encoding="utf-8")
+    (shared / "subs_env").mkdir()
+    main = _git_checkout(tmp_path)
+    git = ["git", "-C", str(main), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    worktree = tmp_path / "my worktree"
+    subprocess.run([*git, "worktree", "add", "-q", "-b", "wt", str(worktree)], check=True)
+    result = _run_link_script(worktree, shared)
+    assert result.returncode == 0, result.stderr
+    for name in ("AGENTS.local.md", "subs_env"):
+        assert (worktree / name).is_symlink() and (worktree / name).exists()
+        assert os.readlink(worktree / name) == str(shared.resolve() / name)
+    exclude = (main / ".git" / "info" / "exclude").read_text(encoding="utf-8").splitlines()
+    assert "AGENTS.local.md" in exclude and "subs_env" in exclude
+    assert not (worktree / ".git").is_dir()  # .git is a file in a linked worktree; nothing was created beside it
+    status = subprocess.run(["git", "-C", str(worktree), "status", "--porcelain"], capture_output=True, text=True,
+                            check=True).stdout
+    assert status == ""
+
+
+@_NEEDS_BASH_GIT
+def test_link_script_rerun_retargets_an_existing_link(tmp_path: Path) -> None:
+    old, new = tmp_path / "old", tmp_path / "new"
+    for folder, text in ((old, "old\n"), (new, "new\n")):
+        (folder / "models").mkdir(parents=True)
+        (folder / "models" / "marker").write_text(text, encoding="utf-8")
+    checkout = _git_checkout(tmp_path)
+    assert _run_link_script(checkout, old).returncode == 0
+    assert (checkout / "models" / "marker").read_text(encoding="utf-8") == "old\n"
+    result = _run_link_script(checkout, new)
+    assert result.returncode == 0, result.stderr
+    assert os.readlink(checkout / "models") == str(new.resolve() / "models")
+    assert (checkout / "models" / "marker").read_text(encoding="utf-8") == "new\n"
+    assert not (old / "models" / "models").exists()  # ln -sfn did not descend into the old linked folder
 
 
 @pytest.mark.parametrize("contents", [None, "", "# only a comment\n", "/missing/shared/site-packages\n",
